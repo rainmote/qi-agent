@@ -3,6 +3,7 @@ import { uiText as t } from "./i18n";
 import { desktopDirectory } from "./desktop-directory";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { uncertainOperation, type PendingOperation, api, type Bootstrap } from "./api";
+import { availableChoice, isModelEntry, modelLabel, readModelChoice, saveModelChoice } from "./model-choice";
 import { RequestScope } from "./request-scope";
 import { BrandMark } from "./BrandMark";
 import { version as webVersion } from "../../../package.json";
@@ -213,7 +214,7 @@ export function App() {
   const [projection, setProjection] = useState<Projection | null>(null);
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
   const [subagents, setSubagents] = useState<SubagentStatus | null>(null);
-  const [models, setModels] = useState<{ current: ModelEntry | null; providers: ModelEntry[] } | null>(null);
+  const [models, setModels] = useState<SessionSnapshot["models"]>(null);
   const [policy, setPolicy] = useState<PolicyStatus | null>(null);
   const [contextStatus, setContextStatus] = useState<ContextStatus | null>(null);
   const [connected, setConnected] = useState(false);
@@ -445,6 +446,28 @@ export function App() {
     if (policyCurrent()) setPolicy(policyStatus);
   }, []);
 
+  const showDraftModels = useCallback((catalog: SessionSnapshot["models"], choice = readModelChoice(), effort: string | null = null) => {
+    const preferred = availableChoice(catalog?.providers || [], choice);
+    const selected = preferred || catalog?.current;
+    setModels(catalog);
+    setPendingModel(selected?.id || null);
+    setPendingThinking(effort && preferred?.["thinking-levels"]?.includes(effort) ? effort : selected?.["thinking-level"] || null);
+  }, []);
+
+  const rememberModel = (entry: ModelEntry) => {
+    try { saveModelChoice(entry); }
+    catch { flashNotice(t("浏览器未能保存模型选择")); }
+  };
+
+  const confirmModel = (selected: ModelEntry) => {
+    setModels(catalog => catalog ? { ...catalog, current: selected,
+      providers: catalog.providers.map(entry => entry.id === selected.id ? selected : entry) } : catalog);
+    setPendingModel(selected.id);
+    setPendingThinking(selected["thinking-level"] || null);
+    flashNotice(t("已切换到 {0}", modelLabel(selected)));
+    rememberModel(selected);
+  };
+
   const acceptSnapshot = useCallback((snapshot: SessionSnapshot) => {
     setProjection(fromSnapshot(snapshot));
     setModels(snapshot.models);
@@ -497,9 +520,28 @@ export function App() {
     setBusy(true);
     try {
       const opened = await api.openSession(session.id);
-      if (current() && (!initialRouteCurrent || initialRouteCurrent())) {
-        acceptOpen(opened.session, opened.snapshot, opened.eventCursor, navigation);
+      const stillOpening = () => current() && (!initialRouteCurrent || initialRouteCurrent());
+      if (!stillOpening()) return;
+      const snapshot = opened.snapshot;
+      const catalog = snapshot.models;
+      // Only browser startup restores the preference into an existing worker.
+      // Opening history manually or receiving an SSE snapshot observes its current model.
+      const preferred = initialRouteCurrent && availableChoice(catalog?.providers || [], readModelChoice());
+      if (catalog && preferred && preferred.id !== catalog.current?.id && snapshot.state.phase === "idle"
+        && !api.pendingOperation(session.id)) {
+        try {
+          const selected = await api.rpc<ModelEntry>(session.id, "model.select", { provider: preferred.id });
+          snapshot.models = { ...catalog, current: selected };
+          snapshot.context = null;
+        } catch (error) {
+          if (stillOpening()) {
+            acceptOpen(opened.session, snapshot, opened.eventCursor, navigation);
+            showError(error);
+          }
+          return;
+        }
       }
+      if (stillOpening()) acceptOpen(opened.session, snapshot, opened.eventCursor, navigation);
     } catch (error) { if (current()) showError(error); }
     finally { if (current()) setBusy(false); }
   }, [acceptOpen, showError]);
@@ -521,10 +563,22 @@ export function App() {
         const current = readNavigation(data);
         return !current.missing && current.workspaceId === route.workspaceId && current.session?.id === route.session?.id;
       });
-      else writeNavigation(route.workspaceId, null, "replace");
+      else {
+        writeNavigation(route.workspaceId, null, "replace");
+        const saved = readModelChoice();
+        if (saved) {
+          const source = data.catalogs.find(catalog => catalog.workspaceId === route.workspaceId)?.sessions[0];
+          if (source) {
+            const current = captureOperation(), modelCurrent = modelScope.current.capture();
+            void api.rpc<SessionSnapshot["models"]>(source.id, "model.list").then(catalog => {
+              if (current() && modelCurrent()) showDraftModels(catalog);
+            }).catch(error => { if (current()) showError(error); });
+          } else showDraftModels({ current: saved, providers: [saved] });
+        }
+      }
       if (route.missing) flashNotice(t("历史位置中的会话或工作区已不可用，请重新选择。"), 8_000);
     }).catch(showError);
-  }, [loadRuntime, openSession, showError, flashNotice]);
+  }, [loadRuntime, openSession, showError, flashNotice, showDraftModels]);
 
   useEffect(() => {
     if (!activeSession) { setConnected(false); return; }
@@ -582,8 +636,7 @@ export function App() {
     navigationScope.current.advance();
     const current = viewScope.current.advance();
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
-    setPendingModel(models?.current?.id || null);
-    setPendingThinking(models?.current?.["thinking-level"] || null);
+    showDraftModels(models);
     setPendingPolicy(policy?.mode || null);
     setPendingPreset(defaultPresetId(presets) || "standard");
     activeSessionId.current = null;
@@ -603,15 +656,11 @@ export function App() {
       ]).then(([nextRuntime, nextModels, nextPolicy]) => {
         if (!current()) return;
         setRuntime(nextRuntime);
-        if (modelCurrent()) {
-          setModels(nextModels);
-          setPendingModel(nextModels.current?.id || null);
-          setPendingThinking(nextModels.current?.["thinking-level"] || null);
-        }
+        if (modelCurrent()) showDraftModels(nextModels);
         if (policyCurrent()) { setPolicy(nextPolicy); setPendingPolicy(nextPolicy.mode); }
       }).catch((error) => { if (current()) showError(error); });
     }
-  }, [models, policy, presets, activeSession, showError]);
+  }, [models, policy, presets, activeSession, showError, showDraftModels]);
   const startNewSession = () => resetSessionView(workspaceId);
 
   useEffect(() => {
@@ -670,29 +719,36 @@ export function App() {
       const expanded = /@(file|session):"/.test(message) ? await api.resolveReferences(workspaceId, message) : message;
       if (!current()) return;
       const content = selectedAttachments.length ? [...(expanded ? [{ type: "text", text: expanded }] : []), ...selectedAttachments] : expanded;
+      let draftCatalog = models;
+      const requestedModel = models?.providers.find(entry => entry.id === pendingModel) || readModelChoice();
       if (!activeSession && session && session.presetId !== pendingPreset) {
         await api.archiveSession(session.id);
         if (!current()) return;
-        const created = await api.createSession(workspaceId, undefined, pendingPreset);
-        if (!current()) return;
-        session = created.session;
-        setDraftSession(created.session);
-        setModels(created.snapshot.models);
-        setPolicy(created.snapshot.policy || null);
+        session = null;
+        setDraftSession(null);
       }
       if (!session) {
         const created = await api.createSession(workspaceId, undefined, pendingPreset);
         if (!current()) return;
         session = created.session;
-        setDraftSession(created.session);
+        setDraftSession(session);
+        draftCatalog = created.snapshot.models;
+        showDraftModels(draftCatalog, requestedModel, pendingThinking);
+        setPolicy(created.snapshot.policy || null);
       }
       // Check the worker's effective store/profile, before commands or model work.
       if (!await trust.check(session.id, current) || !current()) return;
       if (!activeSession) {
-        if (pendingModel) await api.rpc(session.id, "model.select", { provider: pendingModel });
-        if (!current()) return;
-        if (pendingThinking) await api.rpc(session.id, "model.thinking.select", { level: pendingThinking });
-        if (!current()) return;
+        const selected = availableChoice(draftCatalog?.providers || [], requestedModel);
+        if (selected && selected.id !== draftCatalog?.current?.id) {
+          await api.rpc(session.id, "model.select", { provider: selected.id });
+          if (!current()) return;
+        }
+        if (pendingThinking && selected?.["thinking-levels"]?.includes(pendingThinking)
+          && pendingThinking !== selected["thinking-level"]) {
+          await api.rpc(session.id, "model.thinking.select", { level: pendingThinking });
+          if (!current()) return;
+        }
         if (pendingPolicy) await api.rpc(session.id, "policy.select", { mode: pendingPolicy });
         if (!current()) return;
         const snapshot = await api.rpc<SessionSnapshot>(session.id, "session.snapshot");
@@ -718,6 +774,8 @@ export function App() {
             setPendingThinking(output.current?.["thinking-level"] || null);
           }
           flashNotice(t("请从模型菜单中选择本会话使用的模型"));
+        } else if (/^\/model\s+\S/.test(message) && isModelEntry(result.output)) {
+          confirmModel(result.output);
         } else if (result.output != null) {
           flashNotice(commandOutputNotice(result.output));
         }
@@ -776,8 +834,9 @@ export function App() {
     const current = captureOperation();
     setBusy(true);
     try {
+      let confirmedResult: unknown;
       if (retry) {
-        await api.retryOperation(operation.sessionId);
+        confirmedResult = await api.retryOperation(operation.sessionId);
         if (!current()) return;
         setPendingOperation(null); setOperationMissing(false);
         flashNotice(t("已核对并完成提交"));
@@ -787,6 +846,7 @@ export function App() {
         setOperationMissing(result.status === "not_found");
         if (result.status === "completed" || result.status === "failed") {
           setPendingOperation(null);
+          if (result.status === "completed") confirmedResult = result.result;
           if (result.status === "failed" && !isContinuationRequest(operation.params)
             && ["turn.submit", "turn.steer", "turn.follow-up"].includes(operation.method)) {
             const content = operation.params.message;
@@ -799,6 +859,14 @@ export function App() {
             : result.error?.message || t("已确认原操作失败，请检查后再操作"), 8_000);
         } else flashNotice(result.status === "pending" ? t("仍在等待执行结果，请稍后再次核对")
           : t("尚未找到接纳记录，可使用原提交编号重试"), 8_000);
+      }
+      if (operation.method === "model.select" && isModelEntry(confirmedResult)) {
+        rememberModel(confirmedResult);
+        const catalog = await api.rpc<SessionSnapshot["models"]>(operation.sessionId, "model.list");
+        if (!current()) return;
+        setModels(catalog);
+        setPendingModel(catalog?.current?.id || null);
+        setPendingThinking(catalog?.current?.["thinking-level"] || null);
       }
       await refreshSnapshot(operation.sessionId);
     } catch (error) { if (current()) showError(error); }
@@ -885,43 +953,45 @@ export function App() {
     } catch (error) { if (current()) showError(error); }
   };
 
-  const selectModel = async (provider: string) => {
+  const selectModel = async (id: string) => {
+    const entry = models?.providers.find(model => model.id === id);
+    if (!entry || busy || pendingOperation) return;
     const viewCurrent = captureOperation();
     const selectionCurrent = modelScope.current.advance();
     const current = () => viewCurrent() && selectionCurrent();
-    const local = models?.providers.find((entry) => entry.id === provider) || null;
-    setPendingModel(provider);
-    setPendingThinking(local?.["thinking-level"] || null);
-    if (!activeSession && !draftSession) {
-      if (local) setModels((current) => current ? { ...current, current: local } : current);
+    const session = activeSession;
+    if (!session || models?.current?.id === id) {
+      setPendingModel(id);
+      if (id !== pendingModel) setPendingThinking(entry["thinking-level"] || null);
+      rememberModel(entry);
       return;
     }
+    setBusy(true);
     try {
-      const selected = await api.rpc<ModelEntry>((activeSession || draftSession)!.id,
-        "model.select", { provider });
+      const selected = await api.rpc<ModelEntry>(session.id, "model.select", { provider: id });
       if (!current()) return;
-      setModels((current) => current ? { ...current, current: selected } : current);
-      setPendingThinking(selected["thinking-level"] || null);
-      void api.rpc<ContextStatus>((activeSession || draftSession)!.id, "context.status")
-        .then((status) => { if (current()) setContextStatus(status); }).catch(() => undefined);
-      flashNotice(t("已切换到 {0}", selected.model || provider));
+      confirmModel(selected);
+      void api.rpc<ContextStatus>(session.id, "context.status")
+        .then(status => { if (current()) setContextStatus(status); }).catch(() => undefined);
     } catch (error) { if (current()) showError(error); }
+    finally { if (current()) setBusy(false); }
   };
 
   const selectThinking = async (level: string) => {
+    if (busy || pendingOperation) return;
     const viewCurrent = captureOperation();
     const selectionCurrent = modelScope.current.advance();
     const current = () => viewCurrent() && selectionCurrent();
     setPendingThinking(level);
+    if (!activeSession) return;
     const applyLocal = (entry: ModelEntry) => ({ ...entry, "thinking-level": level });
     setModels((current) => current ? {
       current: current.current ? applyLocal(current.current) : null,
       providers: current.providers.map((entry) => entry.id === (pendingModel || current.current?.id)
         ? applyLocal(entry) : entry),
     } : current);
-    if (!activeSession && !draftSession) return;
     try {
-      const selected = await api.rpc<ModelEntry>((activeSession || draftSession)!.id,
+      const selected = await api.rpc<ModelEntry>(activeSession.id,
         "model.thinking.select", { level });
       if (!current()) return;
       setModels((current) => current ? { ...current, current: selected,
@@ -968,7 +1038,7 @@ export function App() {
       const created = await api.createSession(workspace.id, undefined, pendingPreset);
       if (!current()) return;
       setDraftSession(created.session);
-      setModels(created.snapshot.models); setPolicy(created.snapshot.policy || null);
+      showDraftModels(created.snapshot.models); setPolicy(created.snapshot.policy || null);
       await trust.check(created.session.id, current, "enter");
       if (current()) setPendingOperation(api.pendingOperation(created.session.id));
     } catch (error) { if (current()) showError(error); }
@@ -1207,7 +1277,7 @@ export function App() {
         </div>
         <div className="composer-right">
           {!!models?.providers.length && <ModelControl models={models.providers}
-            selectedId={pendingModel || models.current?.id || null} thinkingLevel={pendingThinking}
+            selectedId={pendingModel || models.current?.id || null} thinkingLevel={pendingThinking} disabled={busy || !!pendingOperation}
             onSelectModel={(provider) => void selectModel(provider)}
             onSelectThinking={(level) => void selectThinking(level)} />}
           {phase !== "idle" && activeSession && (composer.trim() || attachments.length > 0) && !projection?.interactions.length && <button type="button" className="busy-submit-button"

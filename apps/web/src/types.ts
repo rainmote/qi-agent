@@ -41,6 +41,7 @@ export interface ModelEntry {
   model?: string;
   "display-name"?: string;
   "settings-provider-id"?: string;
+  "provider-name"?: string;
   "context-window"?: number;
   "thinking-levels"?: string[];
   "thinking-level"?: string;

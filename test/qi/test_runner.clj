@@ -3848,6 +3848,7 @@
             (is (= "acme-chat" (:model ((:select! registry) :acme)))
                 "legacy provider aliases resolve to a stable model identity")
             (is (= "Acme Chat" (:display-name ((:current registry)))))
+            (is (= "Acme" (:provider-name ((:current registry)))))
             (is (= :off (:thinking-level ((:current registry)))))
             (is (= {:api-key "acme-secret"} ((:resolve! auth) :acme)))
             ((:select! registry) (:id (first (filter #(= "acme-reason" (:model %)) ((:providers registry))))))

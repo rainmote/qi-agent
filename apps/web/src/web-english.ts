@@ -7,6 +7,7 @@ export const english: Record<string, string> = {
   "{0} 轮 {1} 步": "{0} turns {1} steps",
   "缓存命中 {0}%": "Cache hit {0}%",
   "工具累计耗时": "Total tool time",
+  "浏览器未能保存模型选择": "The browser could not save your model choice",
   "模型请求耗时": "Model request time",
   "模型请求": "Model requests",
   "输入 tokens": "Input tokens",

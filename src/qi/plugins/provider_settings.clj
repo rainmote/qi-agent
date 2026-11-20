@@ -124,7 +124,9 @@
                    ;; Validate and construct the complete replacement before
                    ;; removing working registrations.
                    entries (vec (mapcat (fn [provider]
-                                          (map-indexed #(model-entry ctx provider (assoc %2 :catalog-order %1))
+                                          (map-indexed (fn [order model]
+                                                         (assoc (model-entry ctx provider (assoc model :catalog-order order))
+                                                                :provider-name (:name provider)))
                                                        (:models provider)))
                                         managed))]
                (when-not (= (count entries) (count (set (map :id entries))))

@@ -61,6 +61,85 @@ async function measure(page) {
   });
 }
 
+async function checkRememberedModel(page, controls, { base, sessions, snapshot, fixture }) {
+  const catalog = ['North', 'South'].map(name => ({
+    id: name.toLowerCase() + '--shared', provider: 'openai-compatible', model: 'shared',
+    'settings-provider-id': name.toLowerCase(), 'provider-name': name, 'display-name': 'Shared',
+  }));
+  const [north, south] = catalog;
+  controls.modelCatalog = { current: north, providers: catalog };
+  const workerSnapshot = id => ({ ...snapshot(id, 0), models: controls.modelCatalog });
+  let rejectSwitch = false;
+  const selections = [], submissions = [];
+  await page.route('**/api/sessions/*/open', route => {
+    const session = sessions.find(entry => route.request().url().endsWith('/' + entry.id + '/open'));
+    return route.fulfill({ json: { ok: true, result: { session, snapshot: workerSnapshot(session.id) } } });
+  });
+  await page.route('**/api/sessions', route => route.request().method() === 'POST'
+    ? route.fulfill({ json: { ok: true, result: { session: sessions[1], snapshot: workerSnapshot('B') } } })
+    : route.fallback());
+  await page.route('**/api/sessions/*/rpc', async route => {
+    const { method, params } = route.request().postDataJSON();
+    if (method === 'turn.submit') submissions.push(controls.modelCatalog.current.id);
+    if (method === 'session.snapshot') return route.fulfill({ json: { ok: true, result: workerSnapshot('B') } });
+    if (method !== 'model.select') return route.fallback();
+    selections.push(params.provider);
+    const selected = controls.modelCatalog.providers.find(entry => entry.id === params.provider);
+    if (!selected || rejectSwitch) return route.fulfill({ status: 400, json: { ok: false, error: { message: 'Selection refused' } } });
+    controls.modelCatalog.current = selected;
+    return route.fulfill({ json: { ok: true, result: selected } });
+  });
+  const trigger = page.locator('.model-trigger');
+  const choose = async name => {
+    await trigger.click();
+    await page.locator('[data-pane=model]').click();
+    const options = page.getByRole('menu', { name: '选择模型' }).getByRole('menuitemradio');
+    assert.deepEqual(await options.allTextContents(), ['North / Shared', 'South / Shared']);
+    await options.filter({ hasText: name }).click();
+  };
+  await page.goto(base);
+  await trigger.waitFor();
+  assert.equal(await trigger.locator('.model-trigger-name').innerText(), 'North / Shared');
+  await choose('South');
+  await page.getByRole('status').filter({ hasText: 'South / Shared' }).waitFor();
+  rejectSwitch = true;
+  await choose('North');
+  await page.getByText('Selection refused', { exact: true }).waitFor();
+  assert.equal(await trigger.locator('.model-trigger-name').innerText(), 'South / Shared');
+  rejectSwitch = false;
+  controls.modelCatalog.current = north;
+  await page.reload();
+  await trigger.filter({ hasText: 'South / Shared' }).waitFor();
+  assert.equal(controls.modelCatalog.current.id, south.id);
+  assert.deepEqual(selections, [south.id, north.id, south.id]);
+
+  await page.locator('.new-session').click();
+  await page.locator('.new-session-center').waitFor();
+  await choose('North');
+  controls.modelCatalog.current = south;
+  // A fresh browser context inherits local storage but has no session storage or running app.
+  const reopened = await fixture(0, { storageState: await page.context().storageState() });
+  try {
+    reopened.controls.modelCatalog = controls.modelCatalog;
+    await reopened.page.goto(page.url());
+    await reopened.page.locator('.new-session-center .model-trigger').filter({ hasText: 'North / Shared' }).waitFor({ timeout: 7000 });
+  } finally { await reopened.page.close(); }
+  await page.reload();
+  await trigger.filter({ hasText: 'North / Shared' }).waitFor();
+  await page.locator('.composer textarea').fill('first message');
+  await Promise.all([
+    page.waitForResponse(response => response.request().postDataJSON()?.method === 'turn.submit'),
+    page.getByRole('button', { name: '发送消息', exact: true }).click(),
+  ]);
+  assert.deepEqual(submissions, [north.id]);
+
+  controls.modelCatalog = { current: south, providers: [south] };
+  const previousCount = selections.length;
+  await page.reload();
+  await trigger.filter({ hasText: 'South / Shared' }).waitFor();
+  assert.equal(selections.length, previousCount);
+}
+
 try {
   const module = await import('./browser-fixture.mjs');
   browser = module.browser;
@@ -88,6 +167,14 @@ try {
         localStorage.setItem('qi-agent.transcript-view', 'compact');
         localStorage.setItem('qi-agent.theme', theme || 'dark');
       }, row.theme);
+      if (row.id === 'remember-provider-model') {
+        await checkRememberedModel(page, controls, module);
+        row.assertions = Object.fromEntries(row.assertions.map(name => [name, true]));
+        row.screenshot = row.id + '.png';
+        await page.screenshot({ path: resolve(output, row.screenshot), animations: 'disabled' });
+        row.status = 'PASS';
+        continue;
+      }
       const trust = { configured: true, root: '/mock', decision: row.trust, 'explicit?': true,
         'matched-root': '/mock', source: 'fixture', mutable: true };
       controls.trustStates = { A: trust, B: trust };
@@ -205,8 +292,8 @@ try {
   }
   report.errors.push(...errors);
   assert(!interrupted, 'Run interrupted');
-  assert.equal(report.cases.length, 15);
-  assert(report.cases.every(row => row.status === 'PASS'), 'All 15 scenarios must pass');
+  assert.equal(report.cases.length, 16);
+  assert(report.cases.every(row => row.status === 'PASS'), 'All 16 scenarios must pass');
   assert.deepEqual(report.errors, []);
   report.status = 'PASS';
 } catch (error) { report.status = 'FAIL'; report.error = String(error.stack || error); }

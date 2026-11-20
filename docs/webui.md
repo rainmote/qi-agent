@@ -164,6 +164,8 @@ SSE 客户端断开都会默认 deny。最终 policy decision 仍作为 `approva
 长草稿超出可用高度时在输入框内滚动。只缩小窗口高度或展开运行详情，也会重新计算，空输入不因占位文字出现滚动条。
 同一步的工具调用默认收成类别与数量摘要，展开后可逐项查看参数、结果、截图和插件输出。
 失败提示在收起时仍可见，停止后缺少结果的调用显示“结果未确认”。
+输入框的模型按钮和菜单都显示“提供商 / 模型”。浏览器记住上次手动选择的组合，重新打开空闲会话或开始新对话时会从当前可用目录恢复。
+如果提供商或模型已移除，则使用当前会话的默认选择。手动浏览其他历史会话时显示该会话自己的模型。
 模型超过四个时提供搜索；菜单支持方向键、Home/End、Escape 和焦点返回，并按视口自动定位。
 本轮对照依据与取舍见 [Harness UI 对照](webui-harness-comparison.md)。
 
@@ -240,7 +242,7 @@ npx playwright install --with-deps chromium webkit
 npm run test:ui:e2e
 ```
 
-完整入口还需要现有 E2E 的 Rust 和 Babashka。页面改动必须通过独立入口 `npm run test:ui`，仅需 Node 与浏览器；包含类型、UI 单元、回执检查及 Chromium、WebKit 各 35 个场景。完整用例与门禁约定见 [独立 UI 回归](ui-tests.md)。只运行浏览器部分可用 `npm run test:web-headless`。
+完整入口还需要现有 E2E 的 Rust 和 Babashka。页面改动必须通过独立入口 `npm run test:ui`，仅需 Node 与浏览器；包含类型、UI 单元、回执检查及 Chromium、WebKit 各 36 个场景。完整用例与门禁约定见 [独立 UI 回归](ui-tests.md)。只运行浏览器部分可用 `npm run test:web-headless`。
 它构建独立的生产 Core Preview 资源，不覆盖 `apps/web/dist`。顶部提示条来自真实编译常量，不能用普通 Web 构建或注入 CSS 代替。
 场景覆盖信任/受限提示、待审批、运行中、360×480 最小窗口、长草稿、窄屏、缩窗、只缩高度和展开运行详情；断言检查完整输入卡、底部状态条、工具栏按钮、输入内部滚动和页面横向溢出。
 

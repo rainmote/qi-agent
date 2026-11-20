@@ -65,7 +65,7 @@ async function closeSettings(page){await page.getByRole('button',{name:'关闭�
 async function checkOptions(page){
   await page.locator('.model-trigger').click();await page.getByRole('menuitem',{name:/^模型/}).click();
   await page.getByRole('searchbox',{name:'搜索模型',exact:true}).waitFor();
-  assert.deepEqual(await page.getByRole('menu',{name:'选择模型',exact:true}).getByRole('menuitemradio').allTextContents(),nextModels.map(row=>row['display-name']));
+  assert.deepEqual(await page.getByRole('menu',{name:'选择模型',exact:true}).getByRole('menuitemradio').allTextContents(),nextModels.map(row=>'chatgpt / '+row['display-name']));
   await page.keyboard.press('Escape');await page.keyboard.press('Escape');
 }
 async function run(name,body){const row={name,status:'RUNNING',startedAt:new Date().toISOString()};report.cases.push(row);await save();let page;
