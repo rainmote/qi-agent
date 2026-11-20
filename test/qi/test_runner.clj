@@ -72,6 +72,13 @@
 
 (declare delete-tree! tool-call)
 
+(deftest shipped-profiles-omit-site-specific-proxy-addresses
+  (doseq [path (cons "agent.edn" (fs/glob "presets" "*/agent.edn"))]
+    (let [profile (plugin/read-config (str path))
+          proxy-hosts (keep #(when (map? %) (get-in % [:proxy :host]))
+                            (tree-seq coll? seq profile))]
+      (is (zero? (count proxy-hosts)) (str path)))))
+
 (deftest shipped-harness-profiles-mount-offline-with-parent-only-capabilities
   (let [new-plugins '#{qi.plugins.jobs qi.plugins.mcp-client qi.plugins.web-tools
                       qi.plugins.planning qi.plugins.workflow qi.plugins.team
@@ -1515,7 +1522,8 @@
         (kernel/dispose-all! ctx)))))
 
 (deftest openai-compatible-request-shape
-  (let [captured (atom nil)]
+  (let [captured (atom nil)
+        proxy {:host "proxy.example.invalid" :port 8080}]
     (with-redefs [http/post
                   (fn [url options]
                     (reset! captured [url options])
@@ -1532,8 +1540,7 @@
                     :config {:base-url "https://llm.example/v1/"
                              :model "demo-model"
                              :api-key "test-key"
-                             :proxy {:host "192.168.90.9"
-                                     :port 7893}}}]})]
+                             :proxy proxy}}]})]
         (try
           (let [response ((kernel/require-service ctx :llm/generate)
                           {:system-prompt "system"
@@ -1553,7 +1560,7 @@
             (is (= "https://llm.example/v1/chat/completions" url))
             (is (= "Bearer test-key"
                    (get-in options [:headers "authorization"])))
-            (is (= {:host "192.168.90.9" :port 7893}
+            (is (= proxy
                    (:proxy options)))
             (is (= "system" (get-in body [:messages 0 :role])))
             (is (= "user" (get-in body [:messages 1 :role])))
@@ -1867,6 +1874,7 @@
 
 (deftest chatgpt-transport-retries-with-a-fresh-http1-client
   (let [auth-file (java.io.File/createTempFile "qi-agent-auth-" ".json")
+        proxy {:host "proxy.example.invalid" :port 8080}
         client-options (atom [])
         requests (atom [])
         response {:id "resp-recovered"
@@ -1903,8 +1911,7 @@
                                :check-permissions false
                                :transport-retries 1
                                :retry-delay-ms 1
-                               :proxy {:host "127.0.0.1"
-                                       :port 7897}}}]})]
+                               :proxy proxy}}]})]
           (try
             (is (= "recovered"
                    (get-in ((kernel/require-service ctx :llm/generate)
@@ -1915,7 +1922,7 @@
             (is (= 2 (count @requests)))
             (is (= 2 (count @client-options)))
             (is (every? #(= :http1.1 (:version %)) @client-options))
-            (is (every? #(= {:host "127.0.0.1" :port 7897}
+            (is (every? #(= proxy
                             (:proxy %))
                         @client-options))
             (is (every? #(= :http1.1 (:version %)) @requests))

@@ -200,7 +200,10 @@ bb qi-agent --provider deepseek --once "Read README.md and summarize the project
 
 The TUI exposes the same providers through `/model`. Provider definitions,
 model names, endpoints, retry policies, and tool composition live in
-`agent.edn`.
+`agent.edn`. To use an HTTP proxy with the ChatGPT or OpenAI-compatible plugin,
+set its `:proxy` host and port in your personal `~/.qi-agent/agent.edn`.
+From a source checkout, you can copy `agent.edn` to the Git-ignored
+`agent.edn.local` and run `bb qi-agent --config agent.edn.local`.
 
 | Provider ID | Authentication | Notes |
 | --- | --- | --- |
