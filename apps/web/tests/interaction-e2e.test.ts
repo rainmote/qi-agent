@@ -118,8 +118,9 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
     const reopen = async (path: string) => {
       await p.reload();
       const workspace = host!.workspaces.list().find(workspace => workspace.path === path)!;
-      await p.getByRole("combobox", { name: "工作区", exact: true }).selectOption(workspace.id);
-      await p.locator(".session-link").first().click();
+      const group = p.getByRole("navigation", { name: "会话列表" }).getByRole("group", { name: workspace.name, exact: true });
+      await group.locator(".session-link").first().click();
+      await p.waitForURL(url => new URLSearchParams(url.hash.slice(1)).get("workspace") === workspace.id);
       await p.locator(".session-header-title button").waitFor();
     };
     const add = async (path: string) => {

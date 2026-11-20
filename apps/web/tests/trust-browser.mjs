@@ -136,7 +136,7 @@ try{
    assert.equal(await page.locator('#root').evaluate(el=>el.inert),true);
   }
   await page.keyboard.press('Escape');await page.setViewportSize({width:1440,height:1000});
-  await page.getByRole('combobox',{name:'工作区',exact:true}).selectOption('abcdef1234567890');await page.locator('.session-link').filter({hasText:'会话B'}).click();await page.locator('.session-header-title button').filter({hasText:'会话B'}).waitFor();
+  await page.getByRole('group',{name:'项目 B',exact:true}).locator('.session-link').filter({hasText:'会话B'}).click();await page.locator('.session-header-title button').filter({hasText:'会话B'}).waitFor();
   await openManager(page);await manager(page).getByText('/mock/project-b',{exact:true}).waitFor();assert.equal(await manager(page).getByText('/mock/parent',{exact:true}).count(),0);noDispatch(controls);assert.equal(h.writes.length,0);
   await page.close();console.log(JSON.stringify({trustResponsiveAndProjects:'passed',cases:['inherited scope','full long paths','390px and 320px bounds','44px actions','modal inertness','switch actual workspace and session']}));
  }

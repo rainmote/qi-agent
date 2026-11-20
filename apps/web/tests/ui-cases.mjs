@@ -1,5 +1,10 @@
 // Reviewed UI case catalog. IDs and assertion names are part of acceptance.
 export const composerSpecs = [
+  ...[1440, 390].map(width => ({ id: `sidebar-projects-${width}`, width, height: 844, assertions: [
+    'all project groups visible together', 'same-name session opens in its own project',
+    'cross-project history restores selection', 'search finds sessions across projects',
+    'empty project opens its own draft', 'navigation does not submit or create a session',
+  ] })),
   { id: 'remember-provider-model', width: 1250, height: 760, trust: 'allow', assertions: [
     'provider distinguishes same-name models', 'selection survives a rejected switch and worker restart',
     'fresh draft uses remembered model before first submission', 'draft retry uses the latest choice',

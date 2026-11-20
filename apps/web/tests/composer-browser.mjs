@@ -61,6 +61,72 @@ async function measure(page) {
   });
 }
 
+async function checkSidebarProjects(page, controls, { base, workspaceId, sessions }, width) {
+  const otherId = 'abcdef1234567890', emptyId = 'aaaabbbbccccdddd';
+  controls.workspaces = [
+    { id: workspaceId, name: '项目甲', path: '/mock/alpha' },
+    { id: otherId, name: '项目乙', path: '/mock/beta' },
+    { id: emptyId, name: '空项目', path: '/mock/empty' },
+  ];
+  controls.sessions = [
+    { ...sessions[0], name: '周报' },
+    { ...sessions[1], workspaceId: otherId, name: '周报', label: '会议记录' },
+  ];
+  const opened = [], created = [];
+  page.on('request', request => {
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith('/open')) opened.push(path);
+    if (path === '/api/sessions' && request.method() === 'POST') created.push(path);
+  });
+  const nav = page.getByRole('navigation', { name: '会话列表' });
+  const group = name => nav.getByRole('group', { name, exact: true });
+  const showNav = async () => {
+    if (width < 1024 && !await nav.isVisible()) await page.getByRole('button', { name: '打开导航', exact: true }).click();
+    await nav.waitFor();
+  };
+  await page.goto(base);
+  await page.waitForURL(url => url.hash.includes('session=A'));
+  await page.locator('.composer textarea').fill('项目甲的草稿');
+  await showNav();
+  assert.equal(await nav.locator('.session-link:visible').count(), 2, 'Sessions from both open projects are visible without selecting a workspace');
+  assert.equal(await group('项目甲').getByText('周报', { exact: true }).isVisible(), true);
+  assert.equal(await group('项目乙').getByText('周报', { exact: true }).isVisible(), true);
+  assert.equal(await group('空项目').getByText('暂无会话', { exact: true }).isVisible(), true);
+  assert.deepEqual(opened, ['/api/sessions/A/open']);
+
+  await group('项目乙').getByText('周报', { exact: true }).click();
+  await page.waitForURL(url => url.hash.includes('workspace=' + otherId) && url.hash.includes('session=B'));
+  assert.equal(await page.locator('.composer textarea').inputValue(), '');
+  await showNav();
+  assert.equal(await group('项目乙').locator('.session-link').getAttribute('aria-current'), 'page');
+  assert.equal(await nav.locator('[aria-current="page"]').count(), 1);
+  await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).pathname === '/api/sessions/A/open'),
+    page.goBack(),
+  ]);
+  await page.waitForURL(url => url.hash.includes('session=A'));
+  await showNav();
+  await group('项目甲').locator('.session-link[aria-current="page"]').waitFor();
+
+  await page.locator('.workspace-heading').getByRole('button', { name: '搜索会话' }).click();
+  const search = page.getByRole('textbox', { name: '搜索会话' });
+  await search.fill('会议记录');
+  assert.equal(await nav.locator('.session-link:visible').count(), 1);
+  assert.equal(await group('项目乙').getByText('周报', { exact: true }).isVisible(), true);
+  await search.fill('无此会话');
+  await nav.getByText('没有匹配的会话', { exact: true }).waitFor();
+  await page.locator('.workspace-heading').getByRole('button', { name: '搜索会话' }).click();
+  await group('空项目').getByRole('button', { name: '在空项目中新建会话' }).click();
+  await page.waitForURL(url => url.hash === '#workspace=' + emptyId);
+  await page.getByRole('button', { name: '选择工作区', exact: true }).filter({ hasText: '空项目' }).waitFor();
+  await showNav();
+  assert.equal(await group('空项目').locator('.draft-session-link[aria-current="page"]').isVisible(), true);
+  assert.equal(await nav.locator('.draft-session-link').count(), 1);
+  assert.equal(await nav.locator('.session-link:visible').count(), 2);
+  assert.deepEqual(created, []);
+  assert.deepEqual(controls.submissions, []);
+}
+
 async function checkRememberedModel(page, controls, { base, sessions, snapshot, fixture }) {
   const catalog = ['North', 'South'].map(name => ({
     id: name.toLowerCase() + '--shared', provider: 'openai-compatible', model: 'shared',
@@ -184,8 +250,9 @@ try {
         localStorage.setItem('qi-agent.transcript-view', 'compact');
         localStorage.setItem('qi-agent.theme', theme || 'dark');
       }, row.theme);
-      if (row.id === 'remember-provider-model') {
-        await checkRememberedModel(page, controls, module);
+      if (row.id === 'remember-provider-model' || row.id.startsWith('sidebar-projects-')) {
+        if (row.id === 'remember-provider-model') await checkRememberedModel(page, controls, module);
+        else await checkSidebarProjects(page, controls, module, row.width);
         row.assertions = Object.fromEntries(row.assertions.map(name => [name, true]));
         row.screenshot = row.id + '.png';
         await page.screenshot({ path: resolve(output, row.screenshot), animations: 'disabled' });
@@ -309,8 +376,8 @@ try {
   }
   report.errors.push(...errors);
   assert(!interrupted, 'Run interrupted');
-  assert.equal(report.cases.length, 16);
-  assert(report.cases.every(row => row.status === 'PASS'), 'All 16 scenarios must pass');
+  assert.equal(report.cases.length, 18);
+  assert(report.cases.every(row => row.status === 'PASS'), 'All 18 scenarios must pass');
   assert.deepEqual(report.errors, []);
   report.status = 'PASS';
 } catch (error) { report.status = 'FAIL'; report.error = String(error.stack || error); }
