@@ -641,7 +641,9 @@ export function App() {
     const current = viewScope.current.advance();
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
     const sameWorkspace = targetWorkspace === workspaceId;
-    showDraftModels(sameWorkspace ? models : null);
+    const savedModel = readModelChoice();
+    const savedCatalog = savedModel && { current: savedModel, providers: [savedModel] };
+    showDraftModels(sameWorkspace ? models : savedCatalog, savedModel);
     setPendingPolicy(sameWorkspace ? policy?.mode || null : null);
     if (!sameWorkspace) { setRuntime(null); setPolicy(null); }
     setSessionMenu(null);
@@ -670,6 +672,11 @@ export function App() {
     }
   }, [bootstrap, workspaceId, models, policy, presets, activeSession, showError, showDraftModels]);
   const startNewSession = () => resetSessionView(workspaceId);
+  const openWorkspaceDraft = (id: string) => {
+    if (activeSession || id !== workspaceId) resetSessionView(id);
+    else setMobileSidebar(false);
+    requestAnimationFrame(() => composerInput.current?.focus());
+  };
 
   useEffect(() => {
     if (!bootstrap) return;
@@ -1358,15 +1365,11 @@ export function App() {
             const labelId = `sidebar-project-${workspace.id}`;
             return <div key={workspace.id} className="sidebar-project" role="group" aria-labelledby={labelId}>
               <button type="button" className="sidebar-project-heading" title={workspace.path}
-                aria-label={t("在{0}中新建会话", workspace.name)} onClick={() => {
-                  if (activeSession || workspace.id !== workspaceId) resetSessionView(workspace.id);
-                  else setMobileSidebar(false);
-                  requestAnimationFrame(() => composerInput.current?.focus());
-                }}>
+                aria-label={t("在{0}中新建会话", workspace.name)} onClick={() => openWorkspaceDraft(workspace.id)}>
                 <Icon name={workspace.id === workspaceId ? "folderOpen" : "folderClosed"} />
                 <span id={labelId}>{workspace.name}</span><Icon name="plus" />
               </button>
-              {hasDraft && <div className="session-row active draft-session-row"><button type="button" className="draft-session-link" aria-current="page" onClick={() => composerInput.current?.focus()}>{t("新会话")}</button></div>}
+              {hasDraft && <div className="session-row active draft-session-row"><button type="button" className="draft-session-link" aria-current="page" onClick={() => openWorkspaceDraft(workspace.id)}>{t("新会话")}</button></div>}
               {sessions.map((session) => <div className={`session-row ${session.id === activeSession?.id ? "active" : ""}`} key={session.id}>
                 <button type="button" className="session-link" aria-current={session.id === activeSession?.id ? "page" : undefined}
                   title={t("{0} · {1} 条消息", session.name || t("未命名会话"), session.messageCount)} onClick={() => void openSession(session)}>

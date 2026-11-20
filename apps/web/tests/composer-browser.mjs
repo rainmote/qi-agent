@@ -86,6 +86,9 @@ async function checkSidebarProjects(page, controls, { base, workspaceId, session
   };
   await page.goto(base);
   await page.waitForURL(url => url.hash.includes('session=A'));
+  await page.locator('.model-trigger').click();
+  await page.locator('[data-pane=model]').click();
+  await page.getByRole('menuitemradio', { name: 'mock-a / Model A', exact: true }).click();
   await page.locator('.composer textarea').fill('项目甲的草稿');
   await showNav();
   assert.equal(await nav.locator('.session-link:visible').count(), 2, 'Sessions from both open projects are visible without selecting a workspace');
@@ -93,6 +96,10 @@ async function checkSidebarProjects(page, controls, { base, workspaceId, session
   assert.equal(await group('项目乙').getByText('周报', { exact: true }).isVisible(), true);
   assert.equal(await group('空项目').getByText('暂无会话', { exact: true }).isVisible(), true);
   assert.deepEqual(opened, ['/api/sessions/A/open']);
+  const currentRow = group('项目甲').locator('.session-row.active');
+  const timestamp = await currentRow.locator('.session-meta').boundingBox();
+  const more = await currentRow.locator('.session-more').boundingBox();
+  assert(timestamp && more && timestamp.x + timestamp.width <= more.x, 'Timestamp is readable beside the session actions');
 
   await group('项目乙').getByText('周报', { exact: true }).click();
   await page.waitForURL(url => url.hash.includes('workspace=' + otherId) && url.hash.includes('session=B'));
@@ -119,6 +126,7 @@ async function checkSidebarProjects(page, controls, { base, workspaceId, session
   await group('空项目').getByRole('button', { name: '在空项目中新建会话' }).click();
   await page.waitForURL(url => url.hash === '#workspace=' + emptyId);
   await page.getByRole('button', { name: '选择工作区', exact: true }).filter({ hasText: '空项目' }).waitFor();
+  await page.locator('.model-trigger').filter({ hasText: 'mock-a / Model A' }).waitFor();
   await showNav();
   assert.equal(await group('空项目').locator('.draft-session-link[aria-current="page"]').isVisible(), true);
   assert.equal(await nav.locator('.draft-session-link').count(), 1);
