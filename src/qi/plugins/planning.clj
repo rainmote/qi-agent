@@ -182,11 +182,19 @@
                    (and (= name "plugin_manage") (contains? #{"list" "inspect"} action))
                    (and (contains? #{"workflow" "team"} name)
                         (contains? #{"show" "list" "status" "mailbox" "cancel"} action)))))
+           permitted-request?
+           (fn [{:keys [tool execution]}]
+             ;; Only the registered PTC transport is pure computation. Each
+             ;; nested effect returns here with its own tool identity and args.
+             (or (and (= "run_code" (:name execution))
+                      (= :agent/default-loop (get-in tool [::kernel/registration :owner]))
+                      (kernel/tool-current? ctx tool))
+                 (permitted? (:name execution) (get-in execution [:arguments :action]))))
            service {:snapshot snapshot :execute! execute :hard-gate true :permitted? permitted?}]
        (kernel/track-stop! ctx #(cancellation/cancel! @active-token))
        (kernel/register-tool-guard! ctx
          (fn [_ request]
-           (when-not (permitted? (get-in request [:execution :name]) (get-in request [:execution :arguments :action]))
+           (when-not (permitted-request? request)
              {:reason "Plan execution gate is closed; approve and start the current revision."})))
        (kernel/register-service! ctx :planning/runtime service)
        (kernel/register-tool! ctx {:name "planning" :description "Create and track a durable plan. Submitting requests approval; execution stays read-only until the approved revision is started. Paused plans require approval again."
@@ -194,17 +202,15 @@
        (kernel/intercept!
         ctx :tool/pre-execute -1000
         (fn [_ request next]
-          (let [name (get-in request [:execution :name])
-                action (get-in request [:execution :arguments :action])]
-            (if-not (permitted? name action)
-              (assoc request :decision :deny :reason "Plan mode is read-only until this exact plan is approved and started.")
-              (next request)))))
+          (if (permitted-request? request)
+            (next request)
+            (assoc request :decision :deny :reason "Plan mode is read-only until this exact plan is approved and started."))))
        ;; The runtime preflights a whole batch before running it. Recheck at the
        ;; execution boundary so create/pause + write in one batch cannot escape.
        (kernel/intercept!
         ctx :tool/execute -1000
         (fn [_ {:keys [execution] :as request} next]
-          (if (permitted? (:name execution) (get-in execution [:arguments :action]))
+          (if (permitted-request? request)
             (next request)
             {:ok false :is-error true :execution execution
              :error "Plan execution gate is closed"

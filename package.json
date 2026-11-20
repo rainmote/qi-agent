@@ -49,11 +49,14 @@
     "desktop:verify-preview": "node scripts/desktop/build.mjs verify-preview"
   },
   "dependencies": {
+    "@jitl/quickjs-singlefile-cjs-release-sync": "0.32.0",
     "@vitejs/plugin-react": "6.1.2",
+    "quickjs-emscripten-core": "0.32.0",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "react-markdown": "10.1.0",
     "remark-gfm": "4.0.1",
+    "sucrase": "3.35.1",
     "vite": "8.3.4"
   },
   "devDependencies": {

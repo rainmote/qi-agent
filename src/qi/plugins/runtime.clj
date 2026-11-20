@@ -5,6 +5,7 @@
             [qi.generation :as generation]
             [qi.env :as env]
             [qi.kernel :as kernel]
+            [qi.ptc :as ptc]
             [qi.run-outcome :as outcome]
             [qi.run-progress :as run-progress]
             [qi.session-preferences :as preferences]
@@ -45,20 +46,23 @@
                    ((or (:prompt-snapshot resources) (:snapshot resources))))
         custom (or (nonblank-string (:custom-system-prompt config))
                    (get-in snapshot [:system-prompt :content]))
+        ptc? (= :ptc (:tool-mode config))
         append-prompt (or (nonblank-string (:append-system-prompt config))
                           (get-in snapshot [:append-system-prompt :content]))]
-    (system/assemble
-     {:base-prompt (base-system-prompt config)
-      :custom-prompt custom
-      :append-prompt append-prompt
-      :contexts (:contexts snapshot)
-      :skills (or (:model-skills snapshot) (:skills snapshot))
-      :tool-names (when resources (mapv :name (kernel/tools ctx)))
-      :workspace (:workspace snapshot)
-      :local-date (when resources (str (java.time.LocalDate/now)))
-      :response-detail (preferences/selected-detail
-                        ((:events (kernel/require-service ctx :session/store))))
-      :project-trusted (:project-trusted snapshot)})))
+    (cond->
+      (system/assemble
+       {:base-prompt (base-system-prompt config)
+        :custom-prompt custom
+        :append-prompt append-prompt
+        :contexts (:contexts snapshot)
+        :skills (or (:model-skills snapshot) (:skills snapshot))
+        :tool-names (when resources (if ptc? ["run_code"] (mapv :name (kernel/tools ctx))))
+        :workspace (:workspace snapshot)
+        :local-date (when resources (str (java.time.LocalDate/now)))
+        :response-detail (preferences/selected-detail
+                         ((:events (kernel/require-service ctx :session/store))))
+        :project-trusted (:project-trusted snapshot)})
+      ptc? (str (ptc/sdk ctx)))))
 
 (defn- blank-content? [content]
   (or (nil? content)
@@ -128,7 +132,8 @@
     (catch Throwable error
       (if (cancelled-error? error)
         (cancelled-result execution)
-        (failure execution (ex-message error) (ex-data error))))))
+        (cond-> (failure execution (ex-message error) (ex-data error))
+          (:terminate (ex-data error)) (assoc :terminate true))))))
 
 (defn- record-tool-call! [ctx tool-call scope]
   (let [visible-arguments (try
@@ -140,10 +145,10 @@
               :call-id (:id tool-call)
               :arguments visible-arguments}))))
 
-(defn- prepare-call! [ctx tool-call cancel-token on-update scope]
+(defn- prepare-call! [ctx tool-call cancel-token on-update scope lookup-tool]
   (let [call-id (:id tool-call)
         tool-name (get-in tool-call [:function :name])
-        tool (kernel/tool ctx tool-name)
+        tool (lookup-tool tool-name)
         base-execution (merge scope {:token (str (random-uuid))
                         :call-id call-id
                         :name tool-name
@@ -243,7 +248,7 @@
                       (max 0 (quot (- (System/nanoTime) started-at-nanos)
                                    1000000)))
         status (result-status result)]
-    (cond-> (merge (select-keys execution recovery/scope-keys)
+    (cond-> (merge (select-keys execution (conj recovery/scope-keys :parent-call-id))
                   {:name (get-in call [:function :name])
      :call-id (:id call)
      :execution-id (:token execution)
@@ -293,7 +298,7 @@
     (when-not @terminal?
       ;; A direct durable barrier, not an observer: failure prevents dispatch.
       (record! ctx "tool/start"
-               (merge (select-keys started recovery/scope-keys)
+               (merge (select-keys started (conj recovery/scope-keys :parent-call-id))
                       {:execution-id (:token started) :call-id (:call-id started)
                        :name (:name started) :started-at (:started-at started)}))
       (reset! execution started)
@@ -339,7 +344,7 @@
            ctx slot
            (assoc entry :result
                   (failure @execution
-                           "Skipped because an earlier desktop tool in this batch failed; inspect the current state before continuing."
+                           "Skipped because an earlier tool stopped this batch; inspect the current state before continuing."
                            {:skipped true :blocked-by blocked-by})))
 
           :else
@@ -351,8 +356,9 @@
       ;; terminal event. Only tools opting into this rule halt the batch.
       (let [{:keys [call result]} @completion
             blocked-by (or blocked-by
-                           (when (and (get-in result [:execution :stop-batch-on-error])
-                                      (not= :success (result-status result)))
+                           (when (or (:terminate result)
+                                     (and (get-in result [:execution :stop-batch-on-error])
+                                          (not= :success (result-status result))))
                              (:id call)))]
         (recur remaining blocked-by)))))
 
@@ -372,7 +378,7 @@
                                          (execute-prepared! ctx entry #(begin-slot! ctx slot %))))
                        (recur))))))))))
 
-(defn- execute-batch! [ctx tool-calls cancel-token max-parallel-tools scope]
+(defn- execute-batch! [ctx tool-calls cancel-token max-parallel-tools scope lookup-tool]
   (let [update! (fn [execution update]
                   (kernel/emit! ctx :tool.execution/update
                                 {:execution-id (:token execution)
@@ -386,7 +392,7 @@
         ;; durable results are still drained in model order below.
         prepared (mapv (fn [tool-call]
                          (let [entry (prepare-call! ctx tool-call cancel-token
-                                                    update! scope)]
+                                                    update! scope lookup-tool)]
                            (if (:result entry)
                              (emit-tool-end! ctx entry)
                              entry)))
@@ -418,6 +424,38 @@
         (finally
           (doseq [entry prepared] (when-let [request (:prepared entry)] (contract/release! request)))
           (dispose-cancel))))))
+
+(def ^:private parallel-reads
+  #{"current_time" "read" "read_file" "ls" "find" "grep" "hash_read" "load_skill"})
+
+(defn- program-dispatch! [ctx limit tools calls token parent]
+  (let [scope (assoc (select-keys parent recovery/scope-keys) :parent-call-id (:call-id parent))
+        calls (map (fn [{:keys [name args]}]
+                     {:id (str (random-uuid)) :type "function"
+                      :function {:name name :arguments (json/generate-string args)}}) calls)
+        parallel? (fn [call]
+                    (let [name (get-in call [:function :name])]
+                      (and (contains? parallel-reads name)
+                           (not= :sequential (:execution-mode (get tools name))))))
+        groups (mapcat #(partition-all (if (parallel? (first %)) limit 1) %)
+                       (partition-by parallel? calls))]
+    (loop [[group & more] groups completed []]
+      (if-not group completed
+        (let [_ (cancellation/throw-if-cancelled! token)
+              results (execute-batch! ctx group token limit scope tools)]
+          (when (some (comp :terminate second) results)
+            (throw (ex-info "Program terminated by tool policy" {:terminate true})))
+          (when-let [[_ failed] (some (fn [[_ result :as entry]]
+                                       (when (and (get-in result [:execution :stop-batch-on-error])
+                                                  (not= :success (result-status result)))
+                                         entry)) results)]
+            (throw (ex-info (str (or (:error failed) (:content failed))
+                                 "\nInspect the current state before continuing.") {})))
+          (recur more (into completed
+                            (map (fn [[call result]]
+                                   [call (cond-> result
+                                           (not= :success (result-status result)) (assoc :ok false))]))
+                            results)))))))
 
 (defn- tool-result-message [tool-call result]
   (cond-> {:role "tool"
@@ -663,7 +701,7 @@
                          {:step step :content current-system-prompt}))
             request {:system-prompt current-system-prompt
                      :messages (messages ctx)
-                     :tools (kernel/tool-schemas ctx)
+                     :tools (kernel/model-tool-schemas ctx)
                      :cancel-token cancel-token
                      :options (:model-options options)}
             response (try
@@ -710,7 +748,10 @@
         (if (seq tool-calls)
           (let [executions (do
                              (set-phase! ctx state listeners :tool)
-                             (execute-batch! ctx tool-calls cancel-token (or (:max-parallel-tools config) 4) scope))
+                             (execute-batch! ctx tool-calls cancel-token (or (:max-parallel-tools config) 4) scope
+                                             (fn [name]
+                                               (when (or (not= :ptc (:tool-mode config)) (= "run_code" name))
+                                                 (kernel/tool ctx name)))))
                 results (mapv second executions)
                 turn-end (cond-> {:step step :tool-count (count results)}
                            (cancellation/cancelled? cancel-token)
@@ -888,6 +929,11 @@
              :when (contains? config key)]
        (when-not (pos-int? (get config key))
          (throw (ex-info "Invalid runtime limit" {:key key :value (get config key)}))))
+     (when-not (contains? #{nil :native :ptc} (:tool-mode config))
+       (throw (ex-info "Unknown runtime tool mode" {:tool-mode (:tool-mode config)})))
+     (when (= :ptc (:tool-mode config))
+       (let [limit (or (:max-parallel-tools config) 10)]
+         (kernel/register-tool! ctx (ptc/tool ctx (partial program-dispatch! ctx limit)))))
      (recover-interrupted-runs! ctx)
      (let [active (atom nil)
            admission-lock (Object.)
@@ -932,6 +978,7 @@
             :abort! abort!
             :state (fn [] @state)
             :system-prompt #(system-prompt ctx config)
+            :tool-schemas #(if (= :ptc (:tool-mode config)) (ptc/schemas ctx) (kernel/tool-schemas ctx))
             :limits (fn [] {:max-steps (or (:max-steps config) 256)
                             :max-parallel-tools (or (:max-parallel-tools config) 4)
                             :max-model-requests (:max-model-requests config)

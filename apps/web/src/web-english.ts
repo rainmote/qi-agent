@@ -1,6 +1,7 @@
 // Shared Harness copy adapted from reference 687f282 (MIT); see THIRD_PARTY_NOTICES.md.
 // qi-specific capabilities and safeguards retain their own semantics.
 export const english: Record<string, string> = {
+  "程序内工具调用": "Program tool calls",
   "会话统计": "Session statistics",
   "运行统计": "Activity",
   "会话用量": "Session usage",

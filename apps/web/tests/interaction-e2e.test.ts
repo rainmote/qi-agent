@@ -25,6 +25,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
   const root = await realpath(await mkdtemp("/tmp/qi-web-e2e-"));
   const project = join(root, "project"), initial = join(root, "initial");
   const preset = join(root, "presets", "web-e2e");
+  const ptcPreset = join(root, "presets", "web-ptc");
   const artifacts = process.env.QI_AGENT_E2E_ARTIFACTS;
   const env = { QI_AGENT_HOME: join(root, "home"), QI_AGENT_PRESET_USER_ROOT: join(root, "presets") };
   const previous = Object.fromEntries(Object.keys(env).map(key => [key, process.env[key]]));
@@ -40,9 +41,11 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
     if (failure) throw failure;
   };
   try {
-    for (const directory of [project, initial, preset, env.QI_AGENT_HOME]) await mkdir(directory, { recursive: true });
+    for (const directory of [project, initial, preset, ptcPreset, env.QI_AGENT_HOME]) await mkdir(directory, { recursive: true });
     await writeFile(join(preset, "preset.edn"), '{:name "离线 E2E" :description "Deterministic browser fixture" :order 0}\n');
     await copyFile(join(repository, "test/fixtures/web-interaction-mock.edn"), join(preset, "agent.edn"));
+    await writeFile(join(ptcPreset, "preset.edn"), '{:name "离线 PTC" :order 10}');
+    await copyFile(join(repository, "test/fixtures/web-ptc-mock.edn"), join(ptcPreset, "agent.edn"));
     Object.assign(process.env, env);
     host = await startWebHost({codexAuthFile:join(root,"fixture-only-missing-codex-auth.json"), port: 0, workspace: initial, stateDirectory: join(root, "web") });
     const environment = host.sessions.daemonEnvironment;
@@ -72,7 +75,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       if (url.origin !== origin) { errors.push(`Unexpected external browser request: ${url.origin}`); await route.abort(); return; }
       if (request.method() === "POST") {
         const body = request.postDataJSON(); calls.push({ path: url.pathname, body });
-        if (url.pathname === "/api/sessions" && body.presetId !== "web-e2e") {
+        if (url.pathname === "/api/sessions" && !["web-e2e", "web-ptc"].includes(body.presetId)) {
           errors.push("Attempted a non-fixture preset");
           await route.fulfill({ status: 400, json: { ok: false, error: { message: "Only the offline fixture is allowed" } } }); return;
         }
@@ -123,9 +126,9 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       await p.waitForURL(url => new URLSearchParams(url.hash.slice(1)).get("workspace") === workspace.id);
       await p.locator(".session-header-title button").waitFor();
     };
-    const add = async (path: string) => {
+    const add = async (path: string, presetId = "web-e2e") => {
       await p.getByRole("button", { name: "Agent 模式", exact: true }).click();
-      await p.locator('[role="menuitemradio"][data-preset-id="web-e2e"]').click();
+      await p.locator(`[role="menuitemradio"][data-preset-id="${presetId}"]`).click();
       await p.getByRole("button", { name: "选择工作区", exact: true }).click();
       await p.getByRole("menuitem", { name: "添加工作区…", exact: true }).click();
       const picker = p.getByRole("dialog", { name: "添加工作区", exact: true });
@@ -470,6 +473,31 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       assert.equal(await input.inputValue(), "Unsent draft stays here");
       assert.equal(await p.getByRole("button", { name: "继续生成", exact: true }).count(), 0);
       if (artifacts) await p.screenshot({ path: join(artifacts, "harness-real-continuation.png") });
+    });
+    await scenario("PTC reads two files and asks for approval before writing the program result", async () => {
+      const path = join(root, "ptc-project");
+      await mkdir(path);
+      await writeFile(join(path, "a"), "3");
+      await writeFile(join(path, "b"), "5");
+      await p.locator(".new-session").click();
+      await add(path, "web-ptc");
+      await trustDialog.getByRole("button", { name: "信任并继续", exact: true }).click();
+      await trustDialog.waitFor({ state: "hidden" });
+      await input.fill("Sum the two files");
+      await input.press("Enter");
+      const approval = p.getByRole("region", { name: "待确认操作", exact: true });
+      await approval.waitFor();
+      assert.equal(existsSync(join(path, "sum")), false);
+      await approval.getByRole("button", { name: "Allow once", exact: true }).click();
+      await p.getByText("PTC summary saved.", { exact: true }).waitFor();
+      assert.equal(await readFile(join(path, "sum"), "utf8"), "8");
+      const session = await latestSession(path);
+      const snapshot = await rpc<SessionSnapshot>(session.id, "session.snapshot");
+      const subcalls = snapshot.events.filter(e => e.type === "tool/call" && e.data["parent-call-id"] === "sum-program");
+      assert.deepEqual(subcalls.map(e => e.data.name), ["read", "read", "write"]);
+      const replies = snapshot.events.flatMap(e => e.type === "message" ? [e.data.message as {role: string; content: string}] : [])
+        .filter(m => m.role === "tool");
+      assert.deepEqual(replies.map(m => m.content), ["8"]);
     });
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ realWebE2E: "passed", externalModelCalls: 0, assertions: "browser + runtime snapshot + persisted trust + actual filesystem" }));

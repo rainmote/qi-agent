@@ -160,6 +160,12 @@ WebUI 默认从 `127.0.0.1:3080` 开始监听；若端口已占用，会持续�
 的会话由独立 Babashka Worker 执行，TUI 与 WebUI 共享同一份插件和 append-only session。
 架构、协议、安全边界与开发命令见 [WebUI 文档](docs/webui.md)。
 
+新会话可在 Web 的 Agent 模式菜单选 **PTC 模式**，或运行 `qi-agent new --preset ptc`。
+源码安装需在实际运行的 qi-agent 目录执行 `npm ci`（托管安装默认为 `~/.qi-agent/app`）。
+模型通过 `run_code` 运行 TypeScript，用 `await tools.read({path})` 等绑定调用当前工具。
+例如，用 `Promise.all` 读取一批文件，去重后只用 `inspect` 返回计数。每次子调用独立校验权限，
+时间线可展开查看参数、结果和审批。每段程序使用全新环境，变量的生命周期止于本次调用。
+
 默认使用官方 OpenAI Responses API：
 
 ```bash

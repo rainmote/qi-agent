@@ -596,3 +596,5 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 
 .virtualized-timeline .timeline-row:has(> .tool-card, > .message-process, > .context-snapshot, > .decision-row.allowed) { padding-bottom: 4px; }
 .virtualized-timeline .timeline-row:has(> .message-assistant:not(.message-process)) { padding-top: 12px; }
+
+.ptc-subcalls { margin-inline-start: 12px; border-inline-start: 1px solid var(--border-2); padding-inline-start: 6px; }

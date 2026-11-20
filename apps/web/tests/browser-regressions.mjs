@@ -423,19 +423,22 @@ try{
  }
  for(const width of [1440,320]){
   const {page,controls}=await fixture();
-  controls.presetCatalog=[{id:'standard',name:'标准模式',trust:'system',description:'标准任务说明'},
-   {id:'creator',name:'创造模式',trust:'system',description:'真实创造模式说明'}];
+  controls.presetCatalog=[{id:'standard',order:1,name:'标准模式',trust:'system',description:'标准任务说明'},
+   {id:'creator',order:3,name:'创造模式',trust:'system',description:'真实创造模式说明'},
+   {id:'ptc',order:2,name:'PTC 模式',trust:'system',description:'通过程序批量调用工具'}];
   await page.setViewportSize({width,height:844});await page.goto(base);await page.locator('.session-header-title button').waitFor();
   if(width===320)await page.getByRole('button',{name:'打开导航',exact:true}).click();
   await page.locator('.new-session').click();const trigger=page.getByRole('button',{name:'Agent 模式',exact:true});
   await trigger.click();let menu=page.getByRole('menu',{name:'Agent 模式',exact:true});
-  assert.equal(await menu.getByRole('menuitemradio').count(),2);await menu.getByText('真实创造模式说明',{exact:true}).waitFor();
+  assert.equal(await menu.getByRole('menuitemradio').count(),3);await menu.getByText('真实创造模式说明',{exact:true}).waitFor();
   await page.keyboard.press('Escape');assert.equal(await menu.count(),0);assert.equal(await trigger.evaluate(e=>e===document.activeElement),true);
   assert.equal(await trigger.getAttribute('data-preset-id'),'standard');
   await trigger.click();await page.keyboard.press('ArrowDown');await page.keyboard.press('Enter');
-  assert.equal(await trigger.getAttribute('data-preset-id'),'creator');assert.equal(await trigger.evaluate(e=>e===document.activeElement),true);
+  assert.equal(await trigger.getAttribute('data-preset-id'),'ptc');assert.equal(await trigger.evaluate(e=>e===document.activeElement),true);
   await trigger.click();await page.keyboard.press('Tab');assert.equal(await menu.count(),0);
-  assert.equal(await trigger.getAttribute('data-preset-id'),'creator');assert.equal(controls.submissions.length,0);
+  assert.equal(await trigger.getAttribute('data-preset-id'),'ptc');assert.equal(controls.submissions.length,0);
+  await trigger.click();await menu.locator('[data-preset-id="creator"]').click();
+  assert.equal(await trigger.getAttribute('data-preset-id'),'creator');
   await trigger.click();await menu.locator('[data-preset-id="standard"]').dblclick();await settle(page);
   assert.equal(await trigger.getAttribute('data-preset-id'),'standard');assert.equal(controls.submissions.length,0);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth>innerWidth),false);

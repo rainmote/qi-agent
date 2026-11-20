@@ -132,6 +132,11 @@
                        (some? strict) (assoc :strict strict))})
         (tools ctx)))
 
+(defn model-tool-schemas [ctx]
+  (if-let [schemas (:tool-schemas (service ctx :agent/session))]
+    (schemas)
+    (tool-schemas ctx)))
+
 (defn register-command!
   "Register a slash command `(fn [argument context])` as a reversible effect."
   [ctx {:keys [name description execute] :as command}]

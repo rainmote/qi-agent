@@ -105,7 +105,7 @@ truth, so closing a client detaches from work instead of terminating it.
 | [Git](https://git-scm.com/) | 2.30 | Managed installation and updates |
 | [Babashka](https://babashka.org/) | 1.13 | Runtime, profiles, and installer |
 | [Rust](https://www.rust-lang.org/tools/install) | 1.89 | Native daemon and terminal UI |
-| [Node.js](https://nodejs.org/) | 22.12 | Web UI and Web test suite only |
+| [Node.js](https://nodejs.org/) | 22.12 | Web UI, PTC mode, and the complete test suite |
 
 Linux and macOS are exercised in CI. Process sandboxing is currently strongest
 on macOS; read the [security model](#security-model) before enabling shell tools
@@ -229,6 +229,15 @@ Inside the TUI, inspect the canonical path before allowing it:
 Trust and approval are separate controls. Trust makes project resources and
 mutating capabilities eligible; approval policy still decides whether a
 specific action may run.
+
+### Use programmatic tool calling
+
+Choose **PTC 模式** in a new Web session or run `qi-agent new --preset ptc`.
+For a source installation run `npm ci` in the active qi-agent application checkout
+(default managed location `~/.qi-agent/app`). The model gets one tool, `run_code`,
+and a TypeScript SDK for the session's tools. For example, a program can read two
+files with `Promise.all` and send only their line counts back with `inspect`.
+Each nested call uses the normal trust and approval checks and appears in the transcript.
 
 ## Web UI
 

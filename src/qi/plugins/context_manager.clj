@@ -127,7 +127,7 @@
              (let [{current :messages revision :revision} ((:snapshot store))
                    request (pin-provider
                             (or request
-                                {:messages current :tools (kernel/tool-schemas ctx)
+                                {:messages current :tools (kernel/model-tool-schemas ctx)
                                  :system-prompt (when-let [prompt (:system-prompt (kernel/service ctx :agent/session))]
                                                   (prompt))
                                  :options (when provider {:provider provider})}))
