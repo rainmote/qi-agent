@@ -445,7 +445,7 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 .harness-model-menu .model-options button { color: var(--dsw-alias-label-primary); }
 .harness-model-menu .model-options button:is([aria-checked="true"],.is-active) { background: var(--dsw-alias-interactive-bg-hover); }
 .harness-model-menu .model-options button svg { color: var(--dsw-alias-label-primary); }
-.harness-model-menu .model-options button span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.harness-model-menu .model-options button span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .composer .model-trigger[aria-expanded="true"] { background: transparent; }
 .session-row.active { background: var(--dsw-alias-interactive-bg-hover); }
 @media (min-width:1024px) { .sidebar { border-right: 0; box-shadow: inset -.5px 0 var(--dsw-alias-border-l4); } }

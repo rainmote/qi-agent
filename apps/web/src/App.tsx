@@ -719,7 +719,6 @@ export function App() {
       const expanded = /@(file|session):"/.test(message) ? await api.resolveReferences(workspaceId, message) : message;
       if (!current()) return;
       const content = selectedAttachments.length ? [...(expanded ? [{ type: "text", text: expanded }] : []), ...selectedAttachments] : expanded;
-      let draftCatalog = models;
       const requestedModel = models?.providers.find(entry => entry.id === pendingModel) || readModelChoice();
       if (!activeSession && session && session.presetId !== pendingPreset) {
         await api.archiveSession(session.id);
@@ -732,13 +731,15 @@ export function App() {
         if (!current()) return;
         session = created.session;
         setDraftSession(session);
-        draftCatalog = created.snapshot.models;
-        showDraftModels(draftCatalog, requestedModel, pendingThinking);
+        showDraftModels(created.snapshot.models, requestedModel, pendingThinking);
         setPolicy(created.snapshot.policy || null);
       }
       // Check the worker's effective store/profile, before commands or model work.
       if (!await trust.check(session.id, current) || !current()) return;
       if (!activeSession) {
+        // A previous send may have switched the draft worker before a later operation failed.
+        const draftCatalog = await api.rpc<SessionSnapshot["models"]>(session.id, "model.list");
+        if (!current()) return;
         const selected = availableChoice(draftCatalog?.providers || [], requestedModel);
         if (selected && selected.id !== draftCatalog?.current?.id) {
           await api.rpc(session.id, "model.select", { provider: selected.id });

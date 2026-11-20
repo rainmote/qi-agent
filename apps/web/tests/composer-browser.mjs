@@ -69,7 +69,7 @@ async function checkRememberedModel(page, controls, { base, sessions, snapshot, 
   const [north, south] = catalog;
   controls.modelCatalog = { current: north, providers: catalog };
   const workerSnapshot = id => ({ ...snapshot(id, 0), models: controls.modelCatalog });
-  let rejectSwitch = false;
+  let rejectSwitch = false, rejectSnapshot = false;
   const selections = [], submissions = [];
   await page.route('**/api/sessions/*/open', route => {
     const session = sessions.find(entry => route.request().url().endsWith('/' + entry.id + '/open'));
@@ -81,7 +81,10 @@ async function checkRememberedModel(page, controls, { base, sessions, snapshot, 
   await page.route('**/api/sessions/*/rpc', async route => {
     const { method, params } = route.request().postDataJSON();
     if (method === 'turn.submit') submissions.push(controls.modelCatalog.current.id);
-    if (method === 'session.snapshot') return route.fulfill({ json: { ok: true, result: workerSnapshot('B') } });
+    if (method === 'session.snapshot') {
+      if (rejectSnapshot) return route.fulfill({ status: 400, json: { ok: false, error: { message: 'Snapshot refused' } } });
+      return route.fulfill({ json: { ok: true, result: workerSnapshot('B') } });
+    }
     if (method !== 'model.select') return route.fallback();
     selections.push(params.provider);
     const selected = controls.modelCatalog.providers.find(entry => entry.id === params.provider);
@@ -127,11 +130,25 @@ async function checkRememberedModel(page, controls, { base, sessions, snapshot, 
   await page.reload();
   await trigger.filter({ hasText: 'North / Shared' }).waitFor();
   await page.locator('.composer textarea').fill('first message');
-  await Promise.all([
-    page.waitForResponse(response => response.request().postDataJSON()?.method === 'turn.submit'),
-    page.getByRole('button', { name: '发送消息', exact: true }).click(),
+  const send = () => page.getByRole('button', { name: '发送消息', exact: true }).click();
+  const submit = () => Promise.all([
+    page.waitForResponse(response => response.request().postDataJSON()?.method === 'turn.submit'), send(),
   ]);
+  await submit();
   assert.deepEqual(submissions, [north.id]);
+
+  await page.locator('.new-session').click();
+  await choose('South');
+  rejectSnapshot = true;
+  await page.locator('.composer textarea').fill('retained draft');
+  await send();
+  await page.getByText('Snapshot refused', { exact: true }).waitFor();
+  assert.equal(controls.modelCatalog.current.id, south.id);
+  assert.equal(await page.locator('.composer textarea').inputValue(), 'retained draft');
+  rejectSnapshot = false;
+  await choose('North');
+  await submit();
+  assert.deepEqual(submissions, [north.id, north.id]);
 
   controls.modelCatalog = { current: south, providers: [south] };
   const previousCount = selections.length;
