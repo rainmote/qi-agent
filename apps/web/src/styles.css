@@ -466,6 +466,11 @@ svg { flex: 0 0 auto; }
 .decision-row.denied, .inline-error { background: rgba(242,90,90,.1); color: var(--danger); }
 .decision-row svg { width: 14px; height: 14px; }
 .run-outcome { margin: 0 0 22px; padding: 9px 12px; border-left: 2px solid var(--text-3); color: var(--text-3); font-size: 12px; overflow-wrap: anywhere; }
+.interruption-card { margin-top: 10px; color: var(--text-2); line-height: 1.6; }
+.interruption-card p { margin: 4px 0; }
+.interruption-card > div { padding-top: 6px; }
+.interruption-card summary { cursor: pointer; color: var(--text-3); }
+.interruption-card pre { max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .run-outcome.failed { border-color: var(--danger); color: var(--danger); }
 .run-outcome .button { display: block; margin-top: 8px; }
 .context-snapshot { margin: 0 0 18px; color: var(--text-2); font-size: 12px; }

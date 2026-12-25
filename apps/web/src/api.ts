@@ -1,7 +1,9 @@
+import { matchesResend, resendReceipt, type ResendIdentity } from "./resend";
+import type { ReviewHistory, ReviewPage } from "../../web-host/git-review";
 import { mutation } from "../../shared/methods";
 import { uiText as t } from "./i18n";
 import type { AttachmentRef, ChangeSet, FileListing, FilePreview } from "../../web-host/workspace-files";
-import type { AgentPresetSummary, HostEvent, ProviderInput, ProviderModelSettings, ProviderPreset, ProviderSettings, ProviderReloadResult,
+import type { DurableEvent, AgentPresetSummary, HostEvent, ProviderInput, ProviderModelSettings, ProviderPreset, ProviderSettings, ProviderReloadResult,
   SessionSnapshot, SessionSummary, Workspace } from "./types";
 
 interface ApiEnvelope<T> {
@@ -34,7 +36,7 @@ export interface PendingOperation {
   params: Record<string, unknown>;
 }
 export interface OperationStatus {
-  status: "not_found" | "pending" | "completed" | "failed";
+  status: "not_found" | "pending" | "completed" | "failed" | "retired";
   result?: unknown;
   error?: { message?: string };
 }
@@ -65,19 +67,78 @@ async function submitOperation<T>(operation: PendingOperation): Promise<T> {
     const result = await request<T>(`/api/sessions/${encodeURIComponent(operation.sessionId)}/rpc`, {
       method: "POST", body: JSON.stringify(operation),
     });
+    if (operation.params.resend) {
+      const receipt = result as { accepted?: boolean; "run-id"?: string; resend?: unknown };
+      if (receipt?.accepted !== true || !receipt["run-id"]
+        || !matchesResend(receipt.resend, operation.params.resend as ResendIdentity)) throw unknownOutcome(operation);
+    }
     clearOperation(operation);
     return result;
   } catch (error) {
-    if ((error as { definitive?: boolean }).definitive && !uncertainOperation(error)) {
+    if ((error as { definitive?: boolean }).definitive && !uncertainOperation(error)
+      && !(operation.params.resend && (error as { data?: { status?: string } }).data?.status === "pending")) {
       clearOperation(operation);
       throw error;
     }
     throw unknownOutcome(operation);
   }
 }
+interface RetiredResend {
+  commandId: string;
+  identity: ResendIdentity;
+  fence: string;
+  run: string | null;
+}
+const auditKey = (session: string) => `qi-agent.retired-resends:${session}`;
+function retiredResends(session: string): RetiredResend[] {
+  const entries = JSON.parse(sessionStorage.getItem(auditKey(session)) || "[]") as RetiredResend[];
+  return entries.filter(entry => entry.identity.session_id === session);
+}
+
+interface AuditSnapshot extends SessionSnapshot {
+  resend_audit?: { generation: string; records: DurableEvent[]; retired_by?: Pick<DurableEvent, "id" | "type" | "seq"> };
+}
+
+async function reconcileResend(operation: PendingOperation, onlyRetire = false): Promise<OperationStatus> {
+  const id = operation.sessionId;
+  const identity = operation.params.resend as ResendIdentity;
+  const snapshot = await request<AuditSnapshot>(`/api/sessions/${encodeURIComponent(id)}/rpc`, {
+    method: "POST", body: JSON.stringify({ method: "session.snapshot", params: { limit: 1, resend_lookup: identity } }),
+  });
+  if (snapshot.session_id !== id || identity.session_id !== id || !identity.confirmed) return { status: "pending" };
+  if (pendingOperation(id)?.commandId !== operation.commandId)
+    return { status: retiredResends(id).some(item => item.commandId === operation.commandId) ? "retired" : "pending" };
+  const audit = snapshot.resend_audit;
+  if (audit && audit.generation !== identity.generation) return { status: "pending" };
+  // With an older unpaged response require the original branch and its next
+  // durable fence in order. A different session or a truncated page is no proof.
+  const events = snapshot.events;
+  const isFence = (event: DurableEvent) => ["session/clear", "session/fork"].includes(event.type);
+  const index = identity.generation === "initial" ? -1 : events.findIndex(e => isFence(e) && e.id === identity.generation);
+  if (!audit && (snapshot.history || (index < 0 && identity.generation !== "initial"))) return { status: "pending" };
+  const tail = audit?.records ?? events.slice(index + 1);
+  const fence = audit ? audit.retired_by : tail.find(isFence);
+  const records = fence ? tail.filter(e => e.seq < fence.seq) : tail;
+  const run = resendReceipt(records, identity, identity.generation)?.run ?? null;
+  if (fence && fence.id && fence.id !== identity.generation && Number.isSafeInteger(fence.seq) && fence.seq > 0
+    && ["session/clear", "session/fork"].includes(fence.type)) {
+    // Persist audit identity first. Never copy the old message/attachments or
+    // offer a retry. A historical admission is not a current-generation success.
+    const entries = retiredResends(id).filter(item => item.commandId !== operation.commandId);
+    entries.push({ commandId: operation.commandId, identity, fence: fence.id, run });
+    sessionStorage.setItem(auditKey(id), JSON.stringify(entries));
+    clearOperation(operation);
+    return { status: "retired" };
+  }
+  if (onlyRetire || !run || fence) return { status: "pending" };
+  clearOperation(operation);
+  return { status: "completed" };
+}
+
 async function operationStatus(id: string): Promise<OperationStatus> {
   const operation = pendingOperation(id);
   if (!operation) throw new Error(t("没有需要核对的操作"));
+  if (operation.params.resend) return reconcileResend(operation);
   const result = await request<OperationStatus>(
     `/api/sessions/${encodeURIComponent(id)}/operations/${encodeURIComponent(operation.commandId)}`);
   if (result.status === "completed" || result.status === "failed") clearOperation(operation);
@@ -86,6 +147,8 @@ async function operationStatus(id: string): Promise<OperationStatus> {
 
 export const api = {
   workspaceFiles: {
+    gitReview: (id: string, session: string, query: Record<string, string>, signal: AbortSignal) =>
+      request<ReviewHistory | ReviewPage>(`/api/workspaces/${encodeURIComponent(id)}/git-review?${new URLSearchParams({ ...query, session })}`, { signal }),
     list: (id: string, path: string, signal: AbortSignal) => request<FileListing>(`/api/workspaces/${encodeURIComponent(id)}/files?path=${encodeURIComponent(path)}`, { signal }),
     search: (id: string, query: string, signal: AbortSignal) => request<FileListing>(`/api/workspaces/${encodeURIComponent(id)}/search?q=${encodeURIComponent(query)}`, { signal }),
     preview: (id: string, path: string, signal: AbortSignal) => request<FilePreview>(`/api/workspaces/${encodeURIComponent(id)}/preview?path=${encodeURIComponent(path)}`, { signal }),
@@ -125,11 +188,11 @@ export const api = {
     }),
   openSession: (id: string) =>
     request<{ session: SessionSummary; snapshot: SessionSnapshot; eventCursor?: string }>(
-      `/api/sessions/${encodeURIComponent(id)}/open`, { method: "POST", body: "{}" }),
+      `/api/sessions/${encodeURIComponent(id)}/open`, { method: "POST", headers: { "x-qi-history": "1" }, body: "{}" }),
   forkSession: (id: string, name?: string) =>
     request<{ session: SessionSummary; snapshot: SessionSnapshot; eventCursor?: string }>(
       `/api/sessions/${encodeURIComponent(id)}/fork`, {
-        method: "POST",
+        method: "POST", headers: { "x-qi-history": "1" },
         body: JSON.stringify({ name }),
       }),
   archiveSession: (id: string) => request<{ archived: boolean }>(
@@ -140,10 +203,13 @@ export const api = {
     directories: Array<{ name: string; path: string }>;
   }>(`/api/directories${path ? `?path=${encodeURIComponent(path)}` : ""}`),
   pendingOperation,
+  retiredResends,
+  retireIfCleared: (operation: PendingOperation) => reconcileResend(operation, true),
   operationStatus,
   retryOperation: async (id: string) => {
     const operation = pendingOperation(id);
     if (!operation) throw new Error(t("没有需要核对的操作"));
+    if (operation.params.resend) throw unknownOutcome(operation);
     const status = await operationStatus(id);
     if (status.status === "not_found") {
       const current = pendingOperation(id);
@@ -177,8 +243,8 @@ export const api = {
     onStatus: (connected: boolean) => void,
     onSnapshot?: (snapshot: SessionSnapshot) => void,
     onRecoveryWarning?: (message: string) => void, eventCursor?: string) => {
-    const source = new EventSource(`/api/sessions/${encodeURIComponent(id)}/events${
-      eventCursor ? `?after=${encodeURIComponent(eventCursor)}` : ""}`);
+    const source = new EventSource(`/api/sessions/${encodeURIComponent(id)}/events?history=1${
+      eventCursor ? `&after=${encodeURIComponent(eventCursor)}` : ""}`);
     source.addEventListener("ready", () => onStatus(true));
     source.addEventListener("snapshot", (raw) => {
       const value = JSON.parse((raw as MessageEvent).data) as {

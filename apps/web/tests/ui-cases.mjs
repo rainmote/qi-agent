@@ -1,5 +1,6 @@
 // Reviewed UI case catalog. IDs and assertion names are part of acceptance.
 export const composerSpecs = [
+  { id: 'mcp-import-selection', width: 1250, height: 760, trust: 'allow', mcp: true },
   { id: 'trusted-stats-1440', width: 1440, height: 900, trust: 'allow', stats: true },
   { id: 'trusted-stats-320', width: 320, height: 844, trust: 'allow', stats: true },
   { id: 'trusted-stats-light', width: 1440, height: 900, trust: 'allow', stats: true, theme: 'light' },
@@ -39,6 +40,25 @@ export const composerAssertions = [
 const common = ['no horizontal overflow', 'no runtime mutation'];
 const density = ['all replies retained once', 'all seven calls accessible once', 'dense tool rows', 'bounded process panels', 'keyboard disclosure', 'tool details retained on group reopen'];
 export const transcriptSpecs = [
+  { id: 'transcript-paged-recovery', width: 1280, height: 900, mode: 'standard', kind: 'paged-recovery',
+    assertions: ['discard restores across boundary', 'resend needs both facts', 'lost job stays unknown', 'clear retires actions', ...common] },
+  { id: 'transcript-resend-320', width: 320, height: 900, mode: 'standard', kind: 'resend',
+    assertions: ['only discarded follow-up eligible', 'cancel preserves draft', 'orphan disables resend',
+      'accepted run survives reload', 'live clear archives only the old operation', ...common] },
+  { id: 'transcript-draft-recovery', width: 1280, height: 1000, mode: 'standard', kind: 'draft',
+    assertions: ['only discarded after reload', 'invalid attachment blocks', 'replacement requires consent',
+      'double click restores once', 'late events stay retired', 'restored text stays in session', 'late validation cannot cross sessions', ...common] },
+  { id: 'transcript-interruption-320', width: 320, height: 900, mode: 'standard', kind: 'interruption',
+    assertions: ['receipts survive two reloads', 'original evidence accessible', 'run starts on previous page', 'receipt cut keeps both checks',
+      'originals fetched by exact generation and sequence', 'only model failure continues', ...common] },
+  { id: 'transcript-instruction-changes', width: 390, height: 844, mode: 'verbose', kind: 'instructions',
+    assertions: ['step two live', 'same after reset', 'same across pages', 'no credential text', 'legacy gap', ...common] },
+  { id: 'transcript-history-anchor', width: 1100, height: 800, mode: 'verbose', kind: 'history',
+    assertions: ['bounded first screen', 'cursor requested', 'stable anchor', ...common] },
+  { id: 'transcript-git-review-320', width: 320, height: 900, kind: 'git',
+    assertions: ['two commit selectors', 'patch visible', 'progress scoped to pair', 'pagination and binary', ...common] },
+  { id: 'transcript-background-jobs', width: 1440, height: 900, kind: 'jobs', live: true,
+    assertions: ['only background jobs', 'terminal receipts retained', 'commands hidden', ...common] },
   ...[1440, 320].flatMap(width => [false, true].map(live => ({
     id: `transcript-command-summary-${live ? 'live' : 'history'}-${width}`, width, height: 1000,
     mode: live ? 'detailed' : 'standard', kind: 'summary', live,
@@ -60,6 +80,6 @@ export const transcriptSpecs = [
     assertions: ['overflowing group is scrollable', 'panel capped at half viewport', 'last tool reachable', ...common] },
 ];
 export const suites = {
-  composer: { script: 'composer-browser.mjs', specs: composerSpecs.map(spec => ({ ...spec, assertions: composerAssertions })) },
+  composer: { script: 'composer-browser.mjs', specs: composerSpecs.map(spec => ({ ...spec, assertions: spec.mcp ? [...composerAssertions, "local MCP preview", "explicit MCP exposure and revoke"] : composerAssertions })) },
   transcript: { script: 'transcript-browser.mjs', specs: transcriptSpecs },
 };

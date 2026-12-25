@@ -46,3 +46,9 @@
   .management-panel { padding: 20px 16px; }
   .plugin-install-form, .plugin-package { padding: 16px; }
 }
+
+.mcp-panel summary { font-weight: 600; cursor: pointer; }
+.mcp-panel article { margin-top: 12px; }
+.mcp-tools { max-height: min(40vh, 320px); overflow-y: auto; margin-top: 12px; }
+.mcp-tools label { display: flex; align-items: center; gap: 8px; padding-block: 6px; }
+.mcp-tools input { flex: none; }

@@ -137,3 +137,90 @@
         (is (thrown-with-msg? Exception #"changed since resource approval" ((:execute tool) args {:approval approval})))
         (is (str/includes? (:text ((:execute tool) args {:approval ((:approval-target tool) args)})) "resource")))
       (finally (kernel/dispose-all! ctx)))))
+
+(deftest imported-catalog-is-opt-in-and-generation-bound
+  (let [{:keys [ctx runtime trusted approved approvals]} (fixture {})
+        invoke (:invoke! (kernel/service ctx :remote/registry))
+        calls (atom []) spawns (atom 0) requests (atom []) next-call (atom nil)
+        directory (fs/create-temp-dir)
+        server (fn [label]
+                 (transport-test/fixture
+                  (fn [request]
+                    (let [{:keys [id method params]} (json/parse-string (slurp (:body request)) true)]
+                      (swap! calls conj [label method (:name params)])
+                      (transport-test/reply
+                       id (case method
+                            "server/discover" transport-test/discovery
+                            "tools/list" {:tools (mapv #(hash-map :name (str "echo" %) :inputSchema {:type "object"}) (range 20))}
+                            "tools/call" {:content [{:type "text" :text "offline"}]}))))))
+        a (server "a") b (server "b")
+        config {:servers [{:id "a" :url (:url a)} {:id "b" :url (:url b)}]}
+        status #(invoke "mcp.status" {})
+        select! (fn [i tools]
+                  (let [{:keys [id generation]} (nth (:servers (status)) i)]
+                    (invoke "mcp.select" {:server id :generation generation :tools tools})))
+        generate (fn [{:keys [tools]}]
+                   (swap! requests conj (set (filter #(str/starts-with? % "mcp__") (map #(get-in % [:function :name]) tools))))
+                   (if-let [tool @next-call]
+                     (do (reset! next-call nil)
+                         {:message {:role "assistant" :tool_calls [{:type "function" :id (str (random-uuid))
+                                                                    :function {:name tool :arguments "{}"}}]}
+                          :finish-reason "tool_calls"})
+                     {:message {:role "assistant" :content "done"} :finish-reason "stop"}))]
+    (try
+      (plugin/load-all! ctx [{:ns 'qi.plugins.session :config {:path (str (fs/path directory "session.jsonl"))}}
+                             {:ns 'qi.plugins.mock :config {:generate generate}} {:ns 'qi.plugins.runtime}])
+      (with-redefs [stdio/connect! (fn [_] (swap! spawns inc))]
+        (is (some? ((:method (kernel/service ctx :remote/registry)) "mcp.import")))
+        (doseq [bad [{:command "sh"} {:headers {:Authorization "fixture"}} {:enabled true}
+                     {:url "https://user:pass@host/mcp"} {:url "https://host/mcp?key=fixture"}
+                     {:url "https://host/fixture"}]]
+          (is (thrown? Exception (invoke "mcp.import" (update-in config [:servers 0] merge bad)))))
+        (is (empty? @approvals))
+        (reset! trusted false)
+        (is (thrown-with-msg? Exception #"trusted" (invoke "mcp.import" config)))
+        (reset! trusted true) (reset! approved :deny)
+        (is (thrown-with-msg? Exception #"approved" (invoke "mcp.import" config)))
+        (is (empty? (:servers (status))))
+        (reset! approved :allow)
+        (is (= [false false] (mapv :connected (:servers (invoke "mcp.import" config)))))
+        (is (empty? @calls))
+        (is (zero? @spawns))
+        (doseq [id ["a" "b"]] (invoke "mcp.control" {:server id :action "connect"}))
+        (is (= [20 20] (mapv #(count (:tools %)) (:servers (status)))))
+        (let [run (kernel/service ctx :agent/run)
+              names ["mcp__a__echo1" "mcp__a__echo2" "mcp__b__echo3"]
+              generation (get-in (status) [:servers 0 :generation])]
+          (run "before")
+          (is (= [#{}] @requests))
+          (is (thrown? Exception (select! 0 [(last names)])))
+          (reset! approved :deny)
+          (is (thrown? Exception (select! 0 (subvec names 0 2))))
+          (reset! approved :allow)
+          (select! 0 (subvec names 0 2)) (select! 1 [(last names)])
+          (reset! next-call (first names))
+          (run "invoke")
+          (is (= [(set names) (set names)] (vec (rest @requests))))
+          (is (= ["a" "tools/call" "echo1"] (last @calls)))
+          (is (= (first names) (:tool (last @approvals))))
+          (let [old (kernel/tool ctx (first names)) approval ((:approval-target old) {})]
+            ((:reconnect! runtime) "a")
+            (is (nil? (kernel/tool ctx (first names))))
+            (is (thrown? Exception (invoke "mcp.select" {:server "a" :generation generation :tools [(first names)]})))
+            (select! 0 [(first names)])
+            (is (thrown? Exception ((:execute old) {} {:approval approval})))
+            (is (thrown? Exception ((:execute (kernel/tool ctx (first names))) {} {:approval approval}))))
+          (reset! approved :deny)
+          (reset! next-call (first names))
+          (run "deny a selected tool")
+          (is (= (first names) (:tool (last @approvals))))
+          (reset! approved :allow)
+          (invoke "mcp.control" {:server "a" :action "refresh"})
+          (is (empty? (get-in (status) [:servers 0 :selected])))
+          (is (nil? (kernel/tool ctx (first names))))
+          (select! 0 [(first names)])
+          (select! 0 []) (select! 1 [])
+          (run "revoked")
+          (is (empty? (last @requests)))
+          (is (= 1 (count (filter #(= "tools/call" (second %)) @calls))))))
+      (finally (kernel/dispose-all! ctx) ((:stop a)) ((:stop b)) (fs/delete-tree directory)))))

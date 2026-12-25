@@ -90,9 +90,9 @@ export class SessionManager {
     this.#starting.set(worker, workspace.id);
   }
 
-  private async snapshot(worker: AgentWorker): Promise<{ snapshot: unknown; eventCursor?: string }> {
-    return typeof worker.snapshot === "function" ? worker.snapshot()
-      : { snapshot: await worker.call("session.snapshot") };
+  private async snapshot(worker: AgentWorker, paged = false): Promise<{ snapshot: unknown; eventCursor?: string }> {
+    return typeof worker.snapshot === "function" ? worker.snapshot(paged)
+      : { snapshot: await worker.call("session.snapshot", paged ? { limit: 200 } : {}) };
   }
 
   private async loadProfiles(): Promise<void> {
@@ -291,16 +291,16 @@ export class SessionManager {
     }
   }
 
-  async open(id: string): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
-    return this.withSessionOperation(id, () => this.openUnlocked(id));
+  async open(id: string, paged = false): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
+    return this.withSessionOperation(id, () => this.openUnlocked(id, paged));
   }
 
-  private async openUnlocked(id: string): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
+  private async openUnlocked(id: string, paged = false): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
     const existing = this.#open.get(id);
     if (existing) {
       this.workspaces.get(existing.summary.workspaceId);
       existing.worker.authorize?.();
-      const snapshot = await this.snapshot(existing.worker);
+      const snapshot = await this.snapshot(existing.worker, paged);
       // A resident worker can append a title or label after it was opened.
       // Reloading the Web client must not restore its creation-time metadata.
       const refreshed = await this.catalog.describe(existing.summary.path, existing.summary.workspaceId);
@@ -323,9 +323,9 @@ export class SessionManager {
     this.#daemonWorkspace = workspace;
     try {
       this.prepare(worker, workspace, valid);
-      await worker.start();
+      await worker.start(paged);
       valid();
-      const snapshot = await this.snapshot(worker);
+      const snapshot = await this.snapshot(worker, paged);
       // Startup plugins may append metadata while recovering an older
       // session (for example, an automatic title). Return that current
       // metadata instead of the catalog snapshot captured before startup.
@@ -347,8 +347,8 @@ export class SessionManager {
     }
   }
 
-  async fork(id: string, name?: string): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
-    const source = await this.open(id);
+  async fork(id: string, name?: string, paged = false): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
+    const source = await this.open(id, paged);
     const valid = this.lease(source.summary.workspaceId);
     const destination = join(dirname(source.summary.path),
       `${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}-${randomUUID().slice(0, 8)}.jsonl`);
@@ -367,10 +367,10 @@ export class SessionManager {
     this.#daemonWorkspace = workspace;
     try {
       this.prepare(worker, workspace, valid);
-      await worker.start();
+      await worker.start(paged);
       valid();
       if (name?.trim()) await worker.call("session.rename", { name: name.trim() });
-      const snapshot = await this.snapshot(worker);
+      const snapshot = await this.snapshot(worker, paged);
       const summary = await this.catalog.describe(result.path, workspace.id);
       if (!summary) throw new Error("Forked session did not initialize");
       const open = { summary: {
@@ -392,10 +392,12 @@ export class SessionManager {
     }
   }
 
-  async worker(id: string): Promise<AgentWorker> {
+  async worker(id: string, openWorkspaceId?: string): Promise<AgentWorker> {
     return this.withSessionOperation(id, async () => {
       const existing = this.#open.get(id);
-      if (!existing) return (await this.openUnlocked(id)).worker;
+      if (openWorkspaceId !== undefined && existing?.summary.workspaceId !== openWorkspaceId)
+        throw new Error("Review requires an open session in this workspace");
+      if (!existing) return (await this.openUnlocked(id, true)).worker;
       this.workspaces.get(existing.summary.workspaceId);
       existing.worker.authorize?.();
       return existing.worker;

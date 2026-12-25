@@ -2,7 +2,9 @@
   "Frontend-neutral remote methods exposed by the agent worker."
   (:require [qi.attachments :as attachments]
             [qi.command :as command]
+            [qi.resend :as resend]
             [qi.kernel :as kernel]
+            [qi.history :as history]
             [qi.session-preferences :as preferences]
             [clojure.java.io :as io])
   (:import [java.time Instant]))
@@ -103,7 +105,18 @@
        :input_limit (:input-limit budget)
        :fits (:fits? budget)})))
 
-(defn- session-snapshot [ctx]
+(defn- background-jobs [manager events]
+  ;; The manager may retain jobs across a clear. Never repopulate a cleared
+  ;; conversation from that cache, including when the fence is off-page.
+  (let [fence (some #(when (#{"session/clear" "session/fork"} (:type %)) (:seq %)) (rseq events))
+        visible (when fence
+                  (into #{} (keep #(when (= "job/started" (:type %)) (get-in % [:data :job-id])))
+                        (subvec events fence)))]
+    (->> ((:list manager))
+         (filter #(or (nil? visible) (contains? visible (:job-id %))))
+         (mapv #(select-keys % [:job-id :status :description :source-call-id])))))
+
+(defn- session-snapshot [ctx params]
   (let [store (kernel/require-service ctx :session/store)
         session (kernel/require-service ctx :agent/session)
         models (kernel/service ctx :llm/registry)
@@ -115,13 +128,19 @@
         approval-policy (kernel/service ctx :approval/policy)
         repl (kernel/service ctx :execution/repl)
         subagents (kernel/service ctx :subagents/runtime)
-        durable-state (kernel/service ctx :agent/durable-state)]
+        durable-state (kernel/service ctx :agent/durable-state)
+        events ((:events store))
+        state ((:state session))]
+    (merge (if (:limit params) (history/page events params) {:events events})
+           (when-let [identity (:resend_lookup params)]
+             {:resend_audit (resend/audit events (:session-id store) identity)})
     {:session_id (:session-id store)
      :path (:path store)
-     :cursor (or (:seq (last ((:events store)))) 0)
-     :events ((:events store))
-     :preferences (preferences/snapshot ((:events store)))
-     :state ((:state session))
+     :cursor (or (:seq (last events)) 0)
+     :preferences (preferences/snapshot events)
+     :state (if (:limit params) (history/compact-state state events) state)
+     :background_jobs (when-let [manager (kernel/service ctx :execution/jobs)]
+                        (background-jobs manager events))
      :models (when models
                {:current (public-provider ((:current models)))
                 :providers ((:providers models))})
@@ -136,7 +155,7 @@
              (if-let [status (:status repl)]
                (status)
                (select-keys repl [:backend :sandbox :available? :reason])))
-     :durable_state (when durable-state ((:snapshot durable-state)))}))
+     :durable_state (when durable-state ((:snapshot durable-state)))})))
 
 (defn- received-message [store message-id]
   (when message-id
@@ -170,8 +189,8 @@
                 empty-params {:type "array"}
                 (fn [_] ((:methods registry))))
        (method! "session.snapshot" "Return a replayable session snapshot."
-                empty-params {:type "object"}
-                (fn [_] (session-snapshot ctx)))
+                (object-params {"limit" history/limit-schema "resend_lookup" resend/schema}) {:type "object"}
+                (fn [params] (session-snapshot ctx params)))
        (method! "session.summary" "Return compact lifecycle and activity metadata."
                 empty-params {:type "object"}
                 (fn [_] (session-summary ctx)))
@@ -188,15 +207,20 @@
                                {:response_detail response_detail})]
                     (kernel/emit! ctx :session/event event)
                     {:response_detail response_detail :event event})))
-       (method! "session.events" "Return durable events after a cursor."
-                (object-params {"after" {:type "integer" :minimum 0}})
+       (method! "session.events" "Replay after a cursor or read a generation-bound page before a sequence."
+                (object-params {"after" {:type "integer" :minimum 0}
+                                "before" {:type "integer" :minimum 1}
+                                "generation" {:type "integer" :minimum 0}
+                                "limit" history/limit-schema})
                 {:type "object"}
-                (fn [{:keys [after]}]
-                  (let [events ((:events-after store) (or after 0))]
-                    {:session_id (:session-id store)
-                     :after (or after 0)
-                     :cursor (or (:seq (last events)) (or after 0))
-                     :events events})))
+                (fn [{:keys [after before limit generation] :as params}]
+                  (if (or before limit generation)
+                    (assoc (history/page ((:events store)) params) :session_id (:session-id store))
+                    (let [events ((:events-after store) (or after 0))]
+                      {:session_id (:session-id store)
+                       :after (or after 0)
+                       :cursor (or (:seq (last events)) (or after 0))
+                       :events events}))))
        (method! "session.rename" "Rename the current session."
                 (object-params {"name" {:type "string" :minLength 1}}
                                "name")
@@ -208,8 +232,7 @@
        (method! "session.clear" "Clear the active conversation branch."
                 empty-params {:type "object"}
                 (fn [_]
-                  ((:clear! store))
-                  (let [event (last ((:events store)))]
+                  (let [event ((:clear! store))]
                     (kernel/emit! ctx :session/event event)
                     {:cleared true :event event})))
        (method! "session.compact" "Compact old session messages."
@@ -236,14 +259,19 @@
                 (object-params
                  {"message" attachments/content-schema
                   "request_id" {:type "string" :minLength 1}
+                  "resend" resend/schema
                   "options" {:type "object"}}
                  "message")
                 {:type "object"}
-                (fn [{:keys [message options request_id]}]
+                (fn [{:keys [message options request_id resend]}]
+                  (when (or (contains? options :resend) (and resend (seq options)))
+                    (throw (ex-info "Resend cannot override run options" {:retryable false})))
                   (attachments/validate-user-content! ctx message)
                   (let [request-id (or request_id (str (random-uuid)))
-                        {:keys [task result]}
-                        ((:submit! session) message (or options {}))]
+                        {:keys [task result run-id]}
+                        (if resend
+                          ((:resend! session) message (assoc resend :request_id request-id))
+                          ((:submit! session) message (or options {})))]
                     (swap! tasks conj task)
                     (future
                       (let [{:keys [ok value error]} @result]
@@ -255,7 +283,8 @@
                             :error {:message (ex-message error)
                                     :data (ex-data error)}}))
                         (swap! tasks disj task)))
-                    {:accepted true :request_id request-id})))
+                    (cond-> {:accepted true :request_id request-id}
+                      resend (assoc :run-id run-id :resend resend)))))
        (method! "turn.steer" "Queue steering content for the active turn."
                 (object-params {"message" attachments/content-schema}
                                "message")

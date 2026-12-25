@@ -72,6 +72,52 @@ explicit reconnect. All HTTP response bodies/SSE streams and stdio messages are
 bounded. HTTP redirects are disabled. A bounded response does not guarantee a
 remote tool performed only bounded work.
 
+## Import a Codex HTTP fragment in Web
+
+In an open session choose **插件 → MCP 配置与工具**. Paste only the MCP
+tables you want to migrate. For example, this synthetic fragment previews two
+servers without contacting either one.
+
+```toml
+[mcp_servers.docs]
+url = "https://docs.example/mcp"
+
+[mcp_servers.search]
+url = "https://search.example/mcp"
+```
+
+Preview runs entirely in the browser and clears the source field. It reads no
+files, looks up no environment variables, and sends no pasted text to the worker.
+The panel reads existing status separately. Opening or cancelling a preview
+cannot spawn a server, start discovery, or change existing registrations.
+The supported subset is 1–32 unique bare server IDs, one double-quoted literal
+URL each, whitespace and comments, up to 65,536 UTF-16 code units. Only HTTPS
+or HTTP on 127.0.0.1 or localhost with an optional port and the exact path
+`/mcp` are supported. Use public host names and non-secret labels. Omit
+credentials. Commands, environment, headers, userinfo, queries, fragments,
+arbitrary paths, unrelated tables and unknown options invalidate the entire
+fragment. There is no full-file import or general TOML evaluation.
+
+Review the endpoints and current server IDs before confirming. Approval replaces
+**all** worker MCP configuration and disconnects previous servers. Nothing is
+saved to a profile. Connect each imported server explicitly, review its untrusted
+catalog, check the desired tools and apply the selection. Each server starts
+with zero exposed tools. Refresh, reconnect and disconnect clear its selection.
+Revoke all on each server to remove its tools from future requests. Revocation
+does not undo a dispatched call. For unknown results reconcile first, then reload
+status. Existing profiles and ACP configuration keep their original behavior.
+
+### Registry and E1 integration
+
+Only the selected definitions are registered through `kernel/register-tool!`.
+E1 should take the current `kernel/tool-schemas` for each request, intersect it
+with any further restrictions and discard cached schemas on registration changes.
+Never reconstruct tools from the discovery list. The two built-in resource tools
+remain independently gated. Count only `mcp__` names for external tool exposure.
+Keep the existing tool contract, trust checks, policy receipts, resolved approval
+target and generation checks on execution. Reconcile these boundaries against
+the integrated E1 candidate before release.
+
 ## Protocol scope
 
 The general client supports MCP `2026-07-28` discovery and per-request metadata,
@@ -142,9 +188,16 @@ Load remote-registry before these plugins. Available RPC methods:
 | Method | Parameters | Behavior |
 | --- | --- | --- |
 | `mcp.status` | `{}` | Read-only, no network or credential reads. |
+| `mcp.import` | `{servers: [{id, url}]}` | Blocking, approved replacement with disconnected on-demand servers. |
+| `mcp.select` | `{server, generation, tools: [...]}` | Blocking, complete public-name selection per imported server. Nonempty exposure requires approval. An empty array revokes. |
 | `mcp.control` | `{server, action}` | `connect`, `reconnect`, `refresh`, or `disconnect`; blocking entry. |
 | `mcp.configure` | `{servers: [...]}` | Approved worker-scoped replacement; forces `enabled:false`; blocking entry. |
 | `web.status` | `{}` | Read-only, no network or credential reads. |
+
+For imported servers, `mcp.status` reports `on-demand: true`, `tools` (full catalog),
+`selected` (registered subset) and `generation` (opaque, changes on every catalog
+or selection replacement). A stale generation or foreign name fails closed.
+Both new methods are mutations and use normal command IDs and reconciliation.
 
 Remote configuration uses transport strings `stdio`/`streamable-http`; JSON
 header/environment keys are normalized to strings. Configuration is not saved to

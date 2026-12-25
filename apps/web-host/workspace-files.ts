@@ -29,7 +29,7 @@ export interface ChangeSet { turnId: string; files: FileChange[]; partial: boole
 interface Snapshot { workspaceId: string; sessionId?: string; files: Record<string, string>; partial: boolean }
 export interface ServedFile { body: Buffer; headers: Record<string, string> }
 
-function allowedPath(path: string): boolean {
+export function allowedPath(path: string): boolean {
   return path.split(/[\\/]/).every(part => part && part !== ".." && !part.startsWith(".") && !EXCLUDED.has(part) && !SECRET.test(part));
 }
 function validId(id: string): void { if (!/^[A-Za-z0-9_-]{8,128}$/.test(id)) throw new Error("Invalid resource identifier"); }

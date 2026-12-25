@@ -11,6 +11,7 @@ import type { HostEvent } from "./types.js";
 import { ProviderRegistry, type ProviderSettings } from "./providers.js";
 import { WorkspaceRegistry } from "./workspaces.js";
 import type { AgentWorker } from "./worker.js";
+import { gitReview } from "./git-review.js";
 import { WorkspaceFiles } from "./workspace-files.js";
 import { TurnFiles } from "./turn-files.js";
 import { CodingCandidates, type CodingCandidateConfig } from "./coding-candidates.js";
@@ -167,11 +168,28 @@ function sendSse(response: ServerResponse, event: HostEvent): void {
   response.write(`id: ${event.hostEpoch}:${event.hostSeq}\nevent: worker\ndata: ${JSON.stringify(event)}\n\n`);
 }
 
+// A transient run result can contain a second copy of every model message.
+// Keep the original worker envelope for legacy subscribers and journal readers.
+function pagedEvent(event: HostEvent): HostEvent {
+  if (event.durable || !event.data || !["agent/state", "remote/run-result"].includes(event.event || "")) return event;
+  const data = { ...event.data };
+  for (const key of ["last-outcome", "last-result", "result"]) {
+    const value = data[key];
+    if (value && typeof value === "object" && "messages" in value) {
+      const { messages: _messages, ...summary } = value;
+      data[key] = summary;
+    }
+  }
+  return { ...event, data };
+}
+
 async function serveEvents(request: IncomingMessage, response: ServerResponse,
   worker: AgentWorker): Promise<void> {
   if (request.destroyed || response.destroyed) return;
-  const cursor = String(request.headers["last-event-id"] || "")
-    || new URL(request.url || "/", "http://localhost").searchParams.get("after");
+  const query = new URL(request.url || "/", "http://localhost").searchParams;
+  const paged = query.get("history") === "1";
+  const project = (event: HostEvent) => paged ? pagedEvent(event) : event;
+  const cursor = String(request.headers["last-event-id"] || "") || query.get("after");
   const replay = worker.replayAfter(cursor);
   let pending: HostEvent[] | null = [];
   let uncovered = (_event: HostEvent) => true;
@@ -197,7 +215,7 @@ async function serveEvents(request: IncomingMessage, response: ServerResponse,
       // An unavailable snapshot or stalled client must not grow memory forever.
       if (pending.length > 10_000) stop();
     } else {
-      if (uncovered(event)) sendSse(response, event);
+      if (uncovered(event)) sendSse(response, project(event));
       if (response.writableLength > 4 * 1024 * 1024) stop();
     }
   };
@@ -214,15 +232,17 @@ async function serveEvents(request: IncomingMessage, response: ServerResponse,
   response.write("retry: 1500\n\n");
   try {
     if (replay.reset) {
-      const snapshot = await worker.call("session.snapshot") as Record<string, unknown>;
+      const snapshot = await worker.call("session.snapshot", paged ? { limit: 200 } : {}) as Record<string, unknown>;
       if (closed) return;
+      const head = (snapshot.history as { head?: number } | undefined)?.head;
       const included = new Set((Array.isArray(snapshot.events) ? snapshot.events : [])
         .map((event: { id?: unknown }) => event.id));
       const stateRevision = (snapshot.state as { revision?: unknown } | undefined)?.revision;
       const interactionsRevision = snapshot.interactions_revision;
       let missingRevision = typeof stateRevision !== "number" || typeof interactionsRevision !== "number";
       uncovered = (event: HostEvent) => {
-        if (event.durable) return !included.has(event.event_id);
+        if (event.durable) return !(typeof head === "number" && typeof event.seq === "number" && event.seq <= head)
+          && !included.has(event.event_id);
         const revision = event.data?.revision;
         const baseline = event.event === "agent/state" ? stateRevision
           : event.event === "interaction/request" || event.event === "interaction/resolved"
@@ -232,7 +252,7 @@ async function serveEvents(request: IncomingMessage, response: ServerResponse,
         return !(typeof baseline === "number" && typeof revision === "number"
           && revision <= baseline);
       };
-      const events = pending!.filter(uncovered);
+      const events = pending!.filter(uncovered).map(project);
       // Snapshot and uncovered events share one SSE dispatch/id. A disconnect
       // cannot acknowledge the snapshot while losing the events captured with it.
       response.write(`id: ${worker.eventCursor}\nevent: snapshot\ndata: ${JSON.stringify({
@@ -240,8 +260,8 @@ async function serveEvents(request: IncomingMessage, response: ServerResponse,
         ...(missingRevision ? { warning: "当前运行时缺少状态版本，重连期间的状态可能需要刷新。请重启运行时以启用完整恢复。" } : {}),
       })}\n\n`);
     } else {
-      for (const event of replay.events) sendSse(response, event);
-      for (const event of pending!) sendSse(response, event);
+      for (const event of replay.events) sendSse(response, project(event));
+      for (const event of pending!) sendSse(response, project(event));
     }
     pending = null;
     response.write(`id: ${worker.eventCursor}\nevent: ready\ndata: {}\n\n`);
@@ -489,7 +509,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
           result: { removed: await workspaces.remove(workspaceId) },
         });
       }
-      const fileMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/(files|search|preview|content|attachments|references|resolve-references|changes)(?:\/([^/]+))?$/);
+      const fileMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/(files|search|preview|content|attachments|references|resolve-references|changes|git-review)(?:\/([^/]+))?$/);
       if (fileMatch) {
         const workspaceId = decodeURIComponent(fileMatch[1]), action = fileMatch[2];
         const workspace = workspaces.get(workspaceId), check = workspaces.lease(workspaceId);
@@ -517,7 +537,23 @@ export async function startWebHost(options: WebHostOptions = {}) {
         }
         if (request.method === "GET") {
           let result: unknown;
-          if (action === "files") result = await files.list(workspaceId, path);
+          if (action === "git-review" && !fileMatch[3]) {
+            const session = url.searchParams.get("session");
+            if (!session) throw new Error("Open a trusted session first");
+            response.setHeader("Cache-Control", "no-store");
+            const worker = await sessions.worker(session, workspaceId);
+            const authorize = async () => {
+              check();
+              if (worker.workspaceRoot !== workspace.path) throw new Error("Wrong review workspace");
+              const trust = await worker.call("trust.status") as Record<string, unknown>;
+              if (trust?.configured !== true || trust.decision !== "allow" || trust.root !== workspace.path)
+                throw new Error("Git review requires a trusted workspace");
+              check();
+            };
+            await authorize();
+            result = await gitReview(workspace.path, url.searchParams);
+            await authorize();
+          } else if (action === "files") result = await files.list(workspaceId, path);
           else if (action === "search") result = await files.search(workspaceId, url.searchParams.get("q") || "");
           else if (action === "preview") result = await files.preview(workspaceId, path);
           else if (action === "changes") result = await files.sessionChanges(workspaceId, url.searchParams.get("session") || "");
@@ -574,7 +610,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
         const id = decodeURIComponent(sessionMatch[1]);
         const action = sessionMatch[2];
         if (action === "open" && request.method === "POST") {
-          const opened = await sessions.open(id);
+          const opened = await sessions.open(id, request.headers["x-qi-history"] === "1");
           return json(response, 200, {
             ok: true,
             result: { session: opened.summary, snapshot: opened.snapshot, eventCursor: opened.eventCursor },
@@ -583,7 +619,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
         if (action === "fork" && request.method === "POST") {
           const input = await body(request);
           const forked = await sessions.fork(id,
-            typeof input.name === "string" ? input.name : undefined);
+            typeof input.name === "string" ? input.name : undefined, request.headers["x-qi-history"] === "1");
           return json(response, 201, {
             ok: true,
             result: { session: forked.summary, snapshot: forked.snapshot, eventCursor: forked.eventCursor },

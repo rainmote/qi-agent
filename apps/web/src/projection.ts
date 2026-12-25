@@ -1,3 +1,4 @@
+import { boundaryEvents, type HistoryPage, type HistoryBoundary } from "./history";
 import { appendTimeline, buildTimeline, type TimelineModel } from "./timeline-model";
 import type { AgentState, DurableEvent, HostEvent, Interaction, SessionSnapshot } from "./types";
 import { effectiveOutcome, runOutcome } from "./run-outcome";
@@ -39,6 +40,10 @@ function addSummary(summary: RunSummary, event: DurableEvent): RunSummary {
 }
 
 export interface Projection {
+  sessionId: string;
+  preferences?: SessionSnapshot["preferences"];
+  history?: HistoryBoundary;
+  jobSnapshot?: { jobs: Record<string, unknown>[]; through: number };
   events: DurableEvent[];
   eventIds: EventIdIndex;
   timeline: TimelineModel;
@@ -109,7 +114,26 @@ function withOutcome(projection: Projection, value: unknown): Projection {
     lastRunError: projection.lastRunError === outcome.error ? null : projection.lastRunError };
 }
 
-export function fromSnapshot(snapshot: SessionSnapshot): Projection {
+export function staleSnapshot(snapshot: SessionSnapshot, previous?: Projection | null) {
+  if (!previous?.history || previous.sessionId !== snapshot.session_id) return false;
+  const known = Math.max(previous.history.head, previous.events.at(-1)?.seq ?? 0);
+  if (!snapshot.history) return (snapshot.events.at(-1)?.seq ?? 0) < known;
+  return previous.history.generation > snapshot.history.generation ||
+    (previous.history.generation === snapshot.history.generation && snapshot.history.head < known);
+}
+
+export function fromSnapshot(snapshot: SessionSnapshot, previous?: Projection | null): Projection {
+  // A reset snapshot can overlap pages already read. Retain only a contiguous
+  // prefix with a matching immutable event, never bridge an uncovered gap.
+  if (previous && staleSnapshot(snapshot, previous)) return previous;
+  if (previous?.history && previous.sessionId === snapshot.session_id && snapshot.history) {
+    if (previous.history.generation === snapshot.history.generation
+      && previous.history.before < snapshot.history.before
+      && snapshot.events[0] && previous.eventIds.has(snapshot.events[0].id)) {
+      snapshot = { ...snapshot, history: { ...previous.history, head: snapshot.history.head },
+        events: [...previous.events.filter(event => event.seq < snapshot.history!.before), ...snapshot.events] };
+    }
+  }
   const seen = new Set<string>();
   const events = snapshot.events.filter((event) => {
     if (seen.has(event.id)) return false;
@@ -122,10 +146,11 @@ export function fromSnapshot(snapshot: SessionSnapshot): Projection {
   const stateOutcome = runOutcome(snapshot.state["last-outcome"]);
   if (clearedAt >= 0 && stateOutcome && !runsAfterClear(events).has(stateOutcome["run-id"])) cleared.add(stateOutcome["run-id"]);
   const projection: Projection = {
-    events,
+    jobSnapshot: { jobs: snapshot.background_jobs ?? [], through: events.at(-1)?.seq ?? 0 },
+    sessionId: snapshot.session_id, preferences: snapshot.preferences, history: snapshot.history, events,
     eventIds: EventIdIndex.from(events),
-    timeline: buildTimeline(events.filter(event => !clearedOutcome(event, cleared))),
-    summary: events.reduce(addSummary, { turns: 0, steps: 0, calls: 0, durationMs: 0 }),
+    timeline: buildTimeline([...boundaryEvents(snapshot.history), ...events.filter(event => !clearedOutcome(event, cleared))]),
+    summary: events.reduce(addSummary, snapshot.history?.totals ?? { turns: 0, steps: 0, calls: 0, durationMs: 0 }),
     state: snapshot.state,
     interactions: snapshot.interactions || [],
     liveTools: {},
@@ -140,9 +165,24 @@ export function fromSnapshot(snapshot: SessionSnapshot): Projection {
   return withOutcome(restored, clearedAt >= 0 ? last?.data : snapshot.state["last-outcome"] ?? last?.data);
 }
 
+export function prependHistory(current: Projection, page: HistoryPage): Projection {
+  const prior = current.history;
+  if (!prior?.more || !page.history || current.sessionId !== page.session_id
+    || prior.generation !== page.history.generation || page.events.length === 0 || page.events.length > 200
+    || page.history.before + page.events.length !== prior.before
+    || page.events.some((event, i) => event.seq !== page.history.before + i || current.eventIds.has(event.id))
+    || new Set(page.events.map(event => event.id)).size !== page.events.length) return current;
+  const events = [...page.events, ...current.events];
+  const history = { ...page.history, head: prior.head };
+  let timeline = buildTimeline([...boundaryEvents(history), ...events.filter(event => !clearedOutcome(event, current.clearedRunIds))]);
+  for (const row of current.timeline.rows) if (row.kind === "outcome") timeline = appendTimeline(timeline, row.event);
+  return { ...current, history, events, timeline, eventIds: EventIdIndex.from(events) };
+}
+
 export function applyHostEvent(projection: Projection, envelope: HostEvent): Projection {
   if (envelope.durable && envelope.event_id && typeof envelope.seq === "number" && Number.isFinite(envelope.seq)) {
-    if (projection.eventIds.has(envelope.event_id)) return projection;
+    if (projection.eventIds.has(envelope.event_id)
+      || (projection.history && envelope.seq < projection.history.before)) return projection;
     const event: DurableEvent = {
       id: envelope.event_id,
       seq: envelope.seq,
@@ -178,11 +218,21 @@ export function applyHostEvent(projection: Projection, envelope: HostEvent): Pro
       if (projection.state["run-id"]) retire(projection.state["run-id"]!);
     }
     let timeline = appending ? (clearedOutcome(event, cleared) ? projection.timeline : appendTimeline(projection.timeline, event))
-      : buildTimeline(events.filter(item => !clearedOutcome(item, cleared)));
+      : buildTimeline([...boundaryEvents(projection.history), ...events.filter(item => !clearedOutcome(item, cleared))]);
     if (!appending) for (const row of projection.timeline.rows) {
       if (row.kind === "outcome" && !clearedOutcome(row.event, cleared)) timeline = appendTimeline(timeline, row.event);
     }
-    const next = { ...projection, events, eventIds: projection.eventIds.add(event.id), timeline,
+    if (projection.history && event.type === "session/clear") {
+      const retained = events.filter(item => item.seq >= event.seq);
+      const history = { generation: event.seq, origin: { id: event.id, seq: event.seq }, before: event.seq, more: false, head: retained.at(-1)!.seq,
+        totals: { turns: 0, steps: 0, calls: 0, durationMs: 0 }, queues: [], calls: [], jobs: [], runs: [] };
+      return withOutcome({ ...projection, history, jobSnapshot: undefined, events: retained, eventIds: EventIdIndex.from(retained),
+        timeline, clearedRunIds: cleared, summary: retained.reduce(addSummary, history.totals) }, projection.state["last-outcome"]);
+    }
+    const preferences = event.type === "session/preferences"
+      ? event.data as SessionSnapshot["preferences"] : projection.preferences;
+    const history = projection.history && { ...projection.history, head: Math.max(projection.history.head, event.seq) };
+    const next = { ...projection, history, jobSnapshot: event.type === "session/clear" ? undefined : projection.jobSnapshot, preferences, events, eventIds: projection.eventIds.add(event.id), timeline,
       clearedRunIds: cleared, summary: addSummary(projection.summary, event) };
     return event.type === "agent/run/end" || event.type === "agent.run/end" ? withOutcome(next, event.data)
       : event.type === "session/clear" ? withOutcome(next, next.state["last-outcome"]) : next;

@@ -24,12 +24,12 @@ function Stat({ kind, label, title, icon, children }: {
   </div>;
 }
 
-export function ComposerStats({ summary, events, context, capacity, active }: {
-  summary: RunSummary; events: readonly DurableEvent[]; context: ContextStatus | null; capacity?: number; active: boolean;
+export function ComposerStats({ summary, events, context, capacity, active, partial }: {
+  partial?: boolean; summary: RunSummary; events: readonly DurableEvent[]; context: ContextStatus | null; capacity?: number; active: boolean;
 }) {
   const usage = useMemo(() => sessionUsage(events), [events]);
   const exact = (value: number) => value.toLocaleString("en-US");
-  const total = `${usage.unknown ? t("已知") + " " : ""}${formatTokenCount(usage.total)} tok`;
+  const total = `${usage.unknown || partial ? t("已知") + " " : ""}${formatTokenCount(usage.total)} tok`;
   const usageLabel = usage.cachePercent === null ? total : `${total} · ${t("缓存命中 {0}%", usage.cachePercent)}`;
   return <div className="session-run-summary" aria-label={t("会话统计")}>
     {summary.steps > 0 && <Stat kind="activity" label={t("{0} 轮 {1} 步", summary.turns, summary.steps)} title={t("运行统计")} icon={<IconGaugeOutlineRegular />}>
@@ -44,7 +44,7 @@ export function ComposerStats({ summary, events, context, capacity, active }: {
         <dt>{t("缓存读取 tokens")}</dt><dd>{usage.cached === null ? t("未知") : exact(usage.cached)}</dd>
         <dt>{t("模型请求")}</dt><dd>{usage.requests}</dd>
       </dl>
-      <p>{t("当前会话的逻辑请求用量，包含失败请求中已知的用量。")}</p>
+      <p>{partial ? t("仅统计已加载记录中的请求。") : t("当前会话的逻辑请求用量，包含失败请求中已知的用量。")}</p>
       {usage.unknown > 0 && <p>{t("{0} 次请求用量未完整返回；以上仅为已知小计。", usage.unknown)}</p>}
     </Stat>}
     {!active && <ContextMeter status={context} capacity={capacity} />}

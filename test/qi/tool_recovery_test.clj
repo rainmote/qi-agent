@@ -273,3 +273,40 @@
                 (is (= ["user" "assistant" "tool" "user"] (mapv :role (:messages @observed))))))
             (finally (kernel/dispose-all! ctx)))))
       (finally (fs/delete-tree dir)))))
+
+(deftest interrupted-receipts-remain-auditable-on-two-reopens
+  (doseq [[boundary code] [["before-result" 73] ["after-result" 74]]]
+    (let [dir (fs/create-temp-dir {:prefix "qi-interrupted-receipt-"})
+          path (str (fs/path dir "s.jsonl")) effect (str (fs/path dir "effect.txt"))
+          recorded? (= code 74)]
+      (try
+        (let [child (process/shell {:out :string :err :string :continue true}
+                                   "bb" (str "-Duser.home=" dir) "-cp" "src:plugins:test"
+                                   "test/fixtures/tool-crash.clj" path effect boundary)]
+          (is (= code (:exit child)) (:err child))
+          (is (= recorded? (str/includes? (slurp path) "tool/result")))
+          (is (not (str/includes? (slurp path) "tool_call_id"))))
+        (dotimes [_ 2]
+          (let [ctx (plugin/boot! {:plugins [{:ns 'qi.plugins.session :config {:path path}}
+                                            {:ns 'qi.plugins.mock :config {:generate (fn [_] (throw (ex-info "Unexpected provider" {})))}}]})]
+            (try
+              (kernel/register-tool! (kernel/plugin-context ctx :fixture/probe)
+                                     {:name "probe" :description "Count replays" :parameters {:type "object"}
+                                      :execute (fn [_ _] (spit effect "replayed\n" :append true) "replayed")})
+              (plugin/load-plugin! ctx {:ns 'qi.plugins.runtime})
+              (let [events (:events (snapshot ctx))
+                    results (filter #(= "tool/result" (:type %)) events)
+                    messages (filter #(= "tool" (get-in % [:data :message :role])) events)
+                    result (first results) message (first messages)
+                    terminal (:data (last events))]
+                (is (= "effect\n" (slurp effect)))
+                (is (= 1 (count results) (count messages)))
+                (is (= (:id result) (get-in message [:data :recovery :source-result-event-id])))
+                (is (= (select-keys (:data result) recovery/scope-keys)
+                       (select-keys (:data message) recovery/scope-keys)))
+                (is (= ["uncertain" "restored"] (mapv #(some-> (get terminal %) name) [:status :reason])))
+                (if recorded?
+                  (is (= "effect recorded" (get-in message [:data :message :content])))
+                  (is (true? (get-in result [:data :details :uncertain])))))
+              (finally (kernel/dispose-all! ctx)))))
+        (finally (fs/delete-tree dir))))))

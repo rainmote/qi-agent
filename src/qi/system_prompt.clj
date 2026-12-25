@@ -78,7 +78,7 @@
            " Always disclose failed, unknown, partial, or missing verification, even in a short response."
            " This preference changes presentation only; it grants no permissions and never certifies a result."))))
 
-(defn assemble
+(defn sections
   "Assemble a provider-facing prompt.
 
   A custom prompt (normally SYSTEM.md) replaces only the stable base. Generated
@@ -89,14 +89,19 @@
            workspace local-date project-trusted response-detail]}]
   (let [custom? (some? (present custom-prompt))
         stable (if custom? custom-prompt base-prompt)
-        generated [(context-block contexts)
-                   (skills-block skills)
-                   (tools-block tool-names)
-                   (environment-block {:workspace workspace
-                                       :local-date local-date
-                                       :project-trusted project-trusted})
-                   (response-detail-block response-detail)]]
-    (join-blocks
-     (if custom?
-       (concat [stable append-prompt] generated)
-       (concat [stable] generated [append-prompt])))))
+        generated [["project" (context-block contexts)]
+                   ["skills" (skills-block skills)]
+                   ["tools" (tools-block tool-names)]
+                   ["environment" (environment-block {:workspace workspace
+                                                       :local-date local-date
+                                                       :project-trusted project-trusted})]
+                   ["detail" (response-detail-block response-detail)]]
+        initial [(if custom? "custom" "base") stable]
+        append ["append" append-prompt]]
+    (if custom?
+      (concat [initial append] generated)
+      (concat [initial] generated [append]))))
+
+(defn render [parts] (join-blocks (map second parts)))
+
+(defn assemble [options] (render (sections options)))

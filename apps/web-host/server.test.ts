@@ -61,9 +61,9 @@ async function streamFixture() {
   } };
 }
 
-async function eventStream(base: string, cursor?: string) {
+async function eventStream(base: string, cursor?: string, paged = false) {
   const controller = new AbortController();
-  const response = await fetch(`${base}/api/sessions/test/events`, {
+  const response = await fetch(`${base}/api/sessions/test/events${paged ? "?history=1" : ""}`, {
     headers: { Authorization: "Bearer stream-test", ...(cursor ? { "Last-Event-ID": cursor } : {}) },
     signal: controller.signal,
   });
@@ -865,4 +865,30 @@ test("subscription refresh persists catalog and reports worker reload and discov
     assert.equal(failed.result.models[0].id, "fixture-model-2"); assert.equal(reloads, 2);
     assert.doesNotMatch(JSON.stringify(failed), /fixture-only-token|fixture-only-account|private diagnostic/);
   } finally { globalThis.fetch = originalFetch; await host?.close(); await removeTemporaryRoot(root); }
+});
+
+test("paged reset covers pre-window events and strips duplicate context only for opted-in readers", { timeout: 5000 }, async () => {
+  const fixture = await streamFixture();
+  const worker = fixture.worker;
+  const result = { "run-id": "r", status: "completed", messages: ["private copy"] };
+  worker.snapshot = async () => {
+    worker.push({ durable: true, event_id: "older", event: "message", seq: 1 });
+    worker.push({ durable: true, event_id: "fresh", event: "message", seq: 10001 });
+    worker.push({ event: "agent/state", data: { revision: 5, "last-outcome": result } });
+    return { events: [], history: { head: 10000 }, state: { revision: 4 }, interactions_revision: 0 };
+  };
+  try {
+    const stream = await eventStream(fixture.base, undefined, true);
+    const initial = await stream.next();
+    const events = initial!.data.events as HostEvent[];
+    assert.equal(events.length, 2);
+    assert.equal(events[0].event_id, "fresh");
+    assert.deepEqual(events[1].data?.["last-outcome"], { "run-id": "r", status: "completed" });
+    assert.equal((await stream.next())?.event, "ready");
+    worker.push({ event: "remote/run-result", data: { result } });
+    assert.doesNotMatch(JSON.stringify(await stream.next()), /private copy/);
+    worker.emit("exit");
+    assert.equal(await stream.next(), null);
+    assert.deepEqual(result.messages, ["private copy"]);
+  } finally { await fixture.close(); }
 });

@@ -1,3 +1,7 @@
+import { resendSource } from "./resend";
+import { validAttachment, draftDisabledReason } from "./draft-recovery";
+import { InterruptionCard } from "./InterruptionCard";
+import { InstructionChanges } from "./InstructionChanges";
 import { uiText as t } from "./i18n";
 import { useWebPreferences } from "./web-preferences";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject, type ReactNode } from "react";
@@ -6,7 +10,7 @@ import { MarkdownContent } from "./MarkdownContent";
 import { ToolResultImages } from "./ToolResultImages";
 import { PluginSlots, type PluginSlot } from "./PluginSlots";
 import type { Projection } from "./projection";
-import { type ToolBatch, type QueuedState } from "./timeline-model";
+import { toolResultKey, type ToolBatch, type QueuedState } from "./timeline-model";
 import { captureAnchor, restoreAnchor, timelineLayout, visibleRange, type RowMeasurement, type ScrollAnchor } from "./virtual-timeline";
 import type { DurableEvent } from "./types";
 import { outcomeText, runOutcome } from "./run-outcome";
@@ -14,17 +18,13 @@ import { messageText } from "./message-content";
 import { continuableRun } from "./run-continuation";
 import { displayTranscript, type CollapseTiming, type TranscriptView, type TranscriptRow, type StepControl, type FoldedReplies } from "./transcript-display";
 
-import { toolFailed, toolFailureSummary } from "./tool-status";
+import { toolUnknown, toolFailed, toolFailureSummary } from "./tool-status";
 import { processCategory, processSummary, toolSummary } from "./process-summary";
 
 function text(value: unknown): string {
   if (typeof value === "string") return value;
   if (value == null) return "";
   return JSON.stringify(value, null, 2);
-}
-
-function callId(event: DurableEvent): string {
-  return String(event.data["call-id"] || event.data.call_id || "");
 }
 
 export function operationTarget(call: DurableEvent, maxLength = 96): string {
@@ -64,10 +64,11 @@ export function pluginResultData(result: DurableEvent): unknown {
 }
 
 export function toolBatchStatus(batch: ToolBatch, results: ReadonlyMap<string, DurableEvent>, active: boolean) {
-  const completed = batch.calls.filter(call => results.has(callId(call))).length;
-  const failed = batch.calls.filter(call => toolFailed(results.get(callId(call)))).length;
+  const received = batch.calls.filter(call => results.has(toolResultKey(call)));
+  const completed = received.filter(call => !toolUnknown(results.get(toolResultKey(call)))).length;
+  const failed = batch.calls.filter(call => toolFailed(results.get(toolResultKey(call)))).length;
   const missing = batch.calls.length - completed;
-  return { completed, failed, missing, running: active && missing > 0 };
+  return { completed, failed, missing, running: active && received.length < batch.calls.length };
 }
 
 const toolCategories: Record<string, string> = {
@@ -93,7 +94,7 @@ function ProcessGroup({ row, results, activeCalls, mode, reasoning, onToggle, ch
   mode: TranscriptView; reasoning: string; onToggle: () => void; children: ReactNode;
 }) {
   const { failed, missing } = toolBatchStatus(row.batch, results, false);
-  const runningCalls = row.batch.calls.filter(call => activeCalls.has(call.id) && !results.has(callId(call)));
+  const runningCalls = row.batch.calls.filter(call => activeCalls.has(call.id) && !results.has(toolResultKey(call)));
   const current = runningCalls.reduce<DurableEvent | undefined>((latest, call) =>
     !latest || Date.parse(call.at) >= Date.parse(latest.at) ? call : latest, undefined);
   const category = current ? processCategory(String(current.data.name || "")) : {label:"正在思考", icon:"think" as const};
@@ -127,7 +128,7 @@ function ProcessGroup({ row, results, activeCalls, mode, reasoning, onToggle, ch
   }, [row.open, updateFades]);
   const warnings = [failed ? t("{0} 失败", failed) : "",
     missing > runningCalls.length ? t("{0} 项结果未确认", missing - runningCalls.length) : ""].filter(Boolean).join(" · ");
-  const failure = row.batch.calls.map(call => results.get(callId(call))).find(result => toolFailed(result));
+  const failure = row.batch.calls.map(call => results.get(toolResultKey(call))).find(result => toolFailed(result));
   return <section className={`compact-step-group process-group ${failed ? "is-error" : !row.closed ? "is-running" : ""}`}>
     <button type="button" className="compact-step-toggle" aria-expanded={row.open} aria-controls={`${row.id}:body`} onClick={onToggle}>
       <span className="process-leading"><Icon name={row.closed ? summary.icon : category.icon} /><Icon name="chevronDown" /></span>
@@ -145,11 +146,12 @@ function ToolDetails({ call, result, pluginSlots }: {
   call: DurableEvent; result?: DurableEvent; pluginSlots: PluginSlot[];
 }) {
   return <div className="tool-details">
-    <div><span>{t("参数")}</span><pre>{text(call.data.arguments) || "{}"}</pre></div>
+    <div><span>{t("参数")}</span><pre>{call.data.boundary ? t("加载更早的记录") : text(call.data.arguments) || "{}"}</pre></div>
     {result && <div><span>{t("结果")}</span>
-      <pre>{text(result.data.content || result.data.error)}</pre>
+      <pre>{result.data.boundary ? t("加载更早的记录") : text(result.data.content || result.data.error)}</pre>
+      {result.data.repaired === true && <p>{t("已恢复工具消息")}</p>}
       <ToolResultImages images={result.data.images} />
-      {!toolFailed(result) && <PluginSlots slots={pluginSlots} slot="tool-result"
+      {!result.data.boundary && !toolUnknown(result) && !toolFailed(result) && <PluginSlots slots={pluginSlots} slot="tool-result"
         toolName={String(call.data.name || "tool")} data={pluginResultData(result)} />}</div>}
   </div>;
 }
@@ -163,15 +165,16 @@ function ToolRows({ batch, results, active, expanded, onToolToggle, pluginSlots 
     className={`tool-card tool-batch ${failed ? "is-error" : running ? "is-running" : missing ? "is-unconfirmed" : "is-success"}`}>
     <div className="tool-batch-items">
       {batch.calls.map((call) => {
-        const result = results.get(callId(call));
+        const result = results.get(toolResultKey(call));
         const detailId = `call:${call.id}`, detailOpen = expanded.has(detailId);
         return <section key={call.id} data-tool-call={String(call.data.name || "tool")}>
           <button type="button" className="tool-batch-row" aria-expanded={detailOpen}
             onClick={() => onToolToggle(detailId, !detailOpen)}>
           <span className="tool-batch-name"><Icon name={processCategory(String(call.data.name || "")).icon} />{t(processCategory(String(call.data.name || "")).label)}</span>
           <span className="tool-target" title={operationTarget(call, 10_000)}>{operationTarget(call)}</span>
-          <span className={`tool-item-status ${toolFailed(result) ? "failed" : result ? "completed" : ""}`}>
-            {result ? (toolFailed(result) ? t("失败") : t("完成")) : active ? t("等待") : t("未确认")}
+          <span className={`tool-item-status ${toolFailed(result) ? "failed" : result && !toolUnknown(result) ? "completed" : ""}`}>
+            {toolUnknown(result) ? t("未确认") : result?.data.status === "not-started" ? t("未执行")
+              : result ? (toolFailed(result) ? t("失败") : t("完成")) : active ? t("等待") : t("未确认")}
           </span>
           {result?.data["duration-ms"] != null
             ? <span className="tool-duration">{String(result.data["duration-ms"])} ms</span>
@@ -186,16 +189,6 @@ function ToolRows({ batch, results, active, expanded, onToolToggle, pluginSlots 
   </article>;
 }
 
-type MessageAttachment = { type: "attachment"; id: string; workspaceId: string; name: string; mime: string; size: number };
-function validAttachment(value: unknown): value is MessageAttachment {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
-  const item = value as Record<string, unknown>;
-  return item.type === "attachment" && typeof item.id === "string" && /^[A-Za-z0-9_-]{8,128}$/.test(item.id)
-    && typeof item.workspaceId === "string" && /^[a-f0-9]{16}$/.test(item.workspaceId)
-    && typeof item.name === "string" && item.name.length > 0 && item.name.length <= 255
-    && typeof item.mime === "string" && item.mime.length <= 120
-    && typeof item.size === "number" && Number.isSafeInteger(item.size) && item.size >= 1 && item.size <= 8 * 1024 * 1024;
-}
 export function UserMessageAttachments({ content }: { content: unknown }) {
   if (!Array.isArray(content)) return null;
   const candidates = content.filter((item) => item && typeof item === "object" && item.type === "attachment");
@@ -216,7 +209,16 @@ export function UserMessageAttachments({ content }: { content: unknown }) {
   </div>;
 }
 
-function QueuedMessage({ event, state }: { event: DurableEvent; state: QueuedState }) {
+function ResendAction({ source, disabled, submit, review }: {
+  source: ReturnType<typeof resendSource>; disabled?: boolean; submit: () => void; review?: () => void;
+}) {
+  if (!source) return null;
+  if (source.receipt?.run) return <div className="queue-status" role="status">{t("重送已接纳 · 运行 {0}", source.receipt.run)}</div>;
+  if (source.receipt) return <button type="button" className="button ghost" onClick={review}>{t("重送待核对，刷新记录")}</button>;
+  return <button type="button" className="button ghost" disabled={disabled} onClick={submit}>{t("原样重送")}</button>;
+}
+
+function QueuedMessage({ event, state, onRestore, disabled, children }: { children?: ReactNode; event: DurableEvent; state: QueuedState; onRestore?: (event: DurableEvent) => void; disabled?: boolean }) {
   const content = messageText(event.data.message);
   const reasons: Record<string, string> = {
     aborted: "运行已取消", error: "运行失败", "tool-terminated": "工具已结束本轮运行",
@@ -230,6 +232,9 @@ function QueuedMessage({ event, state }: { event: DurableEvent; state: QueuedSta
       <div className="queue-status" role="status">{status}</div>
       {content && <div className="message-content">{content}</div>}
       <UserMessageAttachments content={event.data.message} />
+      {onRestore && <button type="button" className="button ghost" disabled={disabled}
+        onClick={() => onRestore(event)}>{t("恢复到草稿")}</button>}
+      {children}
       {content && <div className="message-actions"><button type="button" aria-label={t("复制")}
         onClick={() => void navigator.clipboard.writeText(content)}><Icon name="copy" /></button></div>}
     </div>
@@ -271,7 +276,7 @@ function Message({ event, reasoningOpen, onReasoningToggle, hideReasoning = fals
 type DisplayRow = TranscriptRow | { id: string; kind: "stream" | "run-error" };
 
 function estimateRow(row: DisplayRow, width: number): number {
-  if (row.kind === "context" || row.kind === "continuation") return 64;
+  if (row.kind === "context" || row.kind === "continuation" || row.kind === "job") return 64;
   if (row.kind === "tools") return 52;
   if (row.kind === "decision" || row.kind === "error" || row.kind === "run-error" || row.kind === "outcome") return 64;
   if (!("event" in row)) return 100;
@@ -282,9 +287,12 @@ function estimateRow(row: DisplayRow, width: number): number {
   return Math.min(2_000, (row.kind === "queued" ? 90 : 62) + lines * 23);
 }
 
-export function Timeline({ projection, scrollRef, pluginSlots = [], view = "standard", collapseTiming = "completion", foldedReplies = "all", onContinue, continueDisabled = false }: {
+export function Timeline({ onHistory, projection, scrollRef, pluginSlots = [], view = "standard", collapseTiming = "completion", foldedReplies = "all", onRestore, restoreDisabled, onResend, resendDisabled, onReview, onContinue, continueDisabled = false }: {
+  onHistory?: () => Promise<void>;
   projection: Projection; scrollRef: RefObject<HTMLDivElement | null>; pluginSlots?: PluginSlot[];
   view?: TranscriptView; collapseTiming?: CollapseTiming; foldedReplies?: FoldedReplies;
+  onRestore?: (event: DurableEvent) => void; restoreDisabled?: boolean;
+  onResend?: (event: DurableEvent) => void; resendDisabled?: boolean; onReview?: () => void;
   onContinue?: (runId: string) => void; continueDisabled?: boolean;
 }) {
   const inner = useRef<HTMLDivElement>(null);
@@ -383,6 +391,7 @@ export function Timeline({ projection, scrollRef, pluginSlots = [], view = "stan
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
+    updateViewport();
     const restored = restoreAnchor(layout, anchor.current);
     const top = follow.current ? element.scrollHeight - element.clientHeight
       : restored === null ? element.scrollTop : restored + origin.current;
@@ -390,7 +399,7 @@ export function Timeline({ projection, scrollRef, pluginSlots = [], view = "stan
       element.scrollTop = Math.max(0, top);
       ignoredScrollTop.current = element.scrollTop;
     }
-    anchor.current = captureAnchor(layout, element.scrollTop - origin.current);
+    if (follow.current || restored === null) anchor.current = captureAnchor(layout, element.scrollTop - origin.current);
     updateViewport();
   }, [layout, partialAssistant, partialReasoning, projection.lastRunError, viewport.height, scrollRef, updateViewport]);
 
@@ -471,11 +480,22 @@ export function Timeline({ projection, scrollRef, pluginSlots = [], view = "stan
         {row.kind === "message" && <Message event={row.event} reasoningOpen={expanded.has(row.id)}
           hideReasoning={transcript.hiddenReasoning.has(row.id)} compact={view === "compact"} showActions={finalAssistantIds.has(row.id)}
           onReasoningToggle={(open) => setExpandedRow(row.id, open)} />}
-        {row.kind === "queued" && <QueuedMessage event={row.event} state={row.state} />}
-        {row.kind === "context" && <details className="context-snapshot" open={choices.get(row.id) ?? false}
+        {row.kind === "queued" && <QueuedMessage event={row.event} state={row.state} disabled={restoreDisabled}
+          onRestore={onRestore && !draftDisabledReason(projection, row.event) ? onRestore : undefined}>
+          {onResend && <ResendAction source={resendSource(projection, row.event)} disabled={resendDisabled}
+            submit={() => onResend(row.event)} review={onReview} />}
+        </QueuedMessage>}
+        {row.kind === "job" && <div className="context-snapshot">
+          {t("后台作业")} · {String(row.event.data["job-id"])} · {row.event.type === "job/started"
+            ? t("已启动，等待结果") : String(row.event.data.status || t("未确认"))}
+        </div>}
+        {row.kind === "context" && row.event.type === "context/changes" &&
+          <InstructionChanges data={row.event.data} open={choices.get(row.id) ?? false} onToggle={open => setExpandedRow(row.id, open)} />}
+        {row.kind === "context" && row.event.type === "context/snapshot" && <details className="context-snapshot" open={choices.get(row.id) ?? false}
           onToggle={event => setExpandedRow(row.id, event.currentTarget.open)}>
           <summary>{t("本轮指令")}</summary>
           <p>{t("此轮开始时提供给模型的指令；后续变化以新的记录为准。")}</p>
+          {row.event.data["changes-version"] !== 1 && <p>{t("此历史记录缺少逐步来源和工具变更。")}</p>}
           {(choices.get(row.id) ?? false) && <pre>{String(row.event.data.content).slice(0, 100_000)}</pre>}
           {String(row.event.data.content).length > 100_000 && <p>{t("指令较长，此处显示前 100000 个字符。")}</p>}
         </details>}
@@ -491,6 +511,7 @@ export function Timeline({ projection, scrollRef, pluginSlots = [], view = "stan
         {row.kind === "error" && <div className="inline-error">{String(row.event.data.message || t("运行失败"))}</div>}
         {row.kind === "outcome" && <div className={`run-outcome ${row.event.data.status}`}>
           {outcomeText(runOutcome(row.event.data)!)}
+          {row.event.data.status === "uncertain" && <InterruptionCard projection={projection} terminal={row.event} />}
           {continueRunId === runOutcome(row.event.data)?.["run-id"] && <button type="button" className="button ghost"
             aria-label={t("继续生成")} disabled={continueDisabled} title={t("继续原请求，保留当前草稿。")}
             onClick={() => onContinue?.(continueRunId!)}>{t("继续生成")}</button>}
@@ -525,6 +546,13 @@ export function Timeline({ projection, scrollRef, pluginSlots = [], view = "stan
       }
     }}
     data-window-start={range.start} data-window-end={range.end} data-scroll-top={Math.round(viewport.top)}>
+    {projection.history?.more && onHistory && <button type="button" className="history-before"
+      onClick={async event => {
+        const button = event.currentTarget;
+        button.disabled = true;
+        follow.current = false;
+        try { await onHistory(); } finally { button.disabled = false; }
+      }}>{t("加载更早的记录")}</button>}
     {!rows.length && projection.state.phase === "idle" &&
       <div className="empty-conversation">{t("描述任务，开始这段会话。")}</div>}
     <div ref={rowContainer} className="timeline-rows">

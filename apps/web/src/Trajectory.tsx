@@ -1,3 +1,4 @@
+import { toolCallId } from "./timeline-model";
 import { uiText as t } from "./i18n";
 import { useDeferredValue, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { captureAnchor, restoreAnchor, timelineLayout, visibleRange } from "./virtual-timeline";
@@ -105,7 +106,7 @@ export function buildTrajectoryRecords(events: readonly DurableEvent[]): Traject
   const results = new Map<string, ToolResult>();
   for (const event of sorted) {
     if (event.type !== "tool/result") continue;
-    const callId = String(event.data["call-id"] ?? event.data.call_id ?? "");
+    const callId = toolCallId(event);
     if (callId) results.set(callId, { data: event.data });
   }
 
@@ -158,7 +159,7 @@ export function buildTrajectoryRecords(events: readonly DurableEvent[]): Traject
     }
 
     if (event.type === "tool/call") {
-      const callId = String(data["call-id"] ?? data.call_id ?? "");
+      const callId = toolCallId(event);
       const name = String(data.name ?? "tool");
       const args = compactText(data.arguments);
       const paired = results.get(callId);
@@ -270,7 +271,7 @@ export function trajectoryRows(records: readonly TrajectoryRecord[], collapsedTu
   return rows;
 }
 
-export function Trajectory({ events }: { events: readonly DurableEvent[] }) {
+export function Trajectory({ events, onHistory }: { events: readonly DurableEvent[]; onHistory?: () => Promise<void> }) {
   const records = useMemo(() => buildTrajectoryRecords(events), [events]);
   const [actualDuration, setActualDuration] = useState(false);
   const [collapsedTurns, setCollapsedTurns] = useState<ReadonlySet<number>>(new Set());
@@ -357,6 +358,8 @@ export function Trajectory({ events }: { events: readonly DurableEvent[] }) {
   return <div className="trajectory-view">
     <div className="trajectory-toolbar" role="toolbar" aria-label={t("轨迹工具栏")}>
       <div className="trajectory-toolbar-actions">
+        {onHistory && <button type="button" aria-label={t("加载更早的记录")} title={t("加载更早的记录")}
+          onClick={() => void onHistory()}>↑</button>}
         <button type="button" aria-label={actualDuration ? "Use equal width" : "Use actual duration"}
           aria-pressed={actualDuration} onClick={() => setActualDuration((value) => !value)}>
           <Icon name="clock" />Duration

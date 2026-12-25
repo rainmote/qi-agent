@@ -1,6 +1,6 @@
-import { toolFailed } from "./tool-status";
+import { toolFailed, toolUnknown } from "./tool-status";
 import { uiText as t } from "./i18n";
-import type { TimelineModel, TimelineRow, ToolBatch } from "./timeline-model";
+import { toolResultKey, type TimelineModel, type TimelineRow, type ToolBatch } from "./timeline-model";
 import { outcomeText, runOutcome } from "./run-outcome";
 import { hasMessageContent, messageText } from "./message-content";
 
@@ -56,7 +56,7 @@ function processGroups(rows: Array<TimelineRow | TurnControl>, mode: TranscriptV
     const open = choices.get(id) ?? (focusedRow !== null && focusedRow !== id && ids.includes(focusedRow));
     const seen = new Set<string>();
     const calls = members.flatMap(row => row.kind === "tools" ? row.batch.calls : []).filter(call => {
-      const key = String(call.data["call-id"] || call.data.call_id || call.id);
+      const key = toolResultKey(call) || call.id;
       if (seen.has(key)) return false; seen.add(key); return true;
     });
     const reasoningCount = content.filter(row => row.kind === "message").length;
@@ -135,8 +135,8 @@ export function displayTranscript(model: TimelineModel, mode: TranscriptView,
       || (focusedOwner != null && (process.has(focusedOwner) || (focusedOwner === finalId && finalReasoning))));
     let failed = 0, missing = 0;
     for (const row of segment) if (row.kind === "tools") for (const call of row.batch.calls) {
-      const result = model.results.get(String(call.data["call-id"] || call.data.call_id || ""));
-      if (!result) missing++; else if (toolFailed(result)) failed++;
+      const result = model.results.get(toolResultKey(call));
+      if (!result || toolUnknown(result)) missing++; else if (toolFailed(result)) failed++;
     }
     const summary = [failed ? t("{0} 失败", failed) : "", missing ? t("{0} 项结果未确认", missing) : ""].filter(Boolean);
     const startedAt = segment.find(row => "event" in row)?.event.at;
