@@ -1,7 +1,8 @@
 import { reviewSessions } from "./session-review.js";
 import type { Workspace, SessionSummary } from "./types.js";
 import assert from "node:assert/strict";
-import { appendFile, mkdir, mkdtemp, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { appendFileSync } from "node:fs";
+import { appendFile, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -76,18 +77,21 @@ for (const search of [true, false]) test(search ? "search only current public te
 
 test("five concurrent sessions correlate live run IDs, isolate branches and accept late terminals", async () => {
   const root = await mkdtemp(join(tmpdir(), "qi-review-five-"));
-  const dir = join(root, ".qi-agent", "sessions");
-  await mkdir(dir, { recursive: true });
+  // Exercise a temporary-directory alias even on hosts where /tmp is canonical.
+  const target = join(root, "workspace"), alias = join(root, "alias");
+  await mkdir(join(target, ".qi-agent", "sessions"), { recursive: true });
+  await symlink(target, alias, "dir");
   const registry = new WorkspaceRegistry(join(root, "state"));
-  const workspace = await registry.add(root);
-  const path = (id: string) => join(dir, id + ".jsonl");
+  const workspace = await registry.add(alias);
+  assert.equal(workspace.path, await realpath(target));
+  const path = (id: string) => join(workspace.path, ".qi-agent", "sessions", id + ".jsonl");
   const requests: string[] = [];
   const manager = new SessionManager(registry, root, {}, (_cwd, _path, _repo, environment) => ({
     async callDaemon(method: string) {
       requests.push(method);
       assert.equal(environment.allowLaunch, false);
       return ["waiting", "live", "lost"].map(id => ({
-        workspace_path: root, session_path: path(id), session_id: id, residency: "resident",
+        workspace_path: workspace.path, session_path: path(id), session_id: id, residency: "resident",
         active_run_id: id === "lost" ? "previous-run" : "r", pending_count: id === "live" ? 0 : 1,
       }));
     },
@@ -166,4 +170,18 @@ test("assistant checkout reconciles only the visible run in this generation", as
       assert.deepEqual((await scan()).map(x => [x.runId,x.state]), [["r","offline"]]);
     }
   } finally { await rm(root,{recursive:true,force:true}); }
+});
+
+test("review rejects a journal append during the scan", async () => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "qi-review-append-")));
+  const path = join(root, "a.jsonl");
+  try {
+    await writeFile(path, start("a") + run);
+    let checks = 0;
+    await assert.rejects(reviewSessions({ id: "w", path: root } as Workspace,
+      [{ id: "a", path, workspaceId: "w" } as SessionSummary], [], undefined, 0, () => {
+        // First check admits the session, second check reads its first record.
+        if (++checks === 2) appendFileSync(path, end("completed"));
+      }), /Session changed during review/);
+  } finally { await rm(root, { recursive: true, force: true }); }
 });

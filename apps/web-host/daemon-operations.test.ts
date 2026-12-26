@@ -437,7 +437,18 @@ test("review retires a real approval after worker failure and never replays the 
     const manager = value.createManager();
     const workspace = value.registry.list()[0];
     const { worker, summary } = await manager.create(workspace.id);
+    // turn.submit only acknowledges admission. The worker emits this event
+    // after appending the request, so review cannot race that journal write.
+    const approval = new Promise<void>(resolve => {
+      const onEvent = (event: { event?: string }) => {
+        if (event.event !== "interaction/request") return;
+        worker.off("event", onEvent);
+        resolve();
+      };
+      worker.on("event", onEvent);
+    });
     await worker.call("turn.submit", { message: "request mock approval" });
+    await approval;
     const state = async () => (await manager.review(workspace.id)).items.find(row => row.sessionId === summary.id)?.state;
     for (let i = 0; i < 100 && await state() !== "approval"; i++) await delay(30);
     assert.equal(await state(), "approval");
