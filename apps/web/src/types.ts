@@ -217,7 +217,7 @@ export interface RuntimeStatus {
 
 export interface SubagentStatus {
   providers: Array<{ id: string; description?: string; capabilities?: Record<string, unknown> }>;
-  jobs: Array<{ id: string; label: string; provider: string; status: string; result?: unknown }>;
+  jobs: Array<{ id: string; label: string; provider: string; status: string; result?: unknown; continuable?: boolean; "run-id"?: string; "message-id"?: string }>;
 }
 
 export interface ProviderReloadResult {

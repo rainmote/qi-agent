@@ -148,7 +148,7 @@ export function appendTimeline(model: TimelineModel, event: DurableEvent, buildi
     if (!message || message.role === "tool" || (!hasMessageContent(message.content) && !message.reasoning_content && !message.reasoning &&
       !(Array.isArray(message.tool_calls) && message.tool_calls.length))) return model;
     row = { id: event.id, kind: "message", event };
-  } else if (event.type === "context/changes") {
+  } else if (event.type === "context/changes" || event.type === "context/prune") {
     row = { id: event.id, kind: "context", event };
   } else if (event.type === "context/snapshot") {
     if (typeof event.data.content !== "string" || !event.data.content.trim()) return model;

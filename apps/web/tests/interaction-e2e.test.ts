@@ -175,6 +175,10 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
     await scenario("stop works inside approval, handles failure, suppresses repeat clicks and survives refresh", async () => {
       const session = await latestSession(project);
       const approval = p.getByRole("region", { name: "待确认操作", exact: true });
+      await p.getByRole("button", { name: "待处理", exact: true }).click();
+      await p.locator(".review-result").filter({ hasText: "在线 · 待审批" }).click();
+      await approval.waitFor();
+      await until(async () => approval.evaluate(el => el.contains(document.activeElement)), "Approval not focused");
       assert.equal(await p.getByRole("dialog").count(), 0, "Approval must leave the conversation accessible");
       await p.getByRole("tab", { name: "轨迹", exact: true }).click();
       await p.getByRole("tab", { name: "对话", exact: true }).click();
@@ -278,6 +282,8 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       const submission = p.request.post(endpoint, { data: { method: "planning.submit", params: { expected_revision: plan.result.plan.revision } } });
       const approval = p.getByRole("region", { name: "待确认操作", exact: true }).filter({ hasText: "Approve plan: Direct approval cancellation" });
       await approval.waitFor();
+      const pending = await host!.sessions.review(session.workspaceId);
+      assert.ok(pending.items.some(row => row.sessionId === session.id && row.state === "approval"));
       dropStopResponse = true;
       const stops = calls.filter(call => call.body.method === "turn.abort").length;
       await approval.getByRole("button", { name: "停止运行", exact: true }).click();
@@ -492,13 +498,27 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
         await panel.locator("textarea").fill(`[mcp_servers.local]\nurl = "http://127.0.0.1:${address.port}/mcp"`);
         await button("预览配置").click();
         assert.deepEqual(requests, []);
-        await button("确认替换配置").click(); await approve();
+        await button("确认新增 1 台").click(); await approve();
         await button("连接").waitFor();
         assert.deepEqual(requests, []);
         await button("连接").click(); await approve();
         await panel.getByRole("checkbox", { name: "mcp__local__echo" }).check();
         await button("应用选择").click(); await approve();
         await panel.getByText("已开放 1 / 1").waitFor();
+        const active = await latestSession(folder);
+        const previously = (await rpc<any>(active.id, "mcp.status")).servers[0];
+        const addition = `[mcp_servers.second]\nurl = "http://127.0.0.1:${address.port}/mcp"`;
+        await panel.locator("textarea").fill(addition);
+        await button("预览配置").click(); await button("取消").click();
+        assert.deepEqual((await rpc<any>(active.id, "mcp.status")).servers, [previously]);
+        await panel.locator("textarea").fill(addition);
+        await button("预览配置").click();
+        await button("确认新增 1 台").click(); await approve();
+        await panel.getByText("已开放 0 / 0").waitFor();
+        const added = (await rpc<any>(active.id, "mcp.status")).servers;
+        assert.deepEqual(added[0], previously);
+        assert.equal(added[1].connected, false);
+        assert.deepEqual(added[1].selected, []);
         assert.deepEqual(requests, ["server/discover", "tools/list"]);
         await p.getByRole("button", { name: "关闭工作台" }).click();
         await input.fill("Use the offline tool"); await input.press("Enter");
@@ -556,6 +576,33 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       assert.equal(await input.inputValue(), "Unsent draft stays here");
       assert.equal(await p.getByRole("button", { name: "继续生成", exact: true }).count(), 0);
       if (artifacts) await p.screenshot({ path: join(artifacts, "harness-real-continuation.png") });
+    });
+    await scenario("branch from a durable turn without replaying a write or rolling back files", async () => {
+      const continuationProject = join(root, "continuation");
+      const session = await latestSession(continuationProject);
+      const before = await rpc<SessionSnapshot>(session.id, "session.snapshot");
+      const end = before.events.filter(e => e.type === "agent/run/end").at(-1)!;
+      const file = join(continuationProject, "approval.txt");
+      await writeFile(file, "newer working tree");
+      const submissions = submitCount();
+      await p.reload();
+      await p.getByText("轮次操作", { exact: true }).last().click();
+      p.once("dialog", dialog => void dialog.accept());
+      const response = p.waitForResponse(r => r.url().endsWith("/fork"));
+      await p.getByRole("button", { name: "从这里分支" }).last().click();
+      const fork = await (await response).json();
+      assert.equal(fork.ok, true, JSON.stringify(fork.error));
+      const child = fork.result.session.id;
+      assert.notEqual(child, session.id);
+      await p.waitForURL(url => url.href.includes(child));
+      await p.reload();
+      await p.getByText("Recovered model answer.", { exact: true }).waitFor();
+      const snapshot = await rpc<SessionSnapshot>(child, "session.snapshot");
+      assert.equal(snapshot.events.find(e => e.type === "session/fork")?.parent_id, end.id);
+      assert.equal(snapshot.interactions.length, 0);
+      assert.equal(snapshot.state.phase, "idle");
+      assert.equal(submitCount(), submissions);
+      assert.equal(await readFile(file, "utf8"), "newer working tree");
     });
     let accepted!: { session: string; run: unknown; queue: unknown };
     await scenario("two tabs resend one discarded attachment and reconcile the lost acceptance", async () => {
@@ -697,6 +744,103 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
           ["new question 0", "new question 1"]);
       } finally { release(); await second.close(); }
     });
+    let pruned!: { workspace: string; child: string; audit: unknown };
+    await scenario("cumulative read pressure preserves original output in the reopened transcript", async () => {
+      const folder = join(root, "pruning");
+      await mkdir(folder);
+      for (const id of ["a", "b"])
+        await writeFile(join(folder, id), "0123456789".repeat(900) + "ORIGINAL-" + id + "0123456789".repeat(900));
+      const read = (id: string) => `{:message {:role "assistant" :tool_calls [{:id "${id}" :type "function"
+        :function {:name "read" :arguments ${JSON.stringify(JSON.stringify({ path: id }))}}}]} :finish-reason "tool_calls"}`;
+      const profile = (await readFile(join(repository, "test/fixtures/web-interaction-mock.edn"), "utf8"))
+        .replace(":context-window 32000", ":context-window 8192")
+        .replace(/:responses[\s\S]*?(?=\n  \{:ns qi.plugins.execution-world)/,
+          `:responses [${read("a")} ${read("b")} {:message {:role "assistant" :content "Both files read."} :finish-reason "stop"}]}}
+  {:ns qi.plugins.context-manager :config {:context-window 8192 :reserve-tokens 1024}}`);
+      await writeFile(join(preset, "agent.edn"), profile);
+      await p.locator(".new-session").click();
+      await add(folder);
+      await trustDialog.getByRole("button", { name: "信任并继续", exact: true }).click();
+      await input.fill("Read both files.");
+      await input.press("Enter");
+      await p.getByText("Both files read.", { exact: true }).waitFor();
+      const session = await latestSession(folder);
+      const snapshot = await rpc<SessionSnapshot>(session.id, "session.snapshot");
+      assert.equal(snapshot.events.filter(e => e.type === "context/prune").length, 1);
+      assert.equal(snapshot.events.filter(e => e.type === "session/compaction").length, 0);
+      assert.equal(snapshot.events.filter(e => e.type === "tool/result").length, 2);
+      await p.reload();
+      const toggle = p.locator(".turn-process-toggle");
+      await toggle.waitFor();
+      if (await toggle.getAttribute("aria-expanded") !== "true") await toggle.click();
+      const group = p.locator(".compact-step-toggle");
+      if (await group.getAttribute("aria-expanded") !== "true") await group.click();
+      await p.getByText("模型上下文已精简 · 查看工具原文").click();
+      await p.getByText(/省略区间/).click();
+      await p.locator(".context-snapshot pre").filter({ hasText: "ORIGINAL-a" }).waitFor();
+      const end = snapshot.events.find(e => e.type === "agent/run/end")!;
+      const at = { session_id: session.id, generation: 0, seq: end.seq, id: end.id };
+      const { summary, worker } = await host!.sessions.fork(session.id, "Read branch", true, at);
+      pruned = { workspace: session.workspaceId, child: summary.id,
+        audit: snapshot.events.find(e => e.type === "context/prune")!.data };
+      const copy = await worker.call("session.snapshot") as SessionSnapshot;
+      assert.deepEqual(copy.events.find(e => e.type === "context/prune")?.data, pruned.audit);
+      const results = (s: SessionSnapshot) => s.events.filter(e => e.type === "tool/result").map(e => [e.id, e.data]);
+      assert.deepEqual(results(copy), results(snapshot));
+      const search = async (query: string) => (await host!.sessions.review(pruned.workspace, query)).items.map(i => i.sessionId);
+      assert.deepEqual(await search("ORIGINAL-a"), []);
+      assert.deepEqual((await search("Both files read.")).sort(), [session.id, summary.id].sort());
+      await rpc(session.id, "session.clear");
+      assert.deepEqual(await search("Both files read."), [summary.id]);
+      await assert.rejects(host!.sessions.fork(session.id, "Stale", true, at));
+
+    });
+    await scenario("stop a managed process and reconcile a lost direct-child receipt", async () => {
+      const folder = join(root, "controls"); await mkdir(folder);
+      const profile = (await readFile(join(repository, "test/fixtures/session-controls.edn"), "utf8"))
+        .replace("{:ns qi.plugins.tools}", '{:ns qi.plugins.trust :config {:root "."}} {:ns qi.plugins.tools}')
+        .replace("{:ns qi.plugins.policy}", '{:ns qi.plugins.policy :config {:trusted-tools ["bash"] :approval-tools ["bash"]}}')
+        .replace(":mode :allow", ":mode :ask");
+      await writeFile(join(preset, "agent.edn"), profile);
+      await p.locator(".new-session").click(); await add(folder);
+      await trustDialog.getByRole("button", { name: "信任并继续", exact: true }).click();
+      await trustDialog.waitFor({ state: "hidden" });
+      await input.fill("Run offline controls"); await input.press("Enter");
+      await p.getByRole("button", { name: "Allow once", exact: true }).click();
+      await p.locator(".timeline").getByText("root completed", { exact: true }).waitFor();
+      const submission = calls.filter(call => call.body.method === "turn.submit").at(-1)!;
+      const session = { id: decodeURIComponent(submission.path.split("/")[3]) };
+      await p.getByRole("button", { name: "会话信息", exact: true }).click();
+      const panel = p.getByRole("region", { name: "后台作业" });
+      await panel.getByText("查看输出").click();
+      await panel.getByText("前 12 个字符未显示").waitFor();
+      assert.equal(await panel.locator("pre").innerText(), "cdef");
+      p.once("dialog", dialog => dialog.accept());
+      await panel.getByText("停止作业").click();
+      await panel.getByText("已取消").waitFor();
+      const child = p.locator(".details-panel .subagent-disclosure").nth(1);
+      await child.locator("summary").click();
+      await child.locator("textarea").fill("Find evidence");
+      let sent = 0, messageId = "";
+      await p.route("**/rpc", async route => {
+        const body = route.request().postDataJSON();
+        if (body.method !== "subagent.followup") return route.fallback();
+        sent++; messageId = body.params.message_id;
+        const response = await route.fetch();
+        assert.equal((await response.json()).result.message_id, messageId);
+        await route.abort();
+      });
+      await child.getByText("发送追问").click();
+      await p.getByText("核对结果", { exact: true }).waitFor();
+      await p.reload();
+      await p.getByText("核对结果", { exact: true }).click();
+      await p.getByText("核对结果", { exact: true }).waitFor({ state: "hidden" });
+      const snapshot = await rpc<SessionSnapshot>(session.id, "session.snapshot");
+      assert.equal(snapshot.events.filter(e => e.type === "agent/message/sent" && e.data.message_id === messageId).length, 1);
+      const children = (await rpc<any>(session.id, "subagent.status")).jobs;
+      assert.equal(children.find((job: any) => job["message-id"] === messageId).result.output, "child follow-up completed");
+      assert.equal(sent, 1);
+    });
     await scenario("live background jobs and pinned Git patches use the trusted session", async () => {
       const repo = join(root, "review");
       await mkdir(repo);
@@ -727,6 +871,10 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       await panel.getByText("检查后台结果").waitFor();
       await panel.getByText("已完成").waitFor();
       assert.doesNotMatch(await panel.innerText(), /PRIVATE/);
+      await panel.getByText("查看输出").click();
+      assert.equal(await panel.locator("pre").innerText(), "PRIVATE");
+      await panel.getByText("收起输出").click();
+      assert.doesNotMatch(await panel.innerText(), /PRIVATE/);
       const snapshot = await rpc<SessionSnapshot>((await latestSession(repo)).id, "session.snapshot");
       assert.equal(snapshot.background_jobs?.[0].status, "completed");
       assert.equal(snapshot.background_jobs?.[0]["source-call-id"], "e2e-write");
@@ -736,6 +884,38 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       await p.getByRole("button", { name: "提交对比" }).click();
       await p.locator(".git-file").click();
       assert.match(await p.locator(".git-review pre").innerText(), /-first\n\+second/);
+    });
+    await scenario("real workspace search reaches an early event without submitting a turn", async () => {
+      const before = submitCount();
+      const directory = join(initial, ".qi-agent", "sessions");
+      await mkdir(directory, { recursive:true });
+      await writeFile(join(directory, "interrupted.jsonl"), [
+        { id: "first", type: "session/start", data: { session_id: "interrupted-e2e" } },
+        { id: "start", type: "agent/run/start", data: { "run-id": "interrupted-run" } },
+      ].map((event, index) => JSON.stringify({ ...event, seq: index + 1, at: "2026-10-02T00:00:00Z" })).join("\n") + "\n");
+      const records = Array.from({ length: 455 }, (_, i) => JSON.stringify({
+        id: "search-" + i, seq: i+1, at: "2026-10-02T00:00:00Z", type: i ? "message" : "session/start",
+        data: i ? { message: {role: i%2 ? "user" : "assistant", content: i === 12 ? "接口决策 E_402" : "other"} }
+          : {session_id:"search-e2e"},
+      }));
+      await writeFile(join(directory, "search.jsonl"), records.join("\n") + "\n");
+      await p.getByRole("combobox", { name:"工作区", exact:true }).selectOption(host!.workspaces.list().find(w=>w.path===initial)!.id);
+      await p.getByRole("button", {name:"待处理", exact:true}).click();
+      await p.locator(".review-result").filter({hasText:"离线"}).click();
+      await p.locator('[data-located] .interruption-card').filter({hasText:"interrupted-run"}).waitFor();
+      await trustDialog.getByRole("button", { name: "保持受限", exact: true }).click();
+      await trustDialog.waitFor({ state: "hidden" });
+      await p.getByRole("button", {name:"正文搜索", exact:true}).click();
+      await p.getByRole("textbox", {name:"搜索公开正文"}).fill("接口决策 E_402");
+      await p.getByRole("button", {name:"查找", exact:true}).click();
+      await p.locator(".review-result").filter({hasText:"接口决策 E_402"}).click();
+      const hit = p.locator('[data-located][data-row-id="search-12"]');
+      await hit.waitFor();
+      assert.match(await hit.innerText(), /接口决策 E_402/);
+      assert.ok(await hit.evaluate(el => el.getBoundingClientRect().top >= 0 && el.getBoundingClientRect().top < innerHeight));
+      await rpc("search-e2e", "session.clear");
+      await hit.waitFor({ state: "detached" });
+      assert.equal(submitCount(), before);
     });
     await scenario("lost two-tab acceptance survives two isolated daemon restarts", async () => {
       await browser!.close();

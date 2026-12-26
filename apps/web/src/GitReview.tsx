@@ -1,24 +1,26 @@
 import { useEffect, useState } from "react";
-import type { ReviewHistory, ReviewPage } from "../../web-host/git-review";
+import type { ReviewHistory, ReviewResult } from "../../web-host/git-review";
+import type { Discussion } from "../../web-host/github-review";
+import { AnnotatedPatch, GitHubDiscussion } from "./GitHubDiscussion";
 import { uiText as t } from "./i18n";
 
 export type ReviewRequest = (workspace: string, session: string, query: Record<string, string>,
-  signal: AbortSignal) => Promise<ReviewHistory | ReviewPage>;
-interface Scope { workspace: string; session: string; read: ReviewRequest }
+  signal: AbortSignal) => Promise<ReviewResult>;
+interface Scope { workspace: string; session: string; read: ReviewRequest; discussion?: Discussion; discard?: () => void }
 
 export function reviewKey(workspace: string, base: string, head: string) {
   return `qi-agent.git-review.v1:${workspace}:${base}:${head}`;
 }
 
-function useReview({ workspace, session, read }: Scope, query: Record<string, string>) {
+function useReview({ workspace, session, read, discard }: Scope, query: Record<string, string>) {
   const params = JSON.stringify(query);
-  const [value, setValue] = useState<ReviewHistory | ReviewPage>();
+  const [value, setValue] = useState<ReviewResult>();
   const [error, setError] = useState("");
   useEffect(() => {
     const controller = new AbortController();
     void read(workspace, session, JSON.parse(params), controller.signal).then(response => {
       if (!controller.signal.aborted) setValue(response);
-    }).catch(reason => { if (!controller.signal.aborted) setError(String(reason)); });
+    }).catch(reason => { if (!controller.signal.aborted) { discard?.(); setError(String(reason)); } });
     return () => controller.abort();
   }, [workspace, session, read, params]);
   return { value, feedback: error ? <p role="alert" className="workspace-error">{error}</p>
@@ -28,11 +30,15 @@ function useReview({ workspace, session, read }: Scope, query: Record<string, st
 function Patch({ scope, query }: { scope: Scope; query: Record<string, string> }) {
   const { value, feedback } = useReview(scope, query);
   const detail = value && "detail" in value && value.detail;
-  if (!detail) return feedback;
+  if (!detail || !value || !("files" in value)) return feedback;
+  const path = value.files.find(file => file.index === detail.index)?.path;
+  const pr = scope.discussion;
+  const comments = pr && pr.base === value.base && pr.head === value.head && !detail.truncated
+    ? pr.comments.filter(c => !c.stale && c.path === path) : [];
   return <>
     {detail.binary && <p>{t("二进制文件")}</p>}
     {detail.truncated && <p role="status">{t("超过大小限制，差异已截断")}</p>}
-    {detail.diff ? <pre tabIndex={0}>{detail.diff}</pre> : !detail.binary && !detail.truncated && <p>{t("文本内容相同")}</p>}
+    {detail.diff ? <AnnotatedPatch diff={detail.diff} comments={comments} /> : !detail.binary && !detail.truncated && <p>{t("文本内容相同")}</p>}
   </>;
 }
 
@@ -88,23 +94,38 @@ function Comparison({ scope, base, head }: { scope: Scope; base: string; head: s
   </>;
 }
 
-function SelectPair({ scope, commits }: { scope: Scope; commits: ReviewHistory["commits"] }) {
-  const [base, setBase] = useState(commits[1]?.id ?? ""), [head, setHead] = useState(commits[0]?.id ?? "");
+function SelectPair({ scope, commits, candidate }: { scope: Scope } & ReviewHistory) {
+  const [discussion, setDiscussion] = useState<Discussion>();
+  const [selection, setSelection] = useState(0);
+  const [base, setBase] = useState(candidate?.base ?? commits[1]?.id ?? ""), [head, setHead] = useState(commits[0]?.id ?? "");
   function picker(label: string, value: string, set: (id: string) => void) {
+    function select(id: string) {
+      setSelection(previous => previous + 1);
+      setDiscussion(undefined);
+      set(id);
+    }
     return <label>{label}
-      <select aria-label={label} value={commits.some(c => c.id === value) ? value : ""} onChange={e => set(e.target.value)}>
+      <select aria-label={label} value={commits.some(c => c.id === value) ? value : ""} onChange={e => select(e.target.value)}>
         {commits.map(c => <option key={c.id} value={c.id}>{c.id.slice(0, 10)} · {c.subject}</option>)}
         <option value="">{t("输入完整提交 ID")}</option>
       </select>
       <input aria-label={label + " ID"} value={value} maxLength={64} spellCheck={false}
-        placeholder={t("输入完整提交 ID")} onChange={e => set(e.target.value.trim().toLowerCase())} />
+        placeholder={t("输入完整提交 ID")} onChange={e => select(e.target.value.trim().toLowerCase())} />
     </label>;
   }
   const valid = [base, head].every(id => /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(id)) && base.length === head.length;
   return <>
+    {candidate && <>
+      <p>{t("受管候选")} <code>{candidate.id}</code><br />{t("合同基线")} <code>{candidate.base}</code></p>
+      <GitHubDiscussion key={selection} {...scope} value={discussion} change={pr => {
+        setDiscussion(pr);
+        if (pr && !pr.unavailable) { setBase(pr.base); setHead(pr.head); }
+      }} />
+    </>}
     {picker(t("基准提交"), base, setBase)}
     {picker(t("目标提交"), head, setHead)}
-    {valid && base !== head ? <Comparison key={reviewKey(scope.workspace, base, head)} scope={scope} base={base} head={head} />
+    {valid && base !== head ? <Comparison key={reviewKey(scope.workspace, base, head) + Boolean(discussion)}
+      scope={{ ...scope, discussion, discard: () => setDiscussion(undefined) }} base={base} head={head} />
       : <p>{t("请选择两个不同的提交")}</p>}
   </>;
 }
@@ -113,6 +134,6 @@ export function GitReview(scope: Scope) {
   const { value, feedback } = useReview(scope, {});
   return <section className="git-review" aria-label={t("提交对比")}>
     {feedback}
-    {value && "commits" in value && <SelectPair scope={scope} commits={value.commits} />}
+    {value && "commits" in value && <SelectPair scope={scope} commits={value.commits} candidate={value.candidate} />}
   </section>;
 }

@@ -17,16 +17,19 @@
 (defn- public-provider [provider]
   (dissoc provider :start :restore))
 
-(defn- public-job [job]
+(defn- retained-job [job]
   (-> job
       (assoc :resident (boolean (:handle job)))
       (dissoc :handle :completion :parent-context)
       (update :provider provider-id)))
 
+(defn- public-job [job]
+  (dissoc (retained-job job) :parent-scope :continuation-version :persona :output-schema :tool-filter :max-steps))
+
 (defn- record-run! [ctx store phase result]
   (when-let [append! (:append! store)]
     (let [event (append! (str "subagent/run/" (name phase))
-                         (select-keys result [:id :run-id :root-run-id :execution-run-id :provider :depth
+                         (select-keys result [:id :run-id :message-id :root-run-id :execution-run-id :provider :depth
                                               :status :stop-reason :reason :error :usage :steps :verification]))]
       (kernel/emit! ctx :session/event event)
       (when (= :end phase)
@@ -63,7 +66,7 @@
           (secure/protect-file! temporary)
           (spit temporary
                 (str (pr-str {:version 1
-                              :children (mapv public-job (vals jobs))
+                              :children (mapv retained-job (vals jobs))
                               :tombstones (vec tombstones)})
                      "\n"))
           (java.nio.file.Files/move
@@ -117,6 +120,14 @@
    (fn [ctx _]
      (let [providers (atom {})
            path (roster-path ctx)
+           store (kernel/service ctx :session/store)
+           with-log-lock (or (:with-log-lock store) (fn [f] (f)))
+           scope (fn []
+                   (when store
+                     [(:session-id store)
+                      (some #(when (#{"session/clear" "session/fork"} (:type %))
+                               [(:seq %) (:id %)]) (rseq ((:events store))))]))
+           current? (fn [job] (and job (= (:parent-scope job) (scope))))
            loaded (load-roster path)
            tombstones (atom (vec (:tombstones loaded)))
            jobs
@@ -146,8 +157,11 @@
                                     (or (:result restored)
                                         {:id (:id restored) :status status}))
                            [(:id restored) restored])))
-                  (:children loaded)))
-           store (kernel/service ctx :session/store)
+                  ;; Older rosters are scoped by the parent artifact directory.
+                  ;; Without a generation pin they cannot cross a clear/fork.
+                  (filter current? (map #(if (contains? % :parent-scope) %
+                                            (assoc % :parent-scope [(:session-id store) nil]))
+                                        (:children loaded)))))
            persist! #(locking jobs (write-roster! path @jobs @tombstones))
            complete!
            (fn [agent-id provider depth run-id completion result]
@@ -175,7 +189,10 @@
                                      (= :running (get-in before [agent-id :status])))]
                (when current-run?
                  (persist!)
-                 (record-run! ctx store :end completed))
+                 (record-run! ctx store :end
+                              (cond-> completed
+                                (get-in before [agent-id :message-id])
+                                (assoc :message-id (get-in before [agent-id :message-id])))))
                ;; A retained child's next run may start before this watcher is
                ;; scheduled. Resolve old waiters without overwriting the new run.
                (when (or current-run?
@@ -216,7 +233,7 @@
                                     (not (contains? #{:stopped :deleted :inactive}
                                                     (:status job))))]
                    (try
-                     (let [handle (restore (public-job job))]
+                     (let [handle (restore (retained-job job))]
                        (swap! jobs update agent-id
                               #(assoc % :handle handle
                                       :session-id (or (:session-id handle)
@@ -243,6 +260,7 @@
                (let [request (validate-request! provider request)
                      agent-id (or (:agent-id request) (:id request)
                                   (str "agent-" (random-uuid)))
+                     parent-scope (scope)
                      started-at (System/currentTimeMillis)
                      run-id (str (random-uuid))
                      root-run-id (:root-run-id generation/*run*)
@@ -259,6 +277,12 @@
                                    {:provider provider-id :agent-id agent-id})))
                  (let [completion (promise)
                        job {:id agent-id
+                            :parent-scope parent-scope
+                            :continuation-version 1
+                            :max-steps (:max-steps request)
+                            :tool-filter (:tool-filter request)
+                            :persona (:persona request)
+                            :output-schema (:output-schema request)
                             :agent_id agent-id
                             :run-id run-id :root-run-id root-run-id
                             :label (or (:label request) (:prompt request))
@@ -284,7 +308,7 @@
            wait!
            (fn [agent-id & [timeout-ms]]
              (let [job (get @jobs agent-id)]
-               (when-not job
+               (when-not (current? job)
                  (throw (ex-info "Subagent run was not found"
                                  {:agent-id agent-id})))
                (let [result (if (some? timeout-ms)
@@ -297,7 +321,7 @@
            (fn [agent-id]
              (locking jobs
                (let [job (get @jobs agent-id)]
-                 (when-not job
+                 (when-not (current? job)
                    (throw (ex-info "Subagent was not found"
                                    {:agent-id agent-id})))
                  (when (contains? #{:stopped :deleted} (:status job))
@@ -312,7 +336,7 @@
                                        {:agent-id agent-id
                                         :provider (:provider job)})))
                      (let [handle (restore
-                                   (-> (public-job job)
+                                   (-> (retained-job job)
                                        (assoc :status
                                               (or (:passive-status job)
                                                   (:status job) :uncertain))))]
@@ -341,6 +365,7 @@
                                {:agent-id agent-id}))))
            dispatch-message!
            (fn [job message record-sent?]
+             (when-not (current? job) (throw (ex-info "Child is unavailable" {})))
              (let [agent-id (:id job)
                    message! (get-in job [:handle :message!])]
                (when-not (fn? message!)
@@ -374,6 +399,8 @@
                                                                  (:status live))))
                                           (assoc current agent-id
                                                  (assoc live :status :running :run-id run-id
+                                                        :message-id (:message_id message)
+                                                        :result nil
                                                         :updated-at (System/currentTimeMillis)
                                                         :completion completion))
                                           current))))
@@ -382,7 +409,9 @@
                            receipt-run-id (if (or queued watching?) run-id (:run-id tracked))]
                        (when (and store record-sent?)
                          ((:append! store) "agent/message/sent"
-                          {:to agent-id :message message :run_id receipt-run-id}))
+                          (cond-> {:to agent-id :message (if (map? message) (:message message) message)
+                                   :run_id receipt-run-id}
+                            (:message_id message) (assoc :message_id (:message_id message)))))
                        (when watching?
                          (persist!)
                          (record-run! ctx store :start tracked)
@@ -461,16 +490,49 @@
                  (swap! jobs dissoc agent-id)
                  (persist!)
                  tombstone)))
+           continuable?
+           (fn [job]
+             (let [provider (get @providers (:provider job))]
+               (and (= 1 (:depth job)) (= 1 (:continuation-version job))
+                    (= :in-process (:kind provider))
+                    (true? (get-in provider [:capabilities :durable-inbox]))
+                    (true? (get-in provider [:capabilities :retained]))
+                    (not (contains? #{:stopped :deleted :cancelled :uncertain} (:status job)))
+                    (some? (:session-path job))
+                    (contains? #{:completed :failed} (or (:passive-status job) (:status job))))))
+           followup-current!
+           (fn [{:keys [to message message_id run_id]}]
+               (let [job (get @jobs to)
+                     prior (some #(when (and (= "agent/message/sent" (:type %))
+                                             (= message_id (get-in % [:data :message_id]))) (:data %))
+                                 (take-while #(not (#{"session/clear" "session/fork"} (:type %)))
+                                             (rseq ((:events store)))))]
+                 (when-not (and (current? job) (not (#{:stopped :deleted} (:status job))))
+                   (throw (ex-info "Child is unavailable" {})))
+                 (if prior
+                   (if (= [to message] ((juxt :to :message) prior))
+                     {:accepted true :duplicate true :message_id message_id :run_id (:run_id prior)}
+                     (throw (ex-info "Message ID already used" {})))
+                   (do
+                     (when-not (and (continuable? job) (= run_id (:run-id job)))
+                       (throw (ex-info "Child changed or is not continuable" {})))
+                     (dispatch-message! (hydrate! to)
+                                        {:message message :message_id message_id :from (:session-id store)} true)))))
            runtime
-           {:register! register!
+           {:followup! (fn [params]
+                         ;; Serialize admission with the same lock used by clear.
+                         (locking jobs (with-log-lock #(followup-current! params))))
+            :register! register!
             :providers #(->> @providers vals (map public-provider)
                              (sort-by (comp str :id)) vec)
             :provider #(some-> (get @providers (provider-id %))
                                public-provider)
             :start! start!
-            :jobs #(->> @jobs vals (map public-job)
-                        (sort-by :started-at) vec)
-            :job #(some-> (get @jobs %) public-job)
+            :jobs #(let [owner (scope)]
+                     (->> @jobs vals (filter (fn [job] (= owner (:parent-scope job))))
+                          (map (fn [job] (assoc (public-job job) :continuable (continuable? job))))
+                          (sort-by :started-at) vec))
+            :job #(let [job (get @jobs %)] (when (current? job) (public-job job)))
             :wait! wait!
             :interrupt! interrupt!
             :invoke! invoke!

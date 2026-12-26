@@ -98,9 +98,12 @@ credentials. Commands, environment, headers, userinfo, queries, fragments,
 arbitrary paths, unrelated tables and unknown options invalidate the entire
 fragment. There is no full-file import or general TOML evaluation.
 
-Review the endpoints and current server IDs before confirming. Approval replaces
-**all** worker MCP configuration and disconnects previous servers. Nothing is
-saved to a profile. Connect each imported server explicitly, review its untrusted
+Review the local preview before confirming. It labels new IDs, unchanged
+imported URLs and conflicts. Existing profile entries are protected as conflicts.
+Only new IDs are submitted. The approved addition checks the worker configuration
+version before and after approval, preserves existing connections and selections,
+and rejects a stale preview or a total above 32. Reload status and preview again
+after a conflict. Nothing is saved to a profile. Connect each imported server explicitly, review its untrusted
 catalog, check the desired tools and apply the selection. Each server starts
 with zero exposed tools. Refresh, reconnect and disconnect clear its selection.
 Revoke all on each server to remove its tools from future requests. Revocation
@@ -188,23 +191,23 @@ Load remote-registry before these plugins. Available RPC methods:
 | Method | Parameters | Behavior |
 | --- | --- | --- |
 | `mcp.status` | `{}` | Read-only, no network or credential reads. |
+| `mcp.add` | `{version, servers: [{id, url}]}` | Approved incremental Web import. Use the opaque version from `mcp.status`. |
 | `mcp.import` | `{servers: [{id, url}]}` | Blocking, approved replacement with disconnected on-demand servers. |
 | `mcp.select` | `{server, generation, tools: [...]}` | Blocking, complete public-name selection per imported server. Nonempty exposure requires approval. An empty array revokes. |
 | `mcp.control` | `{server, action}` | `connect`, `reconnect`, `refresh`, or `disconnect`; blocking entry. |
 | `mcp.configure` | `{servers: [...]}` | Approved worker-scoped replacement; forces `enabled:false`; blocking entry. |
 | `web.status` | `{}` | Read-only, no network or credential reads. |
 
-For imported servers, `mcp.status` reports `on-demand: true`, `tools` (full catalog),
+For imported servers, `mcp.status` reports the validated credential-free `import-url`, `on-demand: true`, `tools` (full catalog),
 `selected` (registered subset) and `generation` (opaque, changes on every catalog
 or selection replacement). A stale generation or foreign name fails closed.
-Both new methods are mutations and use normal command IDs and reconciliation.
+Import and selection methods are mutations and use normal command IDs and reconciliation.
 
 Remote configuration uses transport strings `stdio`/`streamable-http`; JSON
 header/environment keys are normalized to strings. Configuration is not saved to
 user files and never automatically connects. An ACP host accepting `mcpServers`
 must invoke configure and then explicit connect, surface approval or connection
-failure, and avoid claiming an unattached server is ready. Changing the worker's
-configuration disconnects previous servers.
+failure, and avoid claiming an unattached server is ready. Full replacement via `mcp.configure` or legacy `mcp.import` disconnects previous servers only after checking the configuration version under the lifecycle lock. Both accept an optional version. Without one, the request captures the version at entry. A concurrent configuration change during approval invalidates the replacement and preserves connections and selections.
 
 The Clojure services `:mcp/runtime` and `:web/runtime` expose these same operations
 to trusted host code. Model-facing operations go through the tool policy and

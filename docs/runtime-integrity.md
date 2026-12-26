@@ -205,6 +205,27 @@ uses the same estimator and reports the last dispatched budget during a run
 existing fields. These are estimates, not provider tokenizer measurements;
 provider-specific wire formatting can differ.
 
+## Tool output pruning before automatic compaction
+
+When the complete request exceeds the input limit and its immutable prefix
+fits, a durable session can shorten previously delivered plain text from
+successful tool calls. The trailing batch stays intact until a later message.
+Each eligible delivery must match a unique result and assistant declaration
+in a complete batch. Legacy records without this provenance, ambiguous
+checkpoints, images and failures are left intact. Logs with diagnostics and
+non-durable sessions bypass pruning.
+
+Version 1 considers strings longer than 4096 UTF-16 units, retains 768 code
+points at each end, and inserts an omission marker with the result ID.
+The manager remeasures the request and chooses the smallest fitting prefix
+of eligible results in chronological order. A durable `context/prune` event
+records the selected result and message IDs, half-open UTF-16 ranges and
+original UTF-8 SHA-256 hashes. Identical selections reuse the latest record.
+Reopening recomputes the view from original data. Neither message history
+nor checkpoints are replaced by shortened text. If pruning cannot fit, or
+the provider rejects a pruned request, compaction uses the original source.
+The one-recovery limit for provider overflow remains in force.
+
 ## Compaction commits
 
 Automatic compaction keeps the latest user instruction verbatim and normally

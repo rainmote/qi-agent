@@ -861,3 +861,53 @@
         (is (not (str/includes? (pr-str changes) "sk-test-SECRET")))
         (is (not-any? #(str/includes? (pr-str changes) %) targets)))
       (finally (kernel/dispose-all! ctx) (stop)))))
+
+(deftest retained-follow-up-is-bound-to-one-child-and-durable-inbox
+  (let [root (fs/create-temp-dir) calls (atom 0)
+        generate (fn [_] (swap! calls inc) (answer "evidence"))
+        profile {:plugins [{:ns 'qi.plugins.session :config {:path (str (fs/path root ".qi-agent" "sessions" "parent.jsonl"))}}
+                           {:ns 'qi.plugins.mock} {:ns 'qi.plugins.runtime}
+                           {:ns 'qi.plugins.remote-registry} {:ns 'qi.plugins.remote-api}
+                           {:ns 'qi.plugins.subagent}
+                           {:ns 'qi.plugins.subagent-in-process
+                            :config {:allowed-tools [] :child-profile (child-profile root generate)}}]}
+        boot (fn [] (let [ctx (plugin/boot! profile)]
+                      (kernel/register-service! (kernel/plugin-context ctx :test/access)
+                                                :approval/policy {:status (constantly {:mode :allow})})
+                      ctx))
+        ctx (boot)]
+    (try
+      (let [registry (kernel/service ctx :subagents/runtime)
+            start (fn [] (let [id (:id ((:start! registry) {:provider :spawn :prompt "same" :parent-context ctx}))]
+                           ((:wait! registry) id 3000) id))
+            other (start) id (start)
+            rpc (:invoke! (kernel/service ctx :remote/registry))
+            params {:to id :message "why?" :message_id "stable-message" :run_id (:run-id ((:job registry) id))}]
+        (is (every? :continuable (:jobs (rpc "subagent.status" {}))))
+        (is (thrown? Exception (rpc "subagent.followup" (assoc params :to other))))
+        (is (:accepted (rpc "subagent.followup" params)))
+        (is (= :completed (:status ((:wait! registry) id 3000))))
+        (is (= 3 @calls))
+        (kernel/dispose-all! ctx)
+        (let [restored (boot) invoke (:invoke! (kernel/service restored :remote/registry))]
+          (try
+            (is (:duplicate (invoke "subagent.followup" params)))
+            (is (thrown? Exception (invoke "subagent.followup" (assoc params :message "changed"))))
+            (is (= 3 @calls))
+            ((:delete! (kernel/service restored :subagents/runtime)) id)
+            (is (thrown? Exception (invoke "subagent.followup" params)))
+            (let [old (assoc params :to other :run_id (:run-id ((:job (kernel/service restored :subagents/runtime)) other)))]
+              (invoke "session.clear" {})
+              (is (empty? (:jobs (invoke "subagent.status" {}))))
+              (doseq [message ["stable-message" "fresh"]]
+                (is (thrown? Exception (invoke "subagent.followup" (assoc old :message_id message)))))
+              (is (thrown? Exception (invoke "agent.message.send" {:to other :message "stale"})))
+              (kernel/dispose-all! restored)
+              (let [cold (boot) cold-rpc (:invoke! (kernel/service cold :remote/registry))]
+                (try
+                  (is (empty? (:jobs (cold-rpc "subagent.status" {}))))
+                  (is (thrown? Exception (cold-rpc "subagent.followup" old)))
+                  (is (= 3 @calls))
+                  (finally (kernel/dispose-all! cold)))))
+            (finally (kernel/dispose-all! restored)))))
+      (finally (kernel/dispose-all! ctx) (fs/delete-tree root)))))

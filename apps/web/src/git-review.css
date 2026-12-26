@@ -13,3 +13,10 @@
 .git-pages { justify-content: space-between; }
 .git-review .workspace-diff label { cursor: pointer; }
 .git-review input:focus-visible, .git-review select:focus-visible { outline: 2px solid var(--accent); }
+.git-discussion { border-block: 1px solid var(--border-2); padding: 12px 0; }
+.git-discussion label { display: grid; gap: 4px; margin: 8px 0; }
+.git-discussion label:has(input[type=checkbox]) { grid-template-columns: auto 1fr; align-items: start; cursor: pointer; }
+.git-discussion button { min-height: 40px; }
+.git-discussion p, .git-inline { white-space: pre-wrap; overflow-wrap: anywhere; }
+.git-inline { border-left: 3px solid var(--accent); padding: 8px; background: var(--input); }
+.git-comments { max-height: 16rem; overflow-y: auto; }

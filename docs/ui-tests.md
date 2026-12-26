@@ -22,7 +22,7 @@ npm run test:web-headless
 npm run test:web-headless -- --suite composer --ui-root /absolute/production-assets
 ```
 
-单引擎或单套件通过只代表所选范围，不代表完整 UI 验收。默认 `--suite all --browser all`，每个浏览器必须执行 **15 个输入区场景 + 1 个 MCP 场景 + 28 个对话过程场景，双引擎共 88 个场景**。每个引擎、每套场景限时 180 秒；无自动重试。
+单引擎或单套件通过只代表所选范围，不代表完整 UI 验收。默认 `--suite all --browser all`，每个浏览器必须执行 **15 个输入区场景 + 1 个 MCP 场景 + 30 个对话过程场景，双引擎共 92 个场景**。每个引擎、每套场景限时 180 秒；无自动重试。
 
 ## 用例目录
 
@@ -44,16 +44,18 @@ npm run test:web-headless -- --suite composer --ui-root /absolute/production-ass
 | `transcript-resend-320` | 仅丢弃的 follow-up 可确认重送，取消保留草稿，孤立预留禁止重试，接纳运行在重载后可查 |
 | `transcript-draft-recovery` | 同文排队仅丢弃项可恢复；附件失效、取消覆盖、双击、清空、跨会话迟到校验均不提交 |
 | `transcript-interruption-320` | 两次刷新保留落盘与未知回执、可展开原记录，仅后续模型错误可继续 |
+| `transcript-session-review` | 待处理离线提示、刷新后空状态、显式正文查询、虚拟时间线跳转早期页且无运行写入 |
 | `transcript-history-anchor` | 10,000 条长对话的全量与分页首屏耗时、字节、游标和翻页锚点偏移不超过 8 CSS 像素 |
 | `transcript-instruction-changes` | 逐步来源和工具移除在实时、重连、翻页一致，隐藏令牌并标明旧记录缺失 |
+| `transcript-session-controls` | 折叠与增量尾读、文本安全、确认停止、按直属子代理 ID 追问、回执丢失后刷新对账 |
 | `transcript-background-jobs` | 会话信息只列后台作业，乱序重复事件保留完成和取消，隐藏命令 |
-| `transcript-git-review-320` | 提交两端选择、补丁、分页与二进制提示，推进 HEAD 后新旧进度独立 |
+| `transcript-git-review-320` | 提交两端选择、补丁、分页与二进制提示，推进 HEAD 后新旧进度独立；受管候选身份、手工 PR 关联、当前与过期行、空列表、缺少对象及撤权清除 |
 | `transcript-default-live` | 无保存偏好时默认 detailed；运行中的过程平铺，七次调用可访问 |
 | `transcript-command-summary-{live,history}-{1440,320}`（4） | 自然语言摘要与悬停提示一致；缺失、空白、非法描述使用有效标题或通用摘要；默认不显示命令和输出；键盘展开保留原始参数与输出，收起后隐藏；刷新后摘要一致 |
 | `transcript-failure-recovery-320` | `ok:true` 但 `status:error`、exit 127 的命令仍显示失败；折叠摘要、分组和详情一致；收起时保留退出码，原始错误输出仅在详情显示；后续成功不能抹除失败；八次调用完整 |
 | `transcript-focus-settlement` | 流式结束保留原焦点控件；整轮折叠重置子详情；历史分组标题焦点稳定；可重新打开结果 |
 | `transcript-scroll-cap-320` | 实际制造超长列表；分组高度不超过 `min(400px,50vh)`；内部可滚动，最后一个工具可点击 |
-| `mcp-import-selection` | 插件工作台本地拒绝带凭据的配置，预览无写入，确认后显式连接、按代选择和撤销工具 |
+| `mcp-import-selection` | 插件工作台本地拒绝带凭据的配置，预览无写入，新增保留旧连接与选择，确认后显式连接、按代选择和撤销工具 |
 | `trusted-stats-{1440,320,light}`、`trusted-unknown-stats-320` | 下方轮次/步数、真实 token 与缓存读数；去重、未知小计；上下文移到卡片外；明暗主题；键盘展开统计详情及焦点返回 |
 | `trusted-empty-*`、`restricted-empty-*` | 不同窗口中的完整输入卡、底部统计栏和工具栏；已信任状态移入权限菜单且保留管理入口；受限警示仍在卡片上方 |
 | `trusted-running-*`、`trusted-pending-*` | 运行中和审批状态保持可操作输入区 |
@@ -76,3 +78,5 @@ npm run test:web-headless -- --suite composer --ui-root /absolute/production-ass
 稳定检查名 **`UI Gate`** 同时依赖 `Test` 和 `Headless UI` 的完整矩阵；失败、跳过或取消任一依赖都会阻止通过。发布检查另明确要求两个浏览器 job 和 `UI Gate` 都属于同一源码提交、同一次 CI attempt 且成功。维护任务修改页面时也须按 `AGENTS.md` 执行完整 UI 入口，并由后续 CI 提供同一提交的证据；历史基线容器检查不因本次新增命令而改写。
 
 仓库分支保护应将 `UI Gate` 设为必需检查。工作流和发布检查代码不能自动配置远端分支保护；本变更不修改 GitHub 规则。验收器、维护规则及发布链改动须单独审查，候选不得借新规则激活、合入或发布自身。
+
+受管审阅离线端到端测试在 `npm run test:web-e2e` 构建后执行 `node_modules/.bin/tsx --test apps/web/tests/review-e2e.test.ts`。使用临时合同、双工作区会话、真实 daemon、离线 worker、Chromium 与回环 GitHub 模拟服务，移除授权文件后验证页面自行清除评论。真实平台需另行授权。

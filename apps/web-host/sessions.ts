@@ -1,3 +1,4 @@
+import { reviewSessions, type LiveAgent } from "./session-review.js";
 import { randomUUID } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
@@ -169,6 +170,24 @@ export class SessionManager {
     await this.#archiveTargetWrites;
   }
 
+  async review(workspaceId: string, query?: string, offset = 0) {
+    const workspace = this.workspaces.get(workspaceId);
+    const valid = this.lease(workspaceId);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > 100000
+      || (query !== undefined && (typeof query !== "string" || !query.trim() || query.length > 128)))
+      throw new Error("Invalid session review request");
+    let agents: LiveAgent[] | null = [];
+    if (!query) {
+      const control = this.workerFactory(workspace.path, join(workspace.path, ".qi-agent", ".review"),
+        this.repositoryRoot, { ...this.daemonEnvironment, allowLaunch: false }) as AgentWorker;
+      try { agents = await control.callDaemon("agent.list") as LiveAgent[]; }
+      catch { agents = null; }
+      finally { await control.close(); }
+    }
+    valid();
+    return reviewSessions(workspace, await this.list(workspace), agents, query?.trim().toLowerCase(), offset, valid);
+  }
+
   async list(workspace: Workspace): Promise<SessionSummary[]> {
     await this.loadProfiles();
     return (await this.catalog.list(workspace))
@@ -291,11 +310,24 @@ export class SessionManager {
     }
   }
 
-  async open(id: string, paged = false): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
-    return this.withSessionOperation(id, () => this.openUnlocked(id, paged));
+  async open(id: string, paged = false, workspaceId?: string): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
+    return this.withSessionOperation(id, async () => {
+      if (workspaceId) {
+        const valid = this.lease(workspaceId);
+        const matches = (await this.list(this.workspaces.get(workspaceId))).filter(row => row.id === id);
+        const existing = this.#open.get(id)?.summary;
+        if (matches.length !== 1 || (existing && existing.path !== matches[0].path))
+          throw new Error("Session is no longer available in this workspace");
+        valid();
+        const opened = await this.openUnlocked(id, paged, matches[0]);
+        valid();
+        return opened;
+      }
+      return this.openUnlocked(id, paged);
+    });
   }
 
-  private async openUnlocked(id: string, paged = false): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
+  private async openUnlocked(id: string, paged = false, scoped?: SessionSummary): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
     const existing = this.#open.get(id);
     if (existing) {
       this.workspaces.get(existing.summary.workspaceId);
@@ -314,7 +346,7 @@ export class SessionManager {
       }
       return { ...existing, ...snapshot };
     }
-    const summary = await this.find(id);
+    const summary = scoped ?? await this.find(id);
     if (!summary) throw new Error("Session was not found in an allowlisted workspace");
     const workspace = this.workspaces.get(summary.workspaceId);
     const valid = this.lease(workspace.id);
@@ -347,12 +379,14 @@ export class SessionManager {
     }
   }
 
-  async fork(id: string, name?: string, paged = false): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
+  async fork(id: string, name?: string, paged = false, at?: unknown): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
+    if (at !== undefined && (!at || typeof at !== "object" || !("session_id" in at) || at.session_id !== id))
+      throw new Error("Invalid fork source");
     const source = await this.open(id, paged);
     const valid = this.lease(source.summary.workspaceId);
     const destination = join(dirname(source.summary.path),
       `${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}-${randomUUID().slice(0, 8)}.jsonl`);
-    const result = await source.worker.call("session.fork", { destination }) as {
+    const result = await source.worker.call("session.fork", { destination, ...(at === undefined ? {} : { at }) }) as {
       path: string;
       "session-id": string;
     };
@@ -390,6 +424,12 @@ export class SessionManager {
       }
       throw error;
     }
+  }
+
+  async reviewSource(workspaceId: string): Promise<AgentWorker> {
+    const entry = [...this.#open.values()].find(open => open.summary.workspaceId === workspaceId);
+    if (!entry) throw new Error("Open a trusted source session before reviewing its candidate");
+    return this.worker(entry.summary.id, workspaceId);
   }
 
   async worker(id: string, openWorkspaceId?: string): Promise<AgentWorker> {

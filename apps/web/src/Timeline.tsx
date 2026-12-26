@@ -1,3 +1,4 @@
+import { PrunedResults } from "./PrunedResults";
 import { resendSource } from "./resend";
 import { validAttachment, draftDisabledReason } from "./draft-recovery";
 import { InterruptionCard } from "./InterruptionCard";
@@ -287,8 +288,10 @@ function estimateRow(row: DisplayRow, width: number): number {
   return Math.min(2_000, (row.kind === "queued" ? 90 : 62) + lines * 23);
 }
 
-export function Timeline({ onHistory, projection, scrollRef, pluginSlots = [], view = "standard", collapseTiming = "completion", foldedReplies = "all", onRestore, restoreDisabled, onResend, resendDisabled, onReview, onContinue, continueDisabled = false }: {
+export function Timeline({ location, onBranch, branchDisabled, onHistory, projection, scrollRef, pluginSlots = [], view = "standard", collapseTiming = "completion", foldedReplies = "all", onRestore, restoreDisabled, onResend, resendDisabled, onReview, onContinue, continueDisabled = false }: {
   onHistory?: () => Promise<void>;
+  onBranch?: (event: DurableEvent) => void; branchDisabled?: boolean;
+  location?: { row: string };
   projection: Projection; scrollRef: RefObject<HTMLDivElement | null>; pluginSlots?: PluginSlot[];
   view?: TranscriptView; collapseTiming?: CollapseTiming; foldedReplies?: FoldedReplies;
   onRestore?: (event: DurableEvent) => void; restoreDisabled?: boolean;
@@ -325,6 +328,14 @@ export function Timeline({ onHistory, projection, scrollRef, pluginSlots = [], v
   }] } : projection.timeline, [projection.timeline, streaming, partialAssistant, partialReasoning]);
   const transcript = useMemo(() => displayTranscript(presentationModel, view, choices, focusedRow, collapseTiming, foldedReplies, focusedUngroupedRow),
     [presentationModel, view, choices, focusedRow, collapseTiming, foldedReplies, focusedUngroupedRow, locale]);
+  const located = useRef<typeof location>(undefined);
+  useLayoutEffect(() => {
+    if (!location?.row || located.current === location) return;
+    for (const row of transcript.rows) {
+      if (row.kind === "turn-control" && !row.open && row.members.includes(location.row))
+        setExpandedRow(row.id, true);
+    }
+  }, [location, transcript.rows, setExpandedRow]);
   const activeCalls = new Set(projection.state.phase !== "idle" || projection.interactions.length > 0
     ? projection.timeline.rows.flatMap(row => row.kind === "tools" && transcript.activeRows.has(row.id) ? row.batch.calls.map(call => call.id) : []) : []);
   const rememberFocusedProcess = () => {
@@ -392,6 +403,12 @@ export function Timeline({ onHistory, projection, scrollRef, pluginSlots = [], v
     const element = scrollRef.current;
     if (!element) return;
     updateViewport();
+    if (location?.row && located.current !== location && layout.index.has(location.row)) {
+      located.current = location;
+      follow.current = false;
+      setFollowing(false);
+      anchor.current = { id: location.row, offset: -12 };
+    }
     const restored = restoreAnchor(layout, anchor.current);
     const top = follow.current ? element.scrollHeight - element.clientHeight
       : restored === null ? element.scrollTop : restored + origin.current;
@@ -401,7 +418,7 @@ export function Timeline({ onHistory, projection, scrollRef, pluginSlots = [], v
     }
     if (follow.current || restored === null) anchor.current = captureAnchor(layout, element.scrollTop - origin.current);
     updateViewport();
-  }, [layout, partialAssistant, partialReasoning, projection.lastRunError, viewport.height, scrollRef, updateViewport]);
+  }, [location, layout, partialAssistant, partialReasoning, projection.lastRunError, viewport.height, scrollRef, updateViewport]);
 
   useEffect(() => {
     const element = scrollRef.current;
@@ -489,6 +506,8 @@ export function Timeline({ onHistory, projection, scrollRef, pluginSlots = [], v
           {t("后台作业")} · {String(row.event.data["job-id"])} · {row.event.type === "job/started"
             ? t("已启动，等待结果") : String(row.event.data.status || t("未确认"))}
         </div>}
+        {row.kind === "context" && row.event.type === "context/prune" &&
+          <PrunedResults event={row.event} projection={projection} onHistory={onHistory} />}
         {row.kind === "context" && row.event.type === "context/changes" &&
           <InstructionChanges data={row.event.data} open={choices.get(row.id) ?? false} onToggle={open => setExpandedRow(row.id, open)} />}
         {row.kind === "context" && row.event.type === "context/snapshot" && <details className="context-snapshot" open={choices.get(row.id) ?? false}
@@ -511,6 +530,12 @@ export function Timeline({ onHistory, projection, scrollRef, pluginSlots = [], v
         {row.kind === "error" && <div className="inline-error">{String(row.event.data.message || t("运行失败"))}</div>}
         {row.kind === "outcome" && <div className={`run-outcome ${row.event.data.status}`}>
           {outcomeText(runOutcome(row.event.data)!)}
+          {onBranch && row.event.data.status === "completed" && row.event.seq > 0 && row.event.id &&
+            <details className="turn-branch">
+              <summary>{t("轮次操作")}</summary>
+              <button type="button" className="button ghost" disabled={branchDisabled}
+                onClick={() => onBranch(row.event)}><Icon name="branch" />{t("从这里分支")}</button>
+            </details>}
           {row.event.data.status === "uncertain" && <InterruptionCard projection={projection} terminal={row.event} />}
           {continueRunId === runOutcome(row.event.data)?.["run-id"] && <button type="button" className="button ghost"
             aria-label={t("继续生成")} disabled={continueDisabled} title={t("继续原请求，保留当前草稿。")}
@@ -558,7 +583,7 @@ export function Timeline({ onHistory, projection, scrollRef, pluginSlots = [], v
     <div ref={rowContainer} className="timeline-rows">
       <div className="timeline-spacer" aria-hidden="true" style={{ height: layout.offsets[range.start] || 0 }} />
       {rows.slice(range.start, range.end).map((row) => <div className="timeline-row" key={row.id}
-        data-row-id={row.id} ref={(element) => {
+        data-located={location?.row === row.id || undefined} data-row-id={row.id} ref={(element) => {
           if (element) nodes.current.set(row.id, element); else nodes.current.delete(row.id);
         }}>
         {renderRow(row)}

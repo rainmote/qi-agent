@@ -596,3 +596,9 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 .history-before { display: block; margin: 0 auto 12px; padding: 6px 12px; border: 1px solid var(--border-2); border-radius: 12px; color: var(--text-2); }
 .history-before:disabled { cursor: progress; opacity: .6; }
 .instruction-changes p { overflow-wrap: anywhere; }
+
+.details-panel dl > .job-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 6px; }
+.details-panel .job-actions { grid-column: 1 / -1; white-space: normal; overflow-wrap: anywhere; }
+.job-actions pre { white-space: pre-wrap; overflow: auto; max-height: 240px; user-select: text; }
+.job-actions small { display: block; color: var(--text-3); }
+.subagent-result textarea { display: block; box-sizing: border-box; width: 100%; margin: 8px 0; resize: vertical; color: inherit; background: transparent; font: inherit; }

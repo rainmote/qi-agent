@@ -81,6 +81,13 @@
          batch (fail! :non-tail-tool-batch)
          :else nil))) nil messages))
 
+(defn complete-messages
+  "Effective messages with unique provenance where available. Reject open batches."
+  [events session-id]
+  (let [messages (active-messages (:events (scope-events events session-id)))]
+    (when (dangling-batch messages) (fail! :incomplete-tool-batch))
+    messages))
+
 (defn recovery-plan
   "Repair only an open current-session tail. Closed, forked or ambiguous context
   is not rewritten. A missing start proves non-dispatch only for versioned logs."

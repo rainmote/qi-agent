@@ -93,6 +93,9 @@
   (let [current (or (some #(when (= "session/clear" (:type %)) (:seq %)) (rseq events)) 0)
         origin (some #(when (#{"session/clear" "session/fork"} (:type %))
                        (select-keys % [:id :seq])) (rseq events))
+        checkout (some #(when (and (= "session/compaction" (:type %))
+                                   (get-in % [:data :checkout_event_id])) (:id %))
+                       (rseq (subvec events current)))
         floor (max 0 (dec current))
         end (if before (dec before) (count events))]
     (when (or after (and before (nil? generation)) (and generation (not= current generation))
@@ -103,7 +106,7 @@
                          (subvec events floor start))
           records #(vec (sort-by :seq (vals (get prefix %))))]
       {:events (subvec events start end)
-       :history {:origin origin :generation current :head (count events) :before (inc start) :more (> start floor)
+       :history {:origin origin :checkout checkout :generation current :head (count events) :before (inc start) :more (> start floor)
                  :totals (:totals prefix) :runs (records :runs) :jobs (records :jobs)
                  :queues (records :queues) :calls (records :calls)}})))
 

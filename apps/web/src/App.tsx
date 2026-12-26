@@ -1,3 +1,5 @@
+import { SessionReview, locateReview } from "./SessionReview";
+import type { ReviewItem } from "../../shared/session-review";
 import { BackgroundJobs } from "./BackgroundJobs";
 import { ComposerStats } from "./ComposerStats";
 import { uiText as t } from "./i18n";
@@ -214,6 +216,7 @@ export function App() {
   const activeSessionId = useRef<string | null>(null);
   activeSessionId.current = activeSession?.id || null;
   const [draftSession, setDraftSession] = useState<SessionSummary | null>(null);
+  const [reviewLocation, setLocation] = useState<{ row: string }>();
   const [projection, setProjection] = useState<Projection | null>(null);
   const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
   const [subagents, setSubagents] = useState<SubagentStatus | null>(null);
@@ -224,6 +227,7 @@ export function App() {
   const [viewRevision, setViewRevision] = useState(0);
   const viewScope = useRef(new RequestScope());
   const runtimeRequest = useRef(0);
+  const childRequest = useRef(0);
   const navigationScope = useRef(new RequestScope());
   const catalogScopes = useRef(new Map<string, RequestScope>());
   const catalogScope = useCallback((id: string) => {
@@ -428,6 +432,7 @@ export function App() {
     // the active session's newer read by advancing its request generation.
     if (activeSessionId.current !== id) return;
     const request = ++runtimeRequest.current;
+    const children = ++childRequest.current;
     const current = viewScope.current.capture();
     const policyCurrent = policyScope.current.capture();
     const fallbackPolicy: PolicyStatus = {
@@ -449,12 +454,20 @@ export function App() {
     if (!current() || activeSessionId.current !== id || request !== runtimeRequest.current) return;
     setRuntime(runtimeStatus);
     if (context) setContextStatus(current => current || context);
-    setSubagents(subagentStatus);
+    if (children === childRequest.current) setSubagents(subagentStatus);
     if (policyCurrent()) setPolicy(policyStatus);
   }, []);
 
   const acceptSnapshot = useCallback((snapshot: SessionSnapshot) => {
     if (staleSnapshot(snapshot, latestDraft.current.projection)) return;
+    const prior = latestDraft.current.projection;
+    if (prior?.sessionId === snapshot.session_id && snapshot.history && prior.history &&
+        snapshot.history.generation !== prior.history.generation) {
+      ++childRequest.current;
+      setSubagents(null);
+      setLocation(undefined);
+      void loadRuntime(snapshot.session_id).catch(showError);
+    }
     setProjection(current => fromSnapshot(snapshot, current));
     setModels(snapshot.models);
     setPolicy(snapshot.policy || null);
@@ -463,10 +476,11 @@ export function App() {
     setPendingThinking(snapshot.models?.current?.["thinking-level"] || null);
     setPendingPolicy(snapshot.policy?.mode || null);
     trust.setStatus(snapshot.trust || null);
-  }, []);
+  }, [loadRuntime, showError]);
 
   const acceptOpen = useCallback((session: SessionSummary, snapshot: SessionSnapshot, eventCursor?: string, navigation: NavigationMode = "push") => {
     trust.reset(); stopInFlight.current = false; setStopping(false); setStopRequestPending(false); setStopError(null);
+    setLocation(undefined);
     openingCursor.current = eventCursor;
     setPendingOperation(api.pendingOperation(session.id));
     setOperationMissing(false);
@@ -504,6 +518,28 @@ export function App() {
     const current = viewScope.current.capture();
     void loadRuntime(session.id).catch((error) => { if (current()) showError(error); });
   }, [acceptSnapshot, loadRuntime, showError, catalogScope]);
+
+  const openReview = async (item: ReviewItem) => {
+    if (workspaceId !== item.workspaceId) return;
+    const current = navigationScope.current.advance();
+    setBusy(true);
+    try {
+      const opened = await api.openSession(item.sessionId, item.workspaceId);
+      if (!current()) return;
+      if (opened.session.workspaceId !== item.workspaceId || opened.session.id !== item.sessionId)
+        throw new Error(t("会话已不可用"));
+      const located = await locateReview(item, opened.snapshot, current);
+      if (!current() || staleSnapshot(located.snapshot, latestDraft.current.projection)) throw new Error(t("记录已变化，请刷新后重试。"));
+      acceptOpen(opened.session, located.snapshot, opened.eventCursor);
+      setWorkbench(null);
+      setLocation({ row: located.row });
+      if (item.state === "unknown") flashNotice(t("旧记录 #{0} 缺少可验证的运行信息。", item.seq));
+      if (item.state === "approval" && !located.row) requestAnimationFrame(() => {
+        if (current()) document.querySelector<HTMLElement>(".approval-panel .approval-detail")?.focus();
+      });
+    } catch (error) { if (current()) showError(error); }
+    finally { if (current()) setBusy(false); }
+  };
 
   const openSession = useCallback(async (session: SessionSummary, navigation: NavigationMode = "push", initialRouteCurrent?: () => boolean) => {
     const current = navigationScope.current.advance();
@@ -559,9 +595,15 @@ export function App() {
             : session),
         })) } : current);
       }
+      if (event.durable && event.event === "session/clear") {
+        ++childRequest.current;
+        setSubagents(null);
+        setLocation(undefined);
+      }
       if (event.event?.startsWith("subagent/")) {
+        const request = ++childRequest.current;
         void api.rpc<SubagentStatus>(activeSession.id, "subagent.status")
-          .then((status) => { if (currentSession()) setSubagents(status); }).catch(() => undefined);
+          .then((status) => { if (currentSession() && request === childRequest.current) setSubagents(status); }).catch(() => undefined);
       }
       if (event.event === "agent/state" && event.data?.phase === "idle") {
         void loadRuntime(activeSession.id).catch(() => undefined);
@@ -672,10 +714,29 @@ export function App() {
   const refreshSnapshot = async (id = activeSession?.id) => {
     if (!id) return;
     const current = viewScope.current.capture();
+    const prior = latestDraft.current.projection;
     const snapshot = await api.rpc<SessionSnapshot>(id, "session.snapshot", { limit: 200 });
     if (!current() || activeSessionId.current !== id) return;
     if (staleSnapshot(snapshot, latestDraft.current.projection)) return;
-    setProjection(current => fromSnapshot(snapshot, current));
+    setProjection(live => {
+      // A review RPC can finish after newer SSE notifications. Preserve just
+      // those live facts, never carry revision counters across a fresh open.
+      const next = fromSnapshot(snapshot, live);
+      if (!live || live.sessionId !== id || live === prior || next === live
+        || live.history?.generation !== next.history?.generation) return next;
+      if (live.stateRevision !== prior?.stateRevision && live.stateRevision != null
+        && next.stateRevision != null && live.stateRevision > next.stateRevision) {
+        next.state = live.state;
+        next.stateRevision = live.stateRevision;
+      }
+      if (live.interactionRevisions !== prior?.interactionRevisions && next.snapshotInteractionRevision != null
+        && [...live.interactionRevisions.values()].some(value => value > next.snapshotInteractionRevision!)) {
+        next.interactions = live.interactions;
+        next.interactionRevisions = live.interactionRevisions;
+        next.snapshotInteractionRevision = live.snapshotInteractionRevision;
+      }
+      return next;
+    });
     setContextStatus(snapshot.context || null);
     trust.setStatus(snapshot.trust || null);
   };
@@ -969,12 +1030,12 @@ export function App() {
     } catch (error) { if (current()) showError(error); }
   };
 
-  const forkSession = async (session = activeSession) => {
+  const forkSession = async (session = activeSession, at?: Parameters<typeof api.forkSession>[2]) => {
     const current = captureOperation();
     if (!session) return;
     setBusy(true);
     try {
-      const forked = await api.forkSession(session.id, t("{0} · 分支", session.name || t("未命名会话")));
+      const forked = await api.forkSession(session.id, t("{0} · 分支", session.name || t("未命名会话")), at);
       if (current()) acceptOpen(forked.session, forked.snapshot, forked.eventCursor);
       await refreshCatalog(session.workspaceId);
     } catch (error) { if (current()) showError(error); }
@@ -1189,6 +1250,12 @@ export function App() {
     }).finally(() => { if (current() && activeSessionId.current === sessionId) setPendingOperation(api.pendingOperation(sessionId)); });
   }, [activeSession?.id, showError]);
 
+  const sessionControls = {
+    rpc: workbenchRpc,
+    readOnly: !connected || !policy || policy.mode === "deny" || !!pendingOperation,
+    refresh: () => { if (activeSession) void loadRuntime(activeSession.id).catch(showError); },
+  };
+
   const cancelPendingOffice = async () => {
     const operation = pendingOperation, current = viewScope.current.capture();
     if (officeCancellationBusy || operation?.method !== "workspace.office-preview" || typeof operation.params.request_id !== "string") return;
@@ -1253,6 +1320,7 @@ export function App() {
     </details>}
     {pendingOperation && <div className="provider-reload-notice" role="status">
       <p>{t("上一项操作的结果尚未确认。核对完成前暂停新提交，以免重复执行。")}</p>
+      {pendingOperation.method === "subagent.followup" && <p>{t("追问未确认，请核对消息 ID {0}", String(pendingOperation.params.message_id))}</p>}
       {pendingOperation.method === "workspace.office-preview" && <>
         <p>{t("原 Office 输入：{0}；新 PDF 输出：{1}。", String(pendingOperation.params.path || ""), String(pendingOperation.params.output || ""))}</p>
         <button type="button" className="button ghost" disabled={officeCancellationBusy}
@@ -1392,6 +1460,8 @@ export function App() {
             onClick={() => { setSortBy("name"); setViewMenuOpen(false); }}>{t("按名称")}</button>
         </div>}
         <nav className="session-nav" aria-label={t("会话列表")}>
+          {workspaceId && <SessionReview key={JSON.stringify([workspaceId, viewRevision, origin, projection?.history?.checkout, allSessions.map(s => s.id)])}
+            workspaceId={workspaceId} busy={busy} onOpen={openReview} />}
           {!activeSession && workspaceId && <div className="session-row active draft-session-row"><button type="button" className="draft-session-link" aria-current="page" onClick={() => composerInput.current?.focus()}>{t("新会话")}</button></div>}
           {sessions.length ? sessions.map((session) => <div className={`session-row ${session.id === activeSession?.id ? "active" : ""}`} key={session.id}>
             <button type="button" className="session-link" aria-current={session.id === activeSession?.id ? "page" : undefined}
@@ -1448,7 +1518,7 @@ export function App() {
             <button type="button" onClick={() => void renameSession()}>{activeSession.name || t("未命名会话")}</button>
             {activeSession.presetId && <span className="session-preset"><Icon name="bot" />{presets.find((preset) => preset.id === activeSession.presetId)?.name
               || activeSession.presetId}</span>}
-            {!!subagents?.jobs.length && <SubagentMenu jobs={subagents.jobs} />}
+            {!!subagents?.jobs.length && <SubagentMenu key={activeSession.id} jobs={subagents.jobs} {...sessionControls} />}
           </div>
           <div className="session-header-actions">
             <SessionActions key={activeSession.id} onRename={() => void renameSession()}
@@ -1467,7 +1537,12 @@ export function App() {
           calls={projection?.summary.calls ?? 0} waitingCount={projection?.interactions.length ?? 0}
           context={contextStatus} compact={stepsView === "compact" && conversationView === "chat"} />}
         <div className={`timeline ${conversationView === "trajectory" ? "trajectory-mode" : ""}`} ref={timeline} tabIndex={0} aria-label={t("会话内容")}>
-          {conversationView === "chat" && projection && <Timeline onHistory={loadHistory} key={activeSession.id} projection={projection} scrollRef={timeline} pluginSlots={pluginSlots} view={stepsView} collapseTiming={stepsCollapseTiming} foldedReplies={repliesAfterCollapse}
+          {conversationView === "chat" && projection && <Timeline location={reviewLocation} onHistory={loadHistory} key={activeSession.id} projection={projection} scrollRef={timeline} pluginSlots={pluginSlots} view={stepsView} collapseTiming={stepsCollapseTiming} foldedReplies={repliesAfterCollapse}
+            onBranch={event => {
+              if (!window.confirm(t("从本轮结束处创建新会话？文件仍是当前工作树，分支不会回滚代码。"))) return;
+              const generation = projection.history?.generation ?? projection.events.slice().reverse().find(e => e.type === "session/clear")?.seq ?? 0;
+              void forkSession(activeSession, { session_id: activeSession.id, generation, seq: event.seq, id: event.id });
+            }} branchDisabled={busy || !!pendingOperation}
             onResend={resendQueued} resendDisabled={restoreBlocked || phase !== "idle" || !!projection.interactions.length || trust.status?.decision !== "allow"}
             onReview={() => void refreshSnapshot(activeSession.id).catch(showError)}
             onRestore={restoreQueued} restoreDisabled={restoreBlocked}
@@ -1492,8 +1567,8 @@ export function App() {
       <section aria-label={t("运行摘要")}><p>{runSummary}</p></section>
       <section><h3>{t("会话")}</h3><dl><div><dt>{t("工作区")}</dt><dd>{activeWorkspace?.name}</dd></div><div><dt>{t("连接")}</dt><dd>{connected ? t("实时") : t("重连中")}</dd></div>
         <div><dt>{t("状态")}</dt><dd>{phaseLabel(phase)}</dd></div><div><dt>{t("事件")}</dt><dd>{projection?.events.length || 0}</dd></div></dl></section>
-      {projection && <BackgroundJobs session={activeSession.id} projection={projection} connected={connected} />}
-      <section><h3>{t("子代理")}</h3>{subagents?.jobs.length ? <SubagentPanel jobs={subagents.jobs} /> : <p>{t("暂无子代理任务")}</p>}</section>
+      {projection && <BackgroundJobs key={activeSession.id} {...sessionControls} session={activeSession.id} projection={projection} connected={connected} />}
+      <section><h3>{t("子代理")}</h3>{subagents?.jobs.length ? <SubagentPanel key={activeSession.id} jobs={subagents.jobs} {...sessionControls} /> : <p>{t("暂无子代理任务")}</p>}</section>
       <section><h3>{t("能力")}</h3><div className="detail-metrics"><span><strong>{runtime?.tools.length ?? "—"}</strong>{t("工具")}</span>
         <span><strong>{runtime?.plugins.length ?? "—"}</strong>{t("插件")}</span></div></section>
     </aside>}

@@ -1,6 +1,7 @@
 (ns qi.plugins.session
   "Recoverable append-only JSONL sessions with checkpoints and safe forks."
   (:require [qi.kernel :as kernel]
+            [qi.turn-branch :as branch]
             [qi.instruction-changes :as changes]
             [qi.cancellation :as cancellation]
             [qi.context-summary :as summary]
@@ -337,8 +338,8 @@
                {:compacted true
                 :event-id (:id item)
                 :message-count (count replacement)}))
-           fork!
-           (fn [destination]
+           fork-body!
+           (fn [destination at]
              (when (str/blank? destination)
                (throw (ex-info "Fork destination must not be blank" {})))
              (let [target (.getCanonicalFile (io/file destination))
@@ -349,18 +350,25 @@
                (when (.exists target)
                  (throw (ex-info "Refusing to overwrite fork destination"
                                  {:path (str target)})))
-               (let [fork-session-id (str (random-uuid))
+               (let [selected (if at
+                                (normalize-sequences (branch/prefix @events session-id @diagnostics at))
+                                (normalize-sequences (branch/tail @events session-id)))
+                     fork-session-id (str (random-uuid))
                      fork-event
                      (event "session/fork"
-                            {:session_id fork-session-id
-                             :parent_session_id session-id
-                             :parent_path (some-> source str)}
-                            (:id (last @events))
-                            (inc (count @events)))]
+                            (cond-> {:session_id fork-session-id
+                                     :parent_session_id session-id
+                                     :parent_path (some-> source str)}
+                              at (assoc :parent_boundary at))
+                            (:id (last selected))
+                            (inc (count selected)))]
                  {:path (write-events-atomically!
-                         target (conj (vec @events) fork-event))
+                         target (conj selected fork-event))
                   :session-id fork-session-id
-                  :event-count (inc (count @events))})))
+                  :event-count (inc (count selected))})))
+           fork! (fn
+                   ([destination] (locking lock (fork-body! destination nil)))
+                   ([destination at] (locking lock (fork-body! destination at))))
            label-value (fn []
                          (some #(when (= "session/label" (:type %))
                                   (get-in % [:data :label]))
@@ -385,7 +393,8 @@
               (let [index (first (keep-indexed
                                   #(when (= event-id (:id %2)) %1)
                                   @events))]
-                (when-not index
+                (when-not (and index (= 1 (count (filter #(= event-id (:id %)) @events)))
+                               (not-any? #(= "session/clear" (:type %)) (subvec @events (inc index))))
                   (throw (ex-info "Session tree entry was not found"
                                   {:event-id event-id})))
                 (let [replayed (effective-messages
@@ -405,9 +414,9 @@
                    :parent-id event-id
                    :message-count (count replacement)})))
            checkout! (fn
-                       ([event-id] (checkout-body! event-id {}))
+                       ([event-id] (locking lock (checkout-body! event-id {})))
                        ([event-id options]
-                        (checkout-body! event-id options)))
+                        (locking lock (checkout-body! event-id options))))
            store {:append! append!
                   :with-log-lock (fn [f] (locking lock (f)))
                   :durable? (boolean (and path fsync?))

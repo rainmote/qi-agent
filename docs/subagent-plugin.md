@@ -26,8 +26,10 @@ DeepSeek Harness 方案的主要优势不是“多开几个模型请求”，而
 
 - `delegate_task`：启动不继承父对话的 spawn 子代理。
 - `fork_agent`：只继承父 session 中以 `step/end` 闭合的完整轮次。当前尚未结束的 assistant/tool-call 轮次不会复制，避免不平衡历史。
-- `list_agents`：列出尚未领取的后台任务。
-- `wait_agent`：限时等待并领取结果；领取后释放 child context。
+- `list_agents`：列出已保留的任务及删除记录。
+- `wait_agent`：限时等待结果，保留子会话。
+- `send_agent`：向已保留的子代理发送消息。
+- `stop_agent`、`delete_agent`：分别停止并保留记录、删除路由并写入墓碑。
 - `interrupt_agent`：通过子任务自己的 cancellation token 协作式中断。
 
 同一 assistant message 内的多个 `delegate_task` 没有声明 sequential，因而会沿用 runtime
@@ -86,3 +88,11 @@ DeepSeek Harness 方案的主要优势不是“多开几个模型请求”，而
 session 的 `followup`/inbox，也没有 child-to-parent `report` 工具；这两项需要持久保留已完成
 child session，而不只是保留结果，适合后续作为独立 provider/tool 插件增加，不需要改动
 registry 或默认 agent loop。
+
+## Web 追问与恢复
+
+在会话标题或会话信息展开子代理，核对 ID 后发送追问。仅本会话第一层、具备持久收件箱和恢复约束记录的进程内代理在完成或失败后可继续。已取消、停止、删除、外部代理及缺少原始限制的旧记录均不开放追问。恢复继续使用原工具过滤、角色与输出约束，追问步数取原请求和当前子 profile 上限中的较小值。
+
+`subagent.status` 返回 `continuable`、`run-id` 和最近追问的 `message-id`。Web 以 `subagent.followup {to, run_id, message_id, message}` 通过 daemon 控制权和命令日志进入当前父 worker，禁止浏览器直接调用可跨树投递的 `agent.message.send`。接纳只表示消息已送入子会话。按消息 ID、运行 ID 和 `subagent/run/start`、`subagent/run/end` 核对结果。断线后先点「核对结果」，无日志时仅用原编号重试。收件箱重复消息不会重启运行。
+
+子代理创建时记录父会话及最近的清空或分支边界。恢复、查询、投递和重复请求核对都受该范围限制。旧记录缺少范围时，只能在未跨过这些边界的原会话中使用。追问接纳和清空通过父日志锁串行化。

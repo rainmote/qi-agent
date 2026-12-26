@@ -3,6 +3,7 @@
   (:require [qi.attachments :as attachments]
             [qi.cancellation :as cancellation]
             [qi.context-summary :as summary]
+            [qi.context-prune :as prune]
             [qi.generation :as generation]
             [qi.kernel :as kernel]
             [qi.plugins.session :as session]
@@ -131,6 +132,9 @@
                                  :system-prompt (when-let [prompt (:system-prompt (kernel/service ctx :agent/session))]
                                                   (prompt))
                                  :options (when provider {:provider provider})}))
+                   ;; Overflow recovery may receive a pressure-trimmed request.
+                   request (if-let [original (::prune/original (meta request))]
+                             (assoc request :messages original) request)
                    initial (session/protected-compaction-plan current retain-messages)
                    minimal-budget (fn [plan]
                                     (budget! (assoc request :messages (summary/replacement "" (:retained plan)))))
@@ -233,12 +237,13 @@
                           (do
                             (when-not (:fits? (budget! (assoc request :messages [])))
                               (unfit! :immutable-prefix-too-large budget))
-                            (let [result (compact! {:reason :budget :request request
-                                                    :cancel-token (:cancel-token request)})]
-                              (when-not (:compacted result)
-                                (unfit! (:reason result) budget))
-                              ;; Include concurrent appends in the final check too.
-                              (check! (assoc request :messages ((:messages store)))))))))]
+                            (or (prune/prepare ctx store request #(:fits? (budget! %)))
+                                (let [result (compact! {:reason :budget :request request
+                                                        :cancel-token (:cancel-token request)})]
+                                  (when-not (:compacted result)
+                                    (unfit! (:reason result) budget))
+                                  ;; Include concurrent appends in the final check too.
+                                  (check! (assoc request :messages ((:messages store))))))))))]
        (kernel/register-service!
         ctx :context/manager
         {:estimate! estimate! :budget! budget! :check! check! :needs-compaction? needs?

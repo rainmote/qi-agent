@@ -53,10 +53,14 @@ export const transcriptSpecs = [
       'originals fetched by exact generation and sequence', 'only model failure continues', ...common] },
   { id: 'transcript-instruction-changes', width: 390, height: 844, mode: 'verbose', kind: 'instructions',
     assertions: ['step two live', 'same after reset', 'same across pages', 'no credential text', 'legacy gap', ...common] },
+  { id: 'transcript-session-review', width: 1200, height: 800, mode: 'compact', kind: 'review',
+    assertions: ['offline status', 'empty after refresh', 'explicit search', 'early message visible', ...common] },
   { id: 'transcript-history-anchor', width: 1100, height: 800, mode: 'verbose', kind: 'history',
     assertions: ['bounded first screen', 'cursor requested', 'stable anchor', ...common] },
   { id: 'transcript-git-review-320', width: 320, height: 900, kind: 'git',
-    assertions: ['two commit selectors', 'patch visible', 'progress scoped to pair', 'pagination and binary', ...common] },
+    assertions: ['two commit selectors', 'patch visible', 'progress scoped to pair', 'pagination and binary', 'candidate identity', 'manual line discussion', 'missing objects and revoked', ...common] },
+  { id: 'transcript-session-controls', width: 1250, height: 900, kind: 'controls',
+    assertions: ['bounded text output', 'stop confirmed once', 'direct child only', 'lost reply reconciled', 'no horizontal overflow', 'no unrelated mutation'] },
   { id: 'transcript-background-jobs', width: 1440, height: 900, kind: 'jobs', live: true,
     assertions: ['only background jobs', 'terminal receipts retained', 'commands hidden', ...common] },
   ...[1440, 320].flatMap(width => [false, true].map(live => ({
@@ -80,6 +84,6 @@ export const transcriptSpecs = [
     assertions: ['overflowing group is scrollable', 'panel capped at half viewport', 'last tool reachable', ...common] },
 ];
 export const suites = {
-  composer: { script: 'composer-browser.mjs', specs: composerSpecs.map(spec => ({ ...spec, assertions: spec.mcp ? [...composerAssertions, "local MCP preview", "explicit MCP exposure and revoke"] : composerAssertions })) },
+  composer: { script: 'composer-browser.mjs', specs: composerSpecs.map(spec => ({ ...spec, assertions: spec.mcp ? [...composerAssertions, "local MCP preview", "explicit MCP exposure and revoke", "incremental MCP preserves selection"] : composerAssertions })) },
   transcript: { script: 'transcript-browser.mjs', specs: transcriptSpecs },
 };

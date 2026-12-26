@@ -8,6 +8,7 @@ import { verificationGit, workspaceManifest } from "../shared/workspace-verifica
 import { candidateVerdict, sourceFingerprint, type CandidateVerification } from "./candidate-verdict.js";
 import type { WorkspaceVerification } from "../shared/workspace-verification.mjs";
 import { ensurePrivateDirectory, writePrivateFileAtomically } from "./storage.js";
+import { reviewBinding, reviewSourceIdentity } from "./managed-review.js";
 import { workspaceId, type WorkspaceRegistry } from "./workspaces.js";
 
 export interface CodingCandidateConfig {
@@ -22,6 +23,7 @@ export interface CodingCandidate {
   status: "preparing" | "ready" | "unknown" | "closed";
   lease_owner: string; writer_session: string | null; original_dirty: boolean;
   reason?: string;
+  review_pin?: string;
   verification_attempts?: number;
   verification?: { source_fingerprint: string; command_id: string; turn_id?: string; started_at: string; ended_at?: string; error?: string };
 }
@@ -195,10 +197,15 @@ export class CodingCandidates {
       let lock;
       try {
         lock = await trusted.store.lockStore(stateRoot);
+        const identity = await reviewSourceIdentity(workspace.path).catch(() => undefined);
         const result = await trusted.api.prepare({ repo: workspace.path, root: stateRoot,
           controller: this.config.controller_path, task: { ...contract, task_id: id }, policy: trusted.policy, lock });
         if (result.status !== "scoped" || await realpath(result.workspace) !== cwd) throw new Error("Controller did not confirm candidate preparation");
         await this.trusted();
+        // Unsupported layouts remain usable by the existing candidate workflow.
+        const binding = await reviewBinding(workspace.path, record).catch(() => undefined);
+        if (binding && binding.identity === identity && binding.owner === result.repository_admission?.owner_token
+          && result.repository === workspace.path && binding.tip === record.base_sha) record.review_pin = binding.pin;
         record.status = "ready";
       } catch (error) {
         record.status = "unknown"; record.reason = error instanceof Error ? error.message : "prepare-unconfirmed";
@@ -206,6 +213,31 @@ export class CodingCandidates {
       await this.save(record);
       return this.attach(record);
     });
+  }
+
+  async review(id: string) {
+    const cwd = this.workspaces.get(id).path;
+    if (!within(cwd, this.directory)) return;
+    const mapping = await readJSON(join(this.directory, `workspace-${id}.json`));
+    const record = await this.read(mapping.candidate_id);
+    const source = this.workspaces.get(record.workspace_id);
+    const check = this.workspaces.lease(source.id);
+    const validate = async () => {
+      check();
+      const current = await this.read(record.candidate_id);
+      const owner = await readJSON(join(this.directory, `owner-${source.id}.json`));
+      const link = await readJSON(join(this.directory, `workspace-${id}.json`));
+      if (!record.review_pin || current.review_pin !== record.review_pin || current.status !== "ready"
+        || current.cwd !== cwd || current.workspace_id !== source.id || current.base_sha !== record.base_sha
+        || owner.candidate_id !== record.candidate_id || link.candidate_id !== record.candidate_id
+        || record.candidate_id !== "coding-" + hash(JSON.stringify([source.id, current.command_id])).slice(0, 32))
+        throw new Error("Candidate review lease unavailable");
+      const binding = await reviewBinding(source.path, current);
+      if (binding.pin !== record.review_pin) throw new Error("Candidate review binding changed");
+      check();
+      return binding.tip;
+    };
+    return { source, check, validate, candidate: { id: record.candidate_id, base: record.base_sha } };
   }
 
   async status(id: string): Promise<CodingCandidate & { writers: CandidateWriter[] | null; source_fingerprint: string | null }> {

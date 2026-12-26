@@ -347,8 +347,10 @@
                   (let [token (cancellation/create-token)]
                     (reset! active-token token)
                     (try
-                      (let [{:keys [result] :as submitted}
-                            ((:submit! session) message {:cancel-token token})]
+                      (let [ceiling (:max-steps ((:limits session)))
+                            steps (min ceiling (or (:max-steps request) ceiling))
+                            {:keys [result] :as submitted}
+                            ((:submit! session) message {:cancel-token token :max-steps steps})]
                         (assoc submitted :result
                                (child-run-result
                                 result (:task submitted) token

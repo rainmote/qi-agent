@@ -64,6 +64,7 @@
        (kernel/track-effect! ctx #(let [receipt ((:close! manager))]
                                    (when (pos? (:remaining receipt))
                                      (throw (ex-info "Background jobs have not stopped" receipt)))))
-       (kernel/register-service! ctx :execution/jobs (update manager :list kernel/inspection))
+       (kernel/register-service! ctx :execution/jobs (assoc (update manager :list kernel/inspection)
+                                                              :manager-id (str (random-uuid))))
        (doseq [tool (job-tools manager)] (kernel/register-tool! ctx tool))
        nil))})

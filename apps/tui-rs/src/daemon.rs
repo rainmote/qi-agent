@@ -6056,6 +6056,11 @@ fn decorate_public_agent_descriptor(value: &mut Value, descriptor: &WorkerDescri
 
 fn decorate_public_agent_summary(value: &mut Value, summary: &Value) {
     if let Some(object) = value.as_object_mut() {
+        for key in ["active_run_id", "pending_count"] {
+            if let Some(field) = summary.get(key) {
+                object.insert(key.into(), field.clone());
+            }
+        }
         if let Some(lifecycle) = summary.get("lifecycle") {
             object.insert("lifecycle".into(), lifecycle.clone());
         }

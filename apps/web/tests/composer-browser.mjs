@@ -185,13 +185,13 @@ try {
           const { method, params } = route.request().postDataJSON();
           if (!method.startsWith('mcp.')) return route.fallback();
           calls.push({ method, params });
-          if (method === 'mcp.import') servers = params.servers.map(({ id }) =>
-            ({ id, connected: false, 'on-demand': true, tools: [], selected: [] }));
+          if (method === 'mcp.add') servers.push(...params.servers.map(({ id, url }) =>
+            ({ id, 'import-url': url, connected: false, 'on-demand': true, tools: [], selected: [] })));
           const server = servers.find(item => item.id === params.server);
           if (method === 'mcp.control' && params.action === 'connect') Object.assign(server, {
             connected: true, generation: 'first', tools: Array.from({ length: 20 }, (_, i) => `mcp__${server.id}__echo${i}`) });
           if (method === 'mcp.select') Object.assign(server, { selected: params.tools, generation: params.generation === 'first' ? 'next' : 'revoked' });
-          await route.fulfill({ json: { ok: true, result: { servers } } });
+          await route.fulfill({ json: { ok: true, result: { servers, version: String(servers.length) } } });
         });
         await page.locator('button[title="插件（打开会话后可用）"]').click();
         const panel = page.locator('.mcp-panel');
@@ -201,24 +201,38 @@ try {
         await panel.locator('textarea').fill(config + '\nhttp_headers = {Authorization="fixture"}');
         await button('预览配置').click();
         await panel.getByRole('alert').waitFor();
-        assert.equal(await button('确认替换配置').count(), 0);
+        assert.equal(await button('确认新增 2 台').count(), 0);
         await panel.locator('textarea').fill(config);
         await button('预览配置').click();
         await panel.getByText(/one.example/).waitFor();
         await button('取消').click();
-        assert.equal(await button('确认替换配置').count(), 0);
+        assert.equal(await button('确认新增 2 台').count(), 0);
         await panel.locator('textarea').fill(config);
         await button('预览配置').click();
         row.assertions['local MCP preview'] = calls.every(c => c.method === 'mcp.status') &&
           !JSON.stringify(controls.rpcRequests).includes('Authorization');
-        await button('确认替换配置').click();
+        await button('确认新增 2 台').click();
         await button('连接').first().waitFor();
-        assert.deepEqual(calls.filter(c => c.method !== 'mcp.status'), [{ method: 'mcp.import', params: {
+        assert.deepEqual(calls.filter(c => c.method !== 'mcp.status'), [{ method: 'mcp.add', params: { version: '0',
           servers: [{ id: 'a', url: 'https://one.example/mcp' }, { id: 'b', url: 'https://two.example/mcp' }] } }]);
         await button('连接').first().click();
         for (const i of [1, 2, 19]) await panel.getByRole('checkbox', { name: `mcp__a__echo${i}`, exact: true }).check();
         await button('应用选择').click();
         await panel.getByText('已开放 3 / 20').waitFor();
+        const delta = config.replace('two.example', 'other.example') + '\n[mcp_servers.c]\nurl = "https://three.example/mcp"';
+        await panel.locator('textarea').fill(delta);
+        await button('预览配置').click();
+        await panel.getByText(/保持不变/).waitFor();
+        await panel.getByText(/冲突，跳过/).waitFor();
+        await button('取消').click();
+        assert.equal(servers.length, 2);
+        await panel.locator('textarea').fill(delta);
+        await button('预览配置').click();
+        await button('确认新增 1 台').click();
+        await panel.getByText('当前服务器a, b, c').waitFor();
+        assert.deepEqual(calls.at(-1).params, { version: '2', servers: [{ id: 'c', url: 'https://three.example/mcp' }] });
+        row.assertions['incremental MCP preserves selection'] = servers[0].connected && servers[0].generation === 'next' &&
+          await panel.locator('input:checked').count() === 3 && !servers[2].connected && !servers[2].selected.length;
         await button('撤销全部').click();
         await panel.getByText('已开放 0 / 20').waitFor();
         assert.deepEqual(calls.filter(c => c.method === 'mcp.select').map(c => c.params), [

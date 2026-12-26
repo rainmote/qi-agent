@@ -607,6 +607,15 @@ test("web host authenticates, catalogs, creates a real worker, and invokes RPC",
     assert.equal(policySelect.ok, true, JSON.stringify(policySelect));
     assert.equal(policySelect.result.mode, "ask");
 
+    for (const invalid of [{ destination: "untrusted" }, { at: null }, { at: { session_id: "other" } },
+      { at: { session_id: created.result.session.id, generation: 0, id: "fake", seq: 1 } },
+      { at: { session_id: created.result.session.id, generation: 0, seq: 1 } }]) {
+      const response = await fetch(`${base}/api/sessions/${created.result.session.id}/fork`, {
+        method: "POST", headers: { ...authorization, "Content-Type": "application/json", Origin: base },
+        body: JSON.stringify(invalid),
+      });
+      assert.equal(response.status, 400, JSON.stringify(invalid));
+    }
     const forkResponse = await fetch(
       `${base}/api/sessions/${created.result.session.id}/fork`, {
         method: "POST",

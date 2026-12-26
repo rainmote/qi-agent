@@ -261,3 +261,22 @@ test("an uncertain resend can retire without a receipt only on a proven newer fe
     assert.equal(sends, 1);
   } finally { restore(); }
 });
+
+test("child follow-up keeps its identity until the journal returns a matching message", async () => {
+  const sent: string[] = [];
+  let receipt = "other";
+  const restore = fixture(async (path, input) => {
+    if (path.includes("/operations/")) return { status: "completed", result: { accepted: true, message_id: receipt } };
+    sent.push(input.params.message_id);
+    return { accepted: true, message_id: receipt };
+  });
+  try {
+    await assert.rejects(api.rpc("root", "subagent.followup", { message_id: "stable" }), uncertainOperation);
+    await assert.rejects(api.operationStatus("root"), uncertainOperation);
+    assert.equal(api.pendingOperation("root")?.params.message_id, "stable");
+    receipt = "stable";
+    assert.equal((await api.operationStatus("root")).status, "completed");
+    assert.equal(api.pendingOperation("root"), null);
+    assert.deepEqual(sent, ["stable"]);
+  } finally { restore(); }
+});

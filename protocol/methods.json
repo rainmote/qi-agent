@@ -25,6 +25,8 @@
     "repl.describe",
     "state.snapshot",
     "state.get",
+    "job.list",
+    "job.output",
     "subagent.status",
     "interaction.list",
     "schedule.list",

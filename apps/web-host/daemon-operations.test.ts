@@ -125,6 +125,10 @@ test("browser detach preserves approvals and capacity pressure cannot evict a wa
     }
     assert.equal(snapshot.interactions.length,1);
     const exited = once(first.worker,"exit"); release(); await exited;
+    for (let i = 0; i < 2; i++) {
+      const review = await manager.review(first.summary.workspaceId);
+      assert.deepEqual(review.items.map(row => [row.sessionId, row.state]), [[first.summary.id, "approval"]]);
+    }
     // One session awaits approval; another has an active viewer. Neither is disposable.
     const second = await manager.create(value.registry.list()[0].id);
     const secondRelease = second.worker.subscribeClient();
@@ -393,6 +397,15 @@ test("production MCP respects trust, default allow, explicit ask, generation cha
       await authorize(select(initial.generation));
       const selected = await status();
       assert.deepEqual(selected.selected, tools);
+      const { version } = await worker.call("mcp.status") as { version: string };
+      const addition = { version, servers: [{ id: "second", url: config.servers[0].url }] };
+      if (mode === "ask") await approve(worker.call("mcp.add", addition), "deny");
+      await authorize(worker.call("mcp.add", addition));
+      assert.deepEqual(await status(), selected);
+      const added = (await worker.call("mcp.status") as any).servers[1];
+      assert.equal(added.connected, false);
+      assert.deepEqual(added.selected, []);
+      await assert.rejects(worker.call("mcp.add", { version, servers: [{ ...addition.servers[0], id: "third" }] }), /changed/);
       await authorize(control("reconnect"));
       const fresh = await status();
       assert.notEqual(fresh.generation, selected.generation);
@@ -416,4 +429,111 @@ test("production MCP respects trust, default allow, explicit ask, generation cha
     listener.close();
     await value.close();
   }
+});
+
+test("review retires a real approval after worker failure and never replays the tool", { timeout: 30000 }, async () => {
+  const value = await fixture("daemon-approval-mock.edn");
+  try {
+    const manager = value.createManager();
+    const workspace = value.registry.list()[0];
+    const { worker, summary } = await manager.create(workspace.id);
+    // turn.submit only acknowledges admission. The worker emits this event
+    // after appending the request, so review cannot race that journal write.
+    const approval = new Promise<void>(resolve => {
+      const onEvent = (event: { event?: string }) => {
+        if (event.event !== "interaction/request") return;
+        worker.off("event", onEvent);
+        resolve();
+      };
+      worker.on("event", onEvent);
+    });
+    await worker.call("turn.submit", { message: "request mock approval" });
+    await approval;
+    const state = async () => (await manager.review(workspace.id)).items.find(row => row.sessionId === summary.id)?.state;
+    for (let i = 0; i < 100 && await state() !== "approval"; i++) await delay(30);
+    assert.equal(await state(), "approval");
+    const doctor = await value.control.callDaemon("daemon.doctor") as {workers: {session:string; child_pid:number}[]};
+    const child = doctor.workers.find(row => row.session === summary.path);
+    assert.ok(child && Number.isSafeInteger(child.child_pid) && child.child_pid > 1);
+    process.kill(child.child_pid, "SIGKILL");
+    for (let i = 0; i < 100 && await state() === "approval"; i++) await delay(50);
+    for (let i = 0; i < 2; i++) assert.match(String(await state()), /^(offline|uncertain)$/);
+    assert.equal(existsSync(join(workspace.path, "approval.txt")), false);
+  } finally { await value.close(); }
+});
+
+test("session controls isolate real job trees and journal one direct-child follow-up", { timeout: 45000 }, async () => {
+  const value = await fixture("../test/fixtures/session-controls.edn");
+  const manager = value.createManager();
+  const start = async () => {
+    const opened = await manager.create(value.registry.list()[0].id);
+    const worker = opened.worker;
+    await worker.call("turn.submit", { message: "run isolated controls" });
+    for (let n = 0; n < 300; n++) {
+      const list = await worker.call("job.list") as any;
+      const { jobs } = await worker.call("subagent.status") as any;
+      if (list.jobs.length && jobs.length === 2 && jobs.every((job: any) => job.continuable)) {
+        const target = { manager_id: list.manager_id, job_id: list.jobs[0]["job-id"] };
+        const output = await worker.call("job.output", target) as any;
+        if (output.output === "cdef") return { ...opened, target, jobs };
+      }
+      await delay(25);
+    }
+    throw new Error("Offline job and two retained children did not become ready");
+  };
+  try {
+    const a = await start(), b = await start();
+    const stop = { ...a.target, confirmed: true };
+    const observer = new AgentWorker(value.workspace, a.summary.path, repository, value.environment);
+    try {
+      const tail = await observer.call("job.output", a.target) as any;
+      assert.equal(tail.output, "cdef");
+      assert.equal(tail.offset, 12);
+      assert.equal(tail.command, undefined);
+      const gap = await a.worker.call("job.output", { ...a.target, offset: 0 }) as any;
+      assert.equal(gap["discarded-chars"], 8);
+      assert.equal(gap.output, "89ab");
+      await assert.rejects(observer.call("job.stop", stop), /control/i);
+      await assert.rejects(b.worker.call("job.stop", { ...stop, manager_id: b.target.manager_id }), /managed/);
+      await assert.rejects(a.worker.call("job.stop", { ...stop, manager_id: "expired" }), /managed/);
+      await a.worker.call("job.stop", stop);
+      await a.worker.call("job.stop", stop);
+      for (let n = 0; n < 100 && (await a.worker.call("job.list") as any).jobs[0].status !== "cancelled"; n++) await delay(20);
+      assert.equal((await a.worker.call("job.list") as any).jobs[0].status, "cancelled");
+      assert.equal((await b.worker.call("job.list") as any).jobs[0].status, "running");
+      const target = a.jobs[1];
+      const follow = { to: target.id, run_id: target["run-id"], message: "more evidence", message_id: "stable-controls" };
+      await assert.rejects(observer.call("subagent.followup", follow), /control/i);
+      await assert.rejects(b.worker.call("subagent.followup", follow), /unavailable/);
+      await a.worker.call("policy.select", { mode: "deny" });
+      await assert.rejects(a.worker.call("subagent.followup", follow), /read-only/);
+      await a.worker.call("policy.select", { mode: "allow" });
+      const first = await a.worker.call("subagent.followup", follow, 5000, "controls-journal") as any;
+      assert.equal(first.accepted, true);
+      assert.deepEqual(await a.worker.call("subagent.followup", follow, 5000, "controls-journal"), first);
+      assert.equal((await a.worker.call("subagent.followup", follow) as any).duplicate, true);
+      for (let n = 0; n < 100; n++) {
+        const { jobs } = await a.worker.call("subagent.status") as any;
+        const updated = jobs.find((job: any) => job.id === target.id);
+        if (updated.status === "completed") {
+          assert.equal(updated.result.output, "child follow-up completed");
+          assert.equal(updated["message-id"], follow.message_id);
+          assert.equal(jobs.find((job: any) => job.id !== target.id).result.output, "child completed");
+          await observer.call("agent.take_control");
+          const next = { ...follow, run_id: updated["run-id"], message_id: "after-clear" };
+          await assert.rejects(a.worker.call("subagent.followup", next), /control/i);
+          await observer.call("session.clear");
+          for (const params of [follow, next, next]) {
+            await assert.rejects(observer.call("subagent.followup", params), /unavailable/);
+            assert.deepEqual((await observer.call("subagent.status") as any).jobs, []);
+          }
+          assert.equal((await b.worker.call("subagent.status") as any).jobs.length, 2);
+          await assert.rejects(b.worker.call("subagent.followup", next), /unavailable/);
+          return;
+        }
+        await delay(20);
+      }
+      assert.fail("follow-up never completed");
+    } finally { await observer.close(); }
+  } finally { await value.close(); }
 });
