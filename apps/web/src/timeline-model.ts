@@ -5,7 +5,7 @@ import { hasMessageContent } from "./message-content";
 export interface ToolBatch { id: string; calls: DurableEvent[] }
 export type QueuedState = "pending" | "discarded" | "uncertain";
 export type TimelineRow =
-  | { id: string; kind: "message" | "decision" | "error" | "outcome" | "context" | "continuation"; event: DurableEvent }
+  | { id: string; kind: "message" | "decision" | "error" | "outcome" | "context" | "continuation" | "job"; event: DurableEvent }
   | { id: string; kind: "queued"; event: DurableEvent; state: QueuedState; runId: string | null }
   | { id: string; kind: "tools"; batch: ToolBatch };
 export interface TimelineModel {
@@ -14,10 +14,20 @@ export interface TimelineModel {
   activeToolRow: number | null;
   queueStates: ReadonlyMap<string, QueuedState | "consumed" | "cleared">;
   activeRunId: string | null;
+  fenced?: boolean;
 }
 
 export function toolCallId(event: DurableEvent): string {
-  return String(event.data["call-id"] || event.data.call_id || "");
+  const id = String(event.data["call-id"] || event.data.call_id || (event.data.message as { tool_call_id?: string })?.tool_call_id || "");
+  const run = event.data["run-id"] ?? event.data.run_id;
+  return run && event.data.step != null ? JSON.stringify([run, event.data.step, id]) : id;
+}
+
+/** Native receipts may reuse call IDs across steps. Legacy logs only carry the ID. */
+export function toolResultKey(event: DurableEvent): string {
+  const data = event.data;
+  return data["assistant-event-id"] == null ? toolCallId(event) :
+    JSON.stringify([data.session_id, data["run-id"], data.step, data["assistant-event-id"], toolCallId(event)]);
 }
 
 export function emptyTimeline(): TimelineModel {
@@ -26,8 +36,19 @@ export function emptyTimeline(): TimelineModel {
 
 /** Append one ordered event. Snapshot construction can safely reuse its private builder. */
 export function appendTimeline(model: TimelineModel, event: DurableEvent, building = false): TimelineModel {
-  if (event.type === "session/clear") return { ...emptyTimeline(),
+  if (event.type === "session/clear") return { ...emptyTimeline(), fenced: true,
     queueStates: new Map([...model.queueStates.keys()].map(id => [id, "cleared" as const])) };
+  if (event.type === "job/started" || event.type === "job/completed") {
+    const job = event.data["job-id"];
+    if (typeof job !== "string") return model;
+    const id = `job:${job}`;
+    const index = model.rows.findIndex(row => row.id === id);
+    const rows = building ? model.rows : [...model.rows];
+    const row = { id, kind: "job" as const, event };
+    if (index < 0) rows.push(row);
+    else if (event.type === "job/completed") rows[index] = row;
+    return { ...model, rows };
+  }
   if (event.type === "agent/run/start") {
     const id = event.data["run-id"] ?? event.data.run_id;
     if (typeof id !== "string" || !id) return model;
@@ -40,6 +61,7 @@ export function appendTimeline(model: TimelineModel, event: DurableEvent, buildi
     const queueId = event.data.id;
     if (typeof queueId !== "string" || !queueId.trim()) return model;
     const previous = model.queueStates.get(queueId);
+    if (model.fenced && event.type === "queue/discarded" && !previous) return model;
     // A late/replayed admission must not revive an item already delivered or retired.
     if (previous === "cleared" || previous === "consumed"
       || (event.type === "queue/added" && previous)) return model;
@@ -68,7 +90,7 @@ export function appendTimeline(model: TimelineModel, event: DurableEvent, buildi
   }
   if (event.type === "tool/result") {
     const results = building ? model.results as Map<string, DurableEvent> : new Map(model.results);
-    results.set(toolCallId(event), event);
+    results.set(toolResultKey(event), event);
     return { ...model, results };
   }
   let row: TimelineRow;
@@ -114,9 +136,20 @@ export function appendTimeline(model: TimelineModel, event: DurableEvent, buildi
     row = { id: event.id, kind: "tools", batch: { id: event.id, calls: [event] } };
   } else if (event.type === "message") {
     const message = event.data.message as Record<string, unknown> | undefined;
+    if (message?.role === "tool" && event.data.recovery) {
+      const key = toolResultKey(event);
+      const source = model.results.get(key);
+      const receipt = event.data.recovery as Record<string, unknown>;
+      if (!source || source.id !== receipt["source-result-event-id"]) return model;
+      const results = building ? model.results as Map<string, DurableEvent> : new Map(model.results);
+      results.set(key, { ...source, data: { ...source.data, repaired: true } });
+      return { ...model, results };
+    }
     if (!message || message.role === "tool" || (!hasMessageContent(message.content) && !message.reasoning_content && !message.reasoning &&
       !(Array.isArray(message.tool_calls) && message.tool_calls.length))) return model;
     row = { id: event.id, kind: "message", event };
+  } else if (event.type === "context/changes") {
+    row = { id: event.id, kind: "context", event };
   } else if (event.type === "context/snapshot") {
     if (typeof event.data.content !== "string" || !event.data.content.trim()) return model;
     row = { id: event.id, kind: "context", event };

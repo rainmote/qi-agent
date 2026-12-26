@@ -1,3 +1,4 @@
+import { BackgroundJobs } from "./BackgroundJobs";
 import { ComposerStats } from "./ComposerStats";
 import { uiText as t } from "./i18n";
 import { desktopDirectory } from "./desktop-directory";
@@ -15,7 +16,10 @@ import { busySubmission, shortcutForEvent, useWebPreferences } from "./web-prefe
 import { shortcutAvailable } from "./shortcut-catalog";
 import { ShortcutReference } from "./ShortcutReference";
 import { WorkspaceLinkProvider } from "./WorkspaceLinks";
-import { applyHostEvent, fromSnapshot, type Projection } from "./projection";
+import { resendSource } from "./resend";
+import { draftDisabledReason, recoverDraft } from "./draft-recovery";
+import type { DurableEvent } from "./types";
+import { applyHostEvent, fromSnapshot, prependHistory, staleSnapshot, type Projection } from "./projection";
 import { Timeline } from "./Timeline";
 import { continuableRun, isContinuationRequest } from "./run-continuation";
 import { RunOverview } from "./RunOverview";
@@ -242,6 +246,10 @@ export function App() {
   const [operationMissing, setOperationMissing] = useState(false);
   const openingCursor = useRef<string | undefined>(undefined);
   const [composer, setComposer] = useState("");
+  const restoredText = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (composer !== restoredText.current) restoredText.current = null;
+  }, [composer]);
   const [attachments, setAttachments] = useState<AttachmentRef[]>([]);
   const [uploading, setUploading] = useState(false);
   const [workbench, setWorkbench] = useState<"files" | "browser" | "terminal" | "automation" | "plugins" | "orchestration" | null>(null);
@@ -446,7 +454,8 @@ export function App() {
   }, []);
 
   const acceptSnapshot = useCallback((snapshot: SessionSnapshot) => {
-    setProjection(fromSnapshot(snapshot));
+    if (staleSnapshot(snapshot, latestDraft.current.projection)) return;
+    setProjection(current => fromSnapshot(snapshot, current));
     setModels(snapshot.models);
     setPolicy(snapshot.policy || null);
     setContextStatus(snapshot.context || null);
@@ -465,6 +474,11 @@ export function App() {
     setViewRevision((revision) => revision + 1);
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
     setRuntime(null); setSubagents(null);
+    // An unedited recovery belongs only to its source conversation.
+    if (activeSessionId.current !== session.id && restoredText.current !== null) {
+      setComposer("");
+      restoredText.current = null;
+    }
     activeSessionId.current = session.id;
     setActiveSession(session);
     setDraftSession(null);
@@ -644,14 +658,78 @@ export function App() {
     requestAnimationFrame(() => composerInput.current?.focus());
   };
 
+  const loadHistory = async () => {
+    const history = projection?.history;
+    if (!activeSession || !history?.more) return;
+    const current = viewScope.current.capture();
+    try {
+      const page = await api.rpc<import("./history").HistoryPage>(activeSession.id, "session.events",
+        { before: history.before, generation: history.generation, limit: 200 });
+      if (current()) setProjection(value => value && prependHistory(value, page));
+    } catch (error) { if (current()) showError(error); }
+  };
+
   const refreshSnapshot = async (id = activeSession?.id) => {
     if (!id) return;
     const current = viewScope.current.capture();
-    const snapshot = await api.rpc<SessionSnapshot>(id, "session.snapshot");
+    const snapshot = await api.rpc<SessionSnapshot>(id, "session.snapshot", { limit: 200 });
     if (!current() || activeSessionId.current !== id) return;
-    setProjection(fromSnapshot(snapshot));
+    if (staleSnapshot(snapshot, latestDraft.current.projection)) return;
+    setProjection(current => fromSnapshot(snapshot, current));
     setContextStatus(snapshot.context || null);
     trust.setStatus(snapshot.trust || null);
+  };
+
+  const origin = useMemo(() => {
+    if (projection?.history) return projection.history.origin?.id;
+    const events = projection?.events ?? [];
+    for (let i = events.length - 1; i >= 0; i--)
+      if (events[i].type === "session/clear" || events[i].type === "session/fork") return events[i].id;
+  }, [projection?.history, projection?.events]);
+  useEffect(() => {
+    const operation = pendingOperation;
+    const identity = operation?.params.resend as { generation?: string } | undefined;
+    if (!operation || !identity || !origin || identity.generation === origin
+      || operation.sessionId !== projection?.sessionId || activeSession?.id !== operation.sessionId) return;
+    let current = true;
+    // A live clear, reload or reconnect triggers a read only. Until the server
+    // proves the old generation ended, the uncertain operation stays locked.
+    void api.retireIfCleared(operation).then(result => {
+      if (current && result.status === "retired") {
+        setPendingOperation(api.pendingOperation(operation.sessionId));
+        setOperationMissing(false);
+      }
+    }).catch(() => { /* Offline: retain the manual check and retry the read on reconnect. */ });
+    return () => { current = false; };
+  }, [activeSession?.id, projection?.sessionId, pendingOperation, origin, connected]);
+  const retired = useMemo(() => activeSession ? api.retiredResends(activeSession.id) : [],
+    [activeSession?.id, pendingOperation]);
+  const restoreBlocked = busy || uploading || stopping || !!pendingOperation;
+  const restoring = useRef(false);
+  const latestDraft = useRef({ composer, attachments, projection, restoreBlocked });
+  useLayoutEffect(() => { latestDraft.current = { composer, attachments, projection, restoreBlocked }; });
+  const restoreQueued = async (event: DurableEvent) => {
+    if (restoring.current || restoreBlocked || !workspaceId || !projection || projection.sessionId !== activeSession?.id
+      || draftDisabledReason(projection, event)) return;
+    const current = captureOperation();
+    const eligible = () => {
+      const latest = latestDraft.current;
+      return current() && !latest.restoreBlocked && latest.composer === composer && latest.attachments === attachments
+        && latest.projection && !draftDisabledReason(latest.projection, event);
+    };
+    restoring.current = true;
+    try {
+      const draft = await recoverDraft(event.data.message, workspaceId);
+      if (!eligible() || (composer === draft.text && attachments.length === draft.files.length
+        && attachments.every((file, index) => file.id === draft.files[index].id))) return;
+      if ((composer || attachments.length) && !window.confirm(t("用未发送的消息和附件替换当前草稿？"))) return;
+      restoredText.current = draft.text;
+      setComposer(draft.text);
+      setAttachments(draft.files);
+      composerInput.current?.focus();
+    } catch (error) {
+      if (eligible()) flashNotice(error instanceof Error ? error.message : t("操作失败"), 12_000);
+    } finally { restoring.current = false; }
   };
 
   const send = async (mode: "auto" | "queue" | "steer" = "auto") => {
@@ -695,7 +773,7 @@ export function App() {
         if (!current()) return;
         if (pendingPolicy) await api.rpc(session.id, "policy.select", { mode: pendingPolicy });
         if (!current()) return;
-        const snapshot = await api.rpc<SessionSnapshot>(session.id, "session.snapshot");
+        const snapshot = await api.rpc<SessionSnapshot>(session.id, "session.snapshot", { limit: 200 });
         if (!current()) return;
         acceptOpen(session, snapshot);
         current = captureOperation();
@@ -744,6 +822,32 @@ export function App() {
     finally { if (current()) { setBusy(false); if (session) setPendingOperation(api.pendingOperation(session.id)); } }
   };
 
+  const resendQueued = async (event: DurableEvent) => {
+    if (!projection || !workspaceId || activeSession?.id !== projection.sessionId || restoring.current
+      || restoreBlocked || projection.state.phase !== "idle" || projection.interactions.length
+      || trust.status?.decision !== "allow") return;
+    const source = resendSource(projection, event);
+    if (!source || source.receipt || !window.confirm(t("原样重送这条未发送的消息和附件？这将启动一次新运行，当前草稿不变。"))) return;
+    const current = captureOperation();
+    const id = projection.sessionId;
+    restoring.current = true;
+    setBusy(true);
+    try {
+      await recoverDraft(event.data.message, workspaceId);
+      const latest = latestDraft.current.projection;
+      const verified = latest && resendSource(latest, event);
+      if (!current() || !verified || verified.receipt || latest?.state.phase !== "idle" || latest.interactions.length
+        || verified.identity.generation !== source.identity.generation) return;
+      await api.rpc(id, "turn.submit", { message: event.data.message, resend: source.identity });
+      if (current()) await refreshSnapshot(id);
+    } catch (error) {
+      if (current()) showError(error);
+    } finally {
+      restoring.current = false;
+      if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(id)); }
+    }
+  };
+
   const continueGeneration = async (runId: string) => {
     if (!activeSession || !projection || continuableRun(projection) !== runId || busy || uploading
       || stopping || pendingOperation || continuationInFlight.current) return;
@@ -784,8 +888,11 @@ export function App() {
       } else {
         const result = await api.operationStatus(operation.sessionId);
         if (!current()) return;
-        setOperationMissing(result.status === "not_found");
-        if (result.status === "completed" || result.status === "failed") {
+        setOperationMissing(!operation.params.resend && result.status === "not_found");
+        if (result.status === "retired") {
+          setPendingOperation(api.pendingOperation(operation.sessionId));
+          flashNotice(t("旧重送已归档，不会重试。可发送新消息。"));
+        } else if (result.status === "completed" || result.status === "failed") {
           setPendingOperation(null);
           if (result.status === "failed" && !isContinuationRequest(operation.params)
             && ["turn.submit", "turn.steer", "turn.follow-up"].includes(operation.method)) {
@@ -795,7 +902,7 @@ export function App() {
             const files = Array.isArray(content) ? content.filter(block => block?.type === "attachment" && block.workspaceId === workspaceId).slice(0, 8) as AttachmentRef[] : [];
             setComposer(value => value || text); setAttachments(value => value.length ? value : files);
           }
-          flashNotice(result.status === "completed" ? t("已确认原操作完成，无需重复提交")
+          flashNotice(operation.params.resend ? t("已核对重送接纳记录，请查看运行结果") : result.status === "completed" ? t("已确认原操作完成，无需重复提交")
             : result.error?.message || t("已确认原操作失败，请检查后再操作"), 8_000);
         } else flashNotice(result.status === "pending" ? t("仍在等待执行结果，请稍后再次核对")
           : t("尚未找到接纳记录，可使用原提交编号重试"), 8_000);
@@ -1138,6 +1245,12 @@ export function App() {
   const composerNode = <div className="composer-shell">
     {workspaceId && <ComposerReferences workspaceId={workspaceId} value={composer} onChange={setComposer}
       suggest={api.referenceSuggestions} disabled={busy || !!pendingOperation} />}
+    {!!retired.length && <details className="retired-resends">
+      <summary>{t("旧重送已归档，不会重试。可发送新消息。")}</summary>
+      {retired.map(entry => <p key={entry.commandId}>{entry.identity.queue_id} · {entry.run
+        ? t("清空前已接纳，运行 {0}。执行结果需另行核对。", entry.run)
+        : t("清空前是否接纳仍未知，请核对外部记录。")}</p>)}
+    </details>}
     {pendingOperation && <div className="provider-reload-notice" role="status">
       <p>{t("上一项操作的结果尚未确认。核对完成前暂停新提交，以免重复执行。")}</p>
       {pendingOperation.method === "workspace.office-preview" && <>
@@ -1146,7 +1259,7 @@ export function App() {
           onClick={() => void cancelPendingOffice()}>{t(officeCancellationBusy ? "正在登记取消…" : "取消原 Office 转换")}</button>
       </>}
       <button type="button" className="button ghost" disabled={busy} onClick={() => void reconcileOperation()}>{t("核对结果")}</button>
-      {operationMissing && <button type="button" className="button ghost" disabled={busy}
+      {operationMissing && !pendingOperation.params.resend && <button type="button" className="button ghost" disabled={busy}
         onClick={() => void reconcileOperation(true)}>{t("使用原编号重试")}</button>}
     </div>}
     {commandSuggestions.length > 0 && <div id="command-suggestions" className="command-menu" role="listbox" aria-label={t("命令建议")}>
@@ -1354,12 +1467,15 @@ export function App() {
           calls={projection?.summary.calls ?? 0} waitingCount={projection?.interactions.length ?? 0}
           context={contextStatus} compact={stepsView === "compact" && conversationView === "chat"} />}
         <div className={`timeline ${conversationView === "trajectory" ? "trajectory-mode" : ""}`} ref={timeline} tabIndex={0} aria-label={t("会话内容")}>
-          {conversationView === "chat" && projection && <Timeline key={activeSession.id} projection={projection} scrollRef={timeline} pluginSlots={pluginSlots} view={stepsView} collapseTiming={stepsCollapseTiming} foldedReplies={repliesAfterCollapse}
+          {conversationView === "chat" && projection && <Timeline onHistory={loadHistory} key={activeSession.id} projection={projection} scrollRef={timeline} pluginSlots={pluginSlots} view={stepsView} collapseTiming={stepsCollapseTiming} foldedReplies={repliesAfterCollapse}
+            onResend={resendQueued} resendDisabled={restoreBlocked || phase !== "idle" || !!projection.interactions.length || trust.status?.decision !== "allow"}
+            onReview={() => void refreshSnapshot(activeSession.id).catch(showError)}
+            onRestore={restoreQueued} restoreDisabled={restoreBlocked}
             onContinue={continuedRuns.current.has(`${activeSession.id}:${continuableRun(projection)}`) ? undefined : id => void continueGeneration(id)}
             continueDisabled={busy || uploading || stopping || !!pendingOperation} />}
-          {conversationView === "trajectory" && <Trajectory key={activeSession.id} events={projection?.events || []} />}
+          {conversationView === "trajectory" && <Trajectory onHistory={projection?.history?.more ? loadHistory : undefined} key={activeSession.id} events={projection?.events || []} />}
         </div>
-        <div className="composer-wrap">{composerNode}<ComposerStats summary={projection?.summary || { turns: 0, steps: 0, calls: 0, durationMs: 0 }}
+        <div className="composer-wrap">{composerNode}<ComposerStats partial={projection?.history?.more} summary={projection?.summary || { turns: 0, steps: 0, calls: 0, durationMs: 0 }}
           events={projection?.events || []} context={contextStatus} capacity={selectedModel?.["context-window"]}
           active={phase !== "idle" || stopping || !!projection?.interactions.length} /></div>
       </section>}
@@ -1376,6 +1492,7 @@ export function App() {
       <section aria-label={t("运行摘要")}><p>{runSummary}</p></section>
       <section><h3>{t("会话")}</h3><dl><div><dt>{t("工作区")}</dt><dd>{activeWorkspace?.name}</dd></div><div><dt>{t("连接")}</dt><dd>{connected ? t("实时") : t("重连中")}</dd></div>
         <div><dt>{t("状态")}</dt><dd>{phaseLabel(phase)}</dd></div><div><dt>{t("事件")}</dt><dd>{projection?.events.length || 0}</dd></div></dl></section>
+      {projection && <BackgroundJobs session={activeSession.id} projection={projection} connected={connected} />}
       <section><h3>{t("子代理")}</h3>{subagents?.jobs.length ? <SubagentPanel jobs={subagents.jobs} /> : <p>{t("暂无子代理任务")}</p>}</section>
       <section><h3>{t("能力")}</h3><div className="detail-metrics"><span><strong>{runtime?.tools.length ?? "—"}</strong>{t("工具")}</span>
         <span><strong>{runtime?.plugins.length ?? "—"}</strong>{t("插件")}</span></div></section>
@@ -1413,7 +1530,7 @@ export function App() {
       <div className="workbench-content">{workbench === "files" ? <WorkspacePanel key={activeSession?.id || workspaceId} workspaceId={workspaceId} sessionId={activeSession?.id} api={api.workspaceFiles} showChanges={preferences.codeView}
         officeRpc={activeSession?.workspaceId === workspaceId ? workbenchRpc : undefined} readOnly={policy?.mode === "deny"}
         previewRequest={fileRequest?.scope === `${workspaceId}:${activeSession?.id || "draft"}` ? fileRequest : undefined}
-        responseDetail={([...projection?.events || []].reverse().find(event => event.type === "session/preferences")?.data.response_detail as "short" | "auto" | "detailed") || "auto"}
+        responseDetail={projection?.preferences?.response_detail || ([...projection?.events || []].reverse().find(event => event.type === "session/preferences")?.data.response_detail as "short" | "auto" | "detailed") || "auto"}
         onResponseDetail={async value => {
           const id = activeSession?.id; if (!id) throw new Error(t("请先开始一个会话"));
           const current = captureOperation();
@@ -1426,7 +1543,7 @@ export function App() {
           {activeSession && workbench === "terminal" && <TerminalPanel key={activeSession.id} sessionId={activeSession.id} rpc={workbenchRpc} readOnly={policy?.mode === "deny"} />}
           {activeSession && workbench === "automation" && <AutomationPanel agentId={activeSession.id} readOnly={policy?.mode === "deny"}
             rpc={workbenchRpc} />}
-          {activeSession && workbench === "plugins" && <PluginPanel readOnly={policy?.mode === "deny"}
+          {activeSession && workbench === "plugins" && <PluginPanel key={activeSession.id} readOnly={policy?.mode === "deny"}
             rpc={workbenchRpc} />}
           {activeSession && workbench === "orchestration" && <OrchestrationPanel sessionId={activeSession.id} onError={showError} />}</>}
       </div>

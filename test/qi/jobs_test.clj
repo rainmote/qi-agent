@@ -180,6 +180,7 @@
                                                 :run_in_background true} {})))
         (plugin/load-plugin! ctx {:ns 'qi.plugins.jobs})
         (let [job ((:execute bash) {:command "printf started; sleep 0.2; printf done"
+                                    :description "Check progress"
                                     :run_in_background true} {:call-id "test-call"})
               manager (kernel/require-service ctx :execution/jobs)
               first-output ((:execute (kernel/tool ctx "job_output"))
@@ -191,6 +192,8 @@
           (let [events ((:events (kernel/require-service ctx :session/store)))
                 completions (filter #(= "job/completed" (:type %)) events)]
             (is (= 1 (count completions)))
+            (is (= "Check progress" (:description (first (:jobs ((:execute (kernel/tool ctx "job_list")) {} {}))))))
+            (is (= "Check progress" (get-in (first completions) [:data :description])))
             (is (= "test-call" (get-in (first completions) [:data :source-call-id]))))
           (is (str/includes? ((:render bash) {} job) (:job-id job)))))
       (finally (kernel/dispose-all! ctx) (fs/delete-tree directory)))))
@@ -445,3 +448,34 @@
         (is (= :failed (:status result)))
         (is (str/includes? (:error result) "no shell exit code")))
       (finally ((:close! manager))))))
+
+(deftest concurrent-shell-receipts-match-job-list
+  (let [directory (fs/create-temp-dir {:prefix "qi-jobs-overlap-"})
+        ctx (plugin/boot! {:plugins [{:ns 'qi.plugins.execution-world
+                                     :config {:root (str directory) :sandbox :none}}
+                                    {:ns 'qi.plugins.session} {:ns 'qi.plugins.jobs}
+                                    {:ns 'qi.plugins.tools}]})]
+    (try
+      (let [execute (:execute (kernel/tool ctx "bash"))
+            foreground (future (execute {:command "touch ready; while [ ! -f done ]; do sleep .05; done"} {}))
+            _ (loop [n 100] (when (and (pos? n) (not (fs/exists? (fs/path directory "ready"))))
+                              (Thread/sleep 20) (recur (dec n))))
+            start #(execute {:command %1 :run_in_background true} {:call-id %2})
+            a (:job-id (start "while [ ! -f done ]; do sleep .05; done" "a"))
+            b (:job-id (start "sleep 30" "b"))
+            manager (kernel/require-service ctx :execution/jobs)]
+        (is (fs/exists? (fs/path directory "ready")))
+        (is (not (realized? foreground)))
+        ((:kill! manager) b)
+        (spit (str (fs/path directory "done")) "")
+        (is (= 0 (:exit-code (deref foreground 3000 nil))))
+        (is (= :completed (:status (await-status manager a))))
+        (is (= :cancelled (:status (await-status manager b))))
+        (let [listed (:jobs ((:execute (kernel/tool ctx "job_list")) {} {}))
+              statuses #(into {} (map (juxt :job-id :status) %))
+              receipts #(->> ((:events (kernel/require-service ctx :session/store)))
+                             (filter (fn [e] (= "job/completed" (:type e)))) (map :data))]
+          (loop [n 100] (when (and (pos? n) (< (count (receipts)) 2))
+                          (Thread/sleep 10) (recur (dec n))))
+          (is (= {a :completed b :cancelled} (statuses listed) (statuses (receipts))))))
+      (finally (kernel/dispose-all! ctx) (fs/delete-tree directory)))))

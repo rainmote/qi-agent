@@ -80,29 +80,29 @@ export class AgentWorker extends EventEmitter {
 
   revoke(): void { this.#revoked = true; }
 
-  async snapshot(): Promise<{ snapshot: unknown; eventCursor?: string }> {
-    await this.start();
+  async snapshot(paged = false): Promise<{ snapshot: unknown; eventCursor?: string }> {
+    await this.start(paged);
     this.assertAuthorized();
     const initial = this.#initialSnapshot;
     this.#initialSnapshot = null;
-    if (initial) return snapshotHandoff(initial.snapshot, initial.eventCursor);
+    if (initial && (paged || !(initial.snapshot as { history?: unknown }).history)) return snapshotHandoff(initial.snapshot, initial.eventCursor);
     // Capture BEFORE dispatch. Events included in both the snapshot and replay
     // are deduplicated by durable IDs/state revisions in the projection.
     const eventCursor = this.eventCursor;
-    return snapshotHandoff(await this.call("session.snapshot"), eventCursor);
+    return snapshotHandoff(await this.call("session.snapshot", paged ? { limit: 200 } : {}), eventCursor);
   }
 
-  async start(): Promise<WorkerMessage> {
+  async start(paged = false): Promise<WorkerMessage> {
     this.assertAuthorized();
     if (this.#closing) await this.#closing;
     if (this.#retiring) throw new Error("qì agent worker exited; daemon control requests are still completing");
     if (this.#ready) return this.#ready;
     this.#closed = false;
-    this.#ready = this.initialize().catch(async (error) => {
+    this.#ready = this.initialize(paged).catch(async (error) => {
       if (!(error instanceof Error) || !/worker quota reached/.test(error.message)) throw error;
       await this.releaseIdle();
       this.assertAuthorized();
-      return this.initialize();
+      return this.initialize(paged);
     });
     return this.#ready;
   }
@@ -207,7 +207,7 @@ export class AgentWorker extends EventEmitter {
     this.#ready = null;
   }
 
-  private async initialize(): Promise<WorkerMessage> {
+  private async initialize(paged: boolean): Promise<WorkerMessage> {
     await this.connect();
     const agents = await this.request("agent.list", {}, 10_000, null) as Array<{
       agent_id?: string;
@@ -235,6 +235,7 @@ export class AgentWorker extends EventEmitter {
     if (!this.#agentId) throw new Error("qì agent did not return an agent id");
     const eventCursor = this.eventCursor;
     const attached = await this.request("agent.attach", {
+      ...(paged ? { history_limit: 200 } : {}),
       agent_id: this.#agentId,
     }, 30_000, this.#agentId) as {
       snapshot?: { session_id?: string; cursor?: { generation?: number } };

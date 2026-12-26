@@ -178,6 +178,54 @@ try {
         'approval retained': !row.approval || (b['.approval-panel']?.height > 0 && b['.approval-panel'].top >= b['.session-header'].bottom - 1),
         'no mutation': !controls.rpcRequests.some(request => ['turn.submit', 'turn.follow-up', 'turn.steer', 'interaction.resolve', 'command.execute'].includes(request.method)),
       };
+      if (row.mcp) {
+        const calls = [];
+        let servers = [];
+        await page.route('**/rpc', async route => {
+          const { method, params } = route.request().postDataJSON();
+          if (!method.startsWith('mcp.')) return route.fallback();
+          calls.push({ method, params });
+          if (method === 'mcp.import') servers = params.servers.map(({ id }) =>
+            ({ id, connected: false, 'on-demand': true, tools: [], selected: [] }));
+          const server = servers.find(item => item.id === params.server);
+          if (method === 'mcp.control' && params.action === 'connect') Object.assign(server, {
+            connected: true, generation: 'first', tools: Array.from({ length: 20 }, (_, i) => `mcp__${server.id}__echo${i}`) });
+          if (method === 'mcp.select') Object.assign(server, { selected: params.tools, generation: params.generation === 'first' ? 'next' : 'revoked' });
+          await route.fulfill({ json: { ok: true, result: { servers } } });
+        });
+        await page.locator('button[title="插件（打开会话后可用）"]').click();
+        const panel = page.locator('.mcp-panel');
+        await panel.locator('summary').click();
+        const button = name => panel.getByRole('button', { name, exact: true });
+        const config = '[mcp_servers.a]\nurl = "https://one.example/mcp"\n[mcp_servers.b]\nurl = "https://two.example/mcp"';
+        await panel.locator('textarea').fill(config + '\nhttp_headers = {Authorization="fixture"}');
+        await button('预览配置').click();
+        await panel.getByRole('alert').waitFor();
+        assert.equal(await button('确认替换配置').count(), 0);
+        await panel.locator('textarea').fill(config);
+        await button('预览配置').click();
+        await panel.getByText(/one.example/).waitFor();
+        await button('取消').click();
+        assert.equal(await button('确认替换配置').count(), 0);
+        await panel.locator('textarea').fill(config);
+        await button('预览配置').click();
+        row.assertions['local MCP preview'] = calls.every(c => c.method === 'mcp.status') &&
+          !JSON.stringify(controls.rpcRequests).includes('Authorization');
+        await button('确认替换配置').click();
+        await button('连接').first().waitFor();
+        assert.deepEqual(calls.filter(c => c.method !== 'mcp.status'), [{ method: 'mcp.import', params: {
+          servers: [{ id: 'a', url: 'https://one.example/mcp' }, { id: 'b', url: 'https://two.example/mcp' }] } }]);
+        await button('连接').first().click();
+        for (const i of [1, 2, 19]) await panel.getByRole('checkbox', { name: `mcp__a__echo${i}`, exact: true }).check();
+        await button('应用选择').click();
+        await panel.getByText('已开放 3 / 20').waitFor();
+        await button('撤销全部').click();
+        await panel.getByText('已开放 0 / 20').waitFor();
+        assert.deepEqual(calls.filter(c => c.method === 'mcp.select').map(c => c.params), [
+          { server: 'a', generation: 'first', tools: ['mcp__a__echo1', 'mcp__a__echo2', 'mcp__a__echo19'] },
+          { server: 'a', generation: 'next', tools: [] }]);
+        row.assertions['explicit MCP exposure and revoke'] = await panel.locator('input:checked').count() === 0;
+      }
       row.screenshot = `${row.id}.png`;
       await page.screenshot({ path: resolve(output, row.screenshot), fullPage: true, animations: 'disabled' });
       assert(Object.values(row.assertions).every(Boolean), 'Composer geometry assertions failed');
@@ -205,8 +253,8 @@ try {
   }
   report.errors.push(...errors);
   assert(!interrupted, 'Run interrupted');
-  assert.equal(report.cases.length, 15);
-  assert(report.cases.every(row => row.status === 'PASS'), 'All 15 scenarios must pass');
+  assert.equal(report.cases.length, 16);
+  assert(report.cases.every(row => row.status === 'PASS'), 'All 16 scenarios must pass');
   assert.deepEqual(report.errors, []);
   report.status = 'PASS';
 } catch (error) { report.status = 'FAIL'; report.error = String(error.stack || error); }

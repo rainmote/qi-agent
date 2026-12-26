@@ -13,7 +13,7 @@
 (defn- public-job [job]
   (-> (select-keys job [:job-id :command :cwd :status :created-at :started-at
                         :ended-at :exit-code :duration-ms :error :error-data
-                        :full-output-path :source-call-id])
+                        :full-output-path :source-call-id :description])
       (assoc :background true
              :output-chars (:next-offset job)
              :available-offset (:base-offset job)
@@ -105,6 +105,7 @@
                     job {:job-id job-id :status :queued :created-at (now)
                          :command (:command args) :cwd (or (:cwd args) ".")
                          :source-call-id (:call-id execution)
+                         :description (:description execution)
                          :output "" :base-offset 0 :next-offset 0
                          :cancel-token token :done done}]
                 (locking lock

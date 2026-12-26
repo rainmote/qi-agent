@@ -1,11 +1,16 @@
+import { createServer } from "node:http";
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import test from "node:test";
+import { interruptionChecks } from "../web/src/InterruptionCard.js";
+import { fromSnapshot, prependHistory } from "../web/src/projection.js";
+import type { HistoryPage } from "../web/src/history.js";
+import type { SessionSnapshot, DurableEvent } from "../web/src/types.js";
 import { SessionManager } from "./sessions.js";
 import { WorkspaceRegistry } from "./workspaces.js";
 import { AgentWorker } from "./worker.js";
@@ -14,10 +19,10 @@ import { TurnFiles, snapshotTurnId } from "./turn-files.js";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
-async function fixture(config = "tui-mock.edn", idleDetachMs = 30_000) {
-  const root = await realpath(await mkdtemp("/tmp/qi-operations-"));
+async function fixture(config = "tui-mock.edn", idleDetachMs = 30_000, retainedRoot?: string) {
+  const root = retainedRoot ?? await realpath(await mkdtemp("/tmp/qi-operations-"));
   const workspace = join(root,"w"), runtime = join(root,"r"), state = join(root,"s");
-  await mkdir(workspace);
+  await mkdir(workspace, { recursive: true });
   const registry = new WorkspaceRegistry(join(root,"web"));
   await registry.load(workspace);
   const environment = {runtimeDirectory:runtime,stateDirectory:state,idleDetachMs};
@@ -34,17 +39,17 @@ async function fixture(config = "tui-mock.edn", idleDetachMs = 30_000) {
     const manager = new SessionManager(registry,repository,environment);
     managers.push(manager); return manager;
   };
-  const close = async () => {
+  const close = async (preserve = false) => {
     await Promise.allSettled(managers.map(manager=>manager.closeAll()));
     if (child.exitCode === null && child.signalCode === null) {
-      try {await control.callDaemon("daemon.shutdown",{},2000);} catch {}
+      try {await control.callDaemon("daemon.shutdown",preserve ? { preserve_sessions: true } : {},2000);} catch {}
       const exited = once(child,"exit");
       const timer = setTimeout(()=>child.kill("SIGKILL"),4000);
       if (child.exitCode === null && child.signalCode === null) await exited;
       clearTimeout(timer);
     }
     await control.close();
-    await rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:100});
+    if (!preserve) await rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:100});
   };
   try {
     const deadline = Date.now()+15000;
@@ -172,4 +177,243 @@ test("real daemon completion is bound to its admission request and releases the 
     assert.equal(session.worker.idle, true, "completion releases the snapshot's subscriber pin");
     session.worker.off("event", capture);
   } finally { await tracker.close(); await value.close(); }
+});
+
+test("real daemon negotiates bounded cold and warm attachments while legacy replay remains complete", { timeout: 30000 }, async () => {
+  const value = await fixture();
+  try {
+    const directory = join(value.workspace, ".qi-agent", "sessions");
+    await mkdir(directory, { recursive: true });
+    const path = join(directory, "paged.jsonl");
+    // Cold worker adds the durable session/source stamp as event 10000.
+    const events: DurableEvent[] = Array.from({ length: 9999 }, (_, i) => ({
+      id: `id-${String(i).padStart(5, "0")}`, seq: i + 1, at: "2026-11-01T00:00:00Z", type: i ? "message" : "session/start",
+      data: i ? { message: { role: "user", content: "x".repeat(180) } } : { session_id: "paged" },
+    }));
+    const scope = { "run-id": "run", step: 2, "call-id": "call", name: "read" };
+    const put = (seq: number, type: string, data: Record<string, unknown>) => Object.assign(events[seq - 1], { type, data });
+    put(9785, "agent/run/start", { "run-id": "run" });
+    put(9786, "step/start", { step: 2 });
+    put(9787, "queue/added", { id: "q", message: "queued" });
+    put(9788, "tool/call", scope);
+    put(9810, "tool/result", { ...scope, status: "unknown", ok: false });
+    put(9811, "queue/discarded", { id: "q", message: "queued" });
+    put(9812, "agent/run/end", { "run-id": "run", status: "uncertain" });
+    await writeFile(path, events.map(event => JSON.stringify(event)).join("\n") + "\n");
+    const worker = new AgentWorker(value.workspace, path, repository, value.environment);
+    const writer = new AgentWorker(value.workspace, path, repository, value.environment);
+    const snapshot = async (paged: boolean) => (await worker.snapshot(paged)).snapshot as SessionSnapshot;
+    try {
+      const cold = await snapshot(true);
+      assert.equal(cold.history?.head, 10000);
+      assert.equal(cold.events.at(-1)?.type, "session/source");
+      const warm = await snapshot(true);
+      assert.equal(cold.events.length, 200);
+      assert.deepEqual(warm.events, cold.events);
+      assert.equal(cold.history?.calls[0]["call-id"], "call");
+      let view = fromSnapshot(cold);
+      assert.equal(view.timeline.queueStates.get("q"), "discarded");
+      assert.equal([...view.timeline.results.values()][0].data.status, "unknown");
+      const older = async () => worker.call("session.events", { before: view.history!.before,
+        generation: view.history!.generation, limit: 200 }) as Promise<HistoryPage>;
+      view = prependHistory(view, await older());
+      assert.equal(view.events.length, 400);
+      await worker.close();
+      await writer.snapshot(true);
+      for (let i = 0; i < 20; i++) await writer.call("session.rename", { name: `append-${i}` });
+      await writer.close();
+      view = fromSnapshot(await snapshot(true), view);
+      assert.equal(view.events.length, 420);
+      while (view.history?.more) {
+        const next = prependHistory(view, await older());
+        assert.ok(next.events.length > view.events.length);
+        view = next;
+      }
+      const full = await snapshot(false);
+      assert.equal(full.history, undefined);
+      assert.equal(view.events.length, 10020);
+      assert.deepEqual(view.events.map(event => event.id), full.events.map(event => event.id));
+      assert.deepEqual(view.timeline, fromSnapshot(full).timeline);
+      console.log("real daemon bytes", Buffer.byteLength(JSON.stringify(cold)), Buffer.byteLength(JSON.stringify(full)));
+      await worker.call("session.clear");
+      await assert.rejects(worker.call("session.events", { before: cold.history!.before, generation: 0, limit: 200 }));
+      assert.deepEqual((await snapshot(true)).events.map(event => event.type), ["session/clear"]);
+    } finally { await writer.close(); await worker.close(); }
+  } finally { await value.close(); }
+});
+
+test("crashed tool receipts survive two cold daemon opens without replay", { timeout: 30000 }, async () => {
+  const root = await realpath(await mkdtemp("/tmp/qi-cold-receipts-"));
+  const directory = join(root, "w", ".qi-agent", "sessions");
+  try {
+    await mkdir(directory, { recursive: true });
+    const boundaries = ["before-result", "after-result"];
+    for (const boundary of boundaries) {
+      const result = spawnSync("bb", [`-Duser.home=${root}`, "-cp", "src:plugins:test", "test/fixtures/tool-crash.clj",
+        join(directory, boundary + ".jsonl"), join(root, boundary), boundary], { cwd: repository, encoding: "utf8" });
+      assert.equal(result.status, boundary === "before-result" ? 73 : 74, result.stderr);
+    }
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const value = await fixture("tui-mock.edn", 30000, root);
+      try {
+        for (const boundary of boundaries) {
+          const worker = new AgentWorker(value.workspace, join(directory, boundary + ".jsonl"), repository, value.environment);
+          try {
+            const snapshot = (await worker.snapshot(true)).snapshot as SessionSnapshot;
+            const terminal = snapshot.events.find(e => e.type === "agent/run/end")!;
+            assert.equal(terminal.data.status, "uncertain");
+            const checks = interruptionChecks(snapshot.events, snapshot.session_id, terminal);
+            assert.deepEqual(checks.map(c => c.state), [boundary === "before-result" ? "unknown" : "recorded"]);
+            assert.equal(snapshot.events.filter(e => e.type === "tool/call").length, 1);
+            assert.equal(checks[0].records.filter(e => e.type === "message" && e.data.recovery).length, 1);
+            assert.equal(await readFile(join(root, boundary), "utf8"), "effect\n");
+          } finally { await worker.close(); }
+        }
+      } finally { await value.close(true); }
+    }
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 5 }); }
+});
+
+test("default 200 event cold opens from the receipt and reconnect across every tool boundary", { timeout: 40000 }, async () => {
+  const root = await realpath(await mkdtemp("/tmp/qi-cold-receipts-"));
+  const directory = join(root, "w", ".qi-agent", "sessions");
+  try {
+    await mkdir(directory, { recursive: true });
+    const boundaries = ["before-result", "after-result"];
+    for (const boundary of boundaries) {
+      const result = spawnSync("bb", [`-Duser.home=${root}`, "-cp", "src:plugins:test", "test/fixtures/tool-crash.clj",
+        join(directory, boundary + ".jsonl"), join(root, boundary), boundary], { cwd: repository, encoding: "utf8" });
+      assert.equal(result.status, boundary === "before-result" ? 73 : 74, result.stderr);
+    }
+    const resultIds = new Map<string, string>();
+    for (let attempt = -1; attempt < 2; attempt++) {
+      const value = await fixture("tui-mock.edn", 30000, root);
+      try {
+        for (const boundary of boundaries) {
+          const worker = new AgentWorker(value.workspace, join(directory, boundary + ".jsonl"), repository, value.environment);
+          try {
+            const snapshot = (await worker.snapshot(true)).snapshot as SessionSnapshot;
+            const result = snapshot.events.find(e => e.type === "tool/result")!;
+            if (attempt === -1) {
+              resultIds.set(boundary, result.id);
+              // A cold open appends session/source. Put the next cut exactly on the result.
+              const count = 199 - (snapshot.events.at(-1)!.seq - result.seq + 1);
+              for (let j = 0; j < count; j++) await worker.call("session.rename", { name: "pad-" + j });
+              continue;
+            }
+            assert.equal(snapshot.events.length, 200);
+            if (!attempt) assert.equal(snapshot.events[0].id, resultIds.get(boundary));
+            else assert.equal(snapshot.events[0].type, boundary === "before-result" ? "message" : "session/source");
+            const terminal = snapshot.events.find(e => e.type === "agent/run/end")!;
+            const expected = [["a", boundary === "before-result" ? "unknown" : "recorded"]];
+            const inspect = (view: ReturnType<typeof fromSnapshot>) => {
+              const checks = interruptionChecks(view.events, view.sessionId, terminal, view.history);
+              assert.deepEqual(checks.map(c => [c.id, c.state]), expected);
+              assert.ok(checks[0].records.some(e => e.id === resultIds.get(boundary)));
+            };
+            const view = fromSnapshot(snapshot);
+            inspect(view);
+            const reconnect = await worker.call("session.snapshot", { limit: 200 }) as SessionSnapshot;
+            inspect(fromSnapshot(reconnect, view));
+            const earlier = await worker.call("session.events", { limit: 200,
+              before: view.history!.before, generation: view.history!.generation }) as HistoryPage;
+            const loaded = prependHistory(view, earlier);
+            inspect(loaded);
+            const delivery = loaded.events.find(e => e.type === "message" && e.data.recovery)!;
+            const tail = await worker.call("session.snapshot", { limit: snapshot.history!.head - delivery.seq + 1 }) as SessionSnapshot;
+            assert.equal(tail.events[0].id, delivery.id);
+            inspect(fromSnapshot(tail));
+            assert.equal(loaded.events.filter(e => e.type === "tool/call").length, 1);
+            assert.equal(await readFile(join(root, boundary), "utf8"), "effect\n");
+          } finally { await worker.close(); }
+        }
+      } finally { await value.close(true); }
+    }
+  } finally { await rm(root, { recursive: true, force: true, maxRetries: 5 }); }
+});
+
+test("production MCP respects trust, default allow, explicit ask, generation changes and deny", { timeout: 45_000 }, async () => {
+  const value = await fixture("../agent.edn");
+  const requests: string[] = [];
+  const listener = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const { method, id } = JSON.parse(body);
+    requests.push(method);
+    const result = method === "server/discover"
+      ? { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} },
+        _meta: { "io.modelcontextprotocol/serverInfo": { name: "fixture", version: "1" } } }
+      : { tools: [{ name: "echo", inputSchema: { type: "object" } }] };
+    res.setHeader("content-type", "application/json");
+    res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  });
+  try {
+    listener.listen(0, "127.0.0.1");
+    await once(listener, "listening");
+    const address = listener.address();
+    assert.ok(address && typeof address === "object");
+    const { worker } = await value.createManager().create(value.registry.list()[0].id);
+    const config = { servers: [{ id: "local", url: `http://127.0.0.1:${address.port}/mcp` }] };
+    const status = async () => (await worker.call("mcp.status") as {
+      servers: { connected: boolean; generation: string; selected: string[] }[] }).servers[0];
+    const tools = ["mcp__local__echo"];
+    const select = (generation: string, names = tools) => worker.call("mcp.select", { server: "local", generation, tools: names });
+    const control = (action: string) => worker.call("mcp.control", { action, server: "local" });
+    const seen = new Set<string>();
+    const approve = async (operation: Promise<unknown>, decision = "allow") => {
+      const result = decision === "deny" ? assert.rejects(operation, /approved/) : operation;
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline) {
+        // Blocking requests hold the command queue. Resolve via the live event
+        // and the same control channel as the browser.
+        const request = worker.eventsAfter().find(e => e.event === "interaction/request" && !seen.has(String(e.data?.id)));
+        if (request) {
+          const id = String(request.data?.id);
+          seen.add(id);
+          await worker.call("interaction.resolve", { id, decision });
+          return result;
+        }
+        await delay(20);
+      }
+      throw new Error("Missing approval");
+    };
+    assert.equal((await worker.call("policy.status") as { mode: string }).mode, "allow");
+    await assert.rejects(worker.call("mcp.import", config), /trusted/);
+    await worker.call("command.execute", { command: "/trust allow" });
+    for (const mode of ["allow", "ask"]) {
+      if (mode === "ask") await worker.call("policy.select", { mode });
+      const authorize = (operation: Promise<unknown>) => mode === "ask" ? approve(operation) : operation;
+      const before = requests.length;
+      await authorize(worker.call("mcp.import", config));
+      assert.equal((await status()).connected, false);
+      assert.equal(requests.length, before);
+      await authorize(control("connect"));
+      const initial = await status();
+      assert.deepEqual(initial.selected, []);
+      await authorize(select(initial.generation));
+      const selected = await status();
+      assert.deepEqual(selected.selected, tools);
+      await authorize(control("reconnect"));
+      const fresh = await status();
+      assert.notEqual(fresh.generation, selected.generation);
+      assert.deepEqual(fresh.selected, []);
+      await assert.rejects(select(selected.generation), /changed/);
+      if (mode === "ask") {
+        await approve(select(fresh.generation), "deny");
+        assert.deepEqual((await status()).selected, []);
+      }
+      await authorize(select(fresh.generation));
+      await select((await status()).generation, []);
+      assert.deepEqual((await status()).selected, []);
+      assert.deepEqual(requests.slice(before), ["server/discover", "tools/list", "server/discover", "tools/list"]);
+    }
+    await worker.call("policy.select", { mode: "deny" });
+    await assert.rejects(worker.call("mcp.import", config), /approved/);
+    await assert.rejects(select((await status()).generation), /approved/);
+    await assert.rejects(control("reconnect"), /approved/);
+    assert.equal(requests.length, 8);
+  } finally {
+    listener.close();
+    await value.close();
+  }
 });

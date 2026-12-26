@@ -1,6 +1,7 @@
 (ns qi.plugins.session
   "Recoverable append-only JSONL sessions with checkpoints and safe forks."
   (:require [qi.kernel :as kernel]
+            [qi.instruction-changes :as changes]
             [qi.cancellation :as cancellation]
             [qi.context-summary :as summary]
             [qi.secure-files :as secure]
@@ -89,6 +90,32 @@
            :type type
            :data data}
     parent-id (assoc :parent_id parent-id)))
+
+(defn- replay-events [events]
+  ;; Older writers could deliver a tool message after clear. Retire only a
+  ;; proven pre-clear pair, leaving ambiguous orphan messages for recovery.
+  (let [by-id (group-by :id (filter #(= "message" (:type %)) events))
+        fence (volatile! 0)]
+    (mapv
+     (fn [{:keys [type data seq] :as event}]
+       (case type
+         "session/clear" (do (vreset! fence seq) event)
+         "context/changes" (update event :data changes/sanitize)
+         "message"
+         (let [[assistant & duplicates] (get by-id (:assistant-event-id data))
+               source (:data assistant)
+               call (:call-id data)]
+           (if (and (= "tool" (get-in data [:message :role]))
+                    assistant (empty? duplicates) (< (:seq assistant) @fence)
+                    (= "assistant" (get-in source [:message :role]))
+                    (every? #(and (some? (get data %)) (= (get data %) (get source %)))
+                            [:session_id :run-id :step])
+                    (string? call) (= call (get-in data [:message :tool_call_id]))
+                    (= 1 (count (filter #(= call (:id %)) (get-in source [:message :tool_calls])))))
+             (assoc event :type "session/retired" :data {:assistant-event-id (:id assistant)})
+             event))
+         event))
+     events)))
 
 (defn- normalize-sequences [events]
   (mapv (fn [index item] (assoc item :seq (inc index)))
@@ -201,7 +228,7 @@
        (ensure-line-boundary! path))
      (let [{loaded-events :events loaded-diagnostics :diagnostics}
            (load-events path)
-           loaded-events (normalize-sequences loaded-events)
+           loaded-events (replay-events (normalize-sequences loaded-events))
            events (atom loaded-events)
            diagnostics (atom loaded-diagnostics)
            output (when path (FileOutputStream. (io/file path) true))
@@ -223,22 +250,27 @@
                      (doseq [listener (vals @listeners)]
                        (try (listener item) (catch Throwable _)))
                      item)
+           persist! (fn [item]
+                      (when path
+                        (try (append-json-line! output item fsync?)
+                             (catch Throwable cause
+                               ;; A failed force may still have written the line.
+                               (swap! diagnostics conj {:reason "Session write outcome uncertain"})
+                               (throw cause)))))
            append! (fn
                      ([type data]
                       (locking lock
                         (let [parent-id (:id (last @events))
                               item (event type (with-source data) parent-id
                                           (inc (count @events)))]
-                          (when path
-                            (append-json-line! output item fsync?))
+                          (persist! item)
                           (swap! events conj item)
                           (notify! item))))
                      ([type data parent-id]
                       (locking lock
                         (let [item (event type (with-source data) parent-id
                                           (inc (count @events)))]
-                          (when path
-                            (append-json-line! output item fsync?))
+                          (persist! item)
                           (swap! events conj item)
                           (notify! item)))))
            messages #(effective-messages @events)
@@ -377,6 +409,7 @@
                        ([event-id options]
                         (checkout-body! event-id options)))
            store {:append! append!
+                  :with-log-lock (fn [f] (locking lock (f)))
                   :durable? (boolean (and path fsync?))
                   :events (fn [] (vec @events))
                   :events-after (fn [cursor]
@@ -409,8 +442,9 @@
                            (append! "session/name" {:name name}))
                   :checkout! checkout!
                   :clear! (fn []
-                            (append! "session/clear" {})
-                            nil)}]
+                            (if-let [clear! (:clear! (kernel/service ctx :agent/session))]
+                              (clear!)
+                              (append! "session/clear" {})))}]
        (when-not (some #(= "session/start" (:type %)) loaded-events)
          (append! "session/start" (merge source {:session_id session-id})))
        (when provenance

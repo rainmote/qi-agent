@@ -1,7 +1,8 @@
 // Production browser -> real Web Host -> isolated Rust daemon -> offline Babashka worker.
 // No provider credentials, real model calls, or existing daemon/profile are used.
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { createServer } from "node:http";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
 import { copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
@@ -49,7 +50,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
     daemon = spawn(process.env.QI_AGENT_BIN || join(repository, "apps/tui-rs/target/debug/qi-agent"),
       ["daemon", "serve", "--repository-root", repository, "--config", join(preset, "agent.edn")], {
         cwd: root, stdio: ["ignore", "ignore", "pipe"], env: { ...process.env,
-          QI_AGENT_RUNTIME_DIR: environment.runtimeDirectory, QI_AGENT_STATE_DIR: environment.stateDirectory,
+          QI_AGENT_ATTACHMENT_DIR: environment.attachmentDirectory, QI_AGENT_RUNTIME_DIR: environment.runtimeDirectory, QI_AGENT_STATE_DIR: environment.stateDirectory,
           QI_AGENT_PROVIDER_SETTINGS_FILE: environment.providerSettingsPath },
       });
     daemon.stderr?.on("data", bytes => { diagnostics = (diagnostics + bytes.toString()).slice(-8_000); });
@@ -60,7 +61,8 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
     }, "Isolated daemon did not start");
     browser = await chromium.launch({ headless: true,
       ...(process.env.QI_AGENT_BROWSER_CHANNEL ? { channel: process.env.QI_AGENT_BROWSER_CHANNEL } : {}) });
-    page = await browser.newPage({ viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce" });
+    const context = await browser.newContext({ viewport: { width: 1440, height: 1000 }, reducedMotion: "reduce" });
+    page = await context.newPage();
     page.setDefaultTimeout(12_000);
     page.on("pageerror", error => errors.push(error.message));
     const calls: Array<{ path: string; body: any }> = [];
@@ -192,6 +194,17 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
         return boxes.length > 0 && boxes.every(box => box && box.height >= 44);
       }, "Approval buttons must reach the required 44px mobile hit target after resize");
       await p.setViewportSize({ width: 1440, height: 1000 });
+      // A second client can queue a follow-up while the browser is awaiting approval.
+      const upload = await p.request.post(`${origin}/api/workspaces/${session.workspaceId}/attachments`, {
+        data: { name: "queued.txt", mime: "text/plain", base64: "b2s=" },
+      });
+      const file = await upload.json();
+      assert.equal(file.ok, true, JSON.stringify(file));
+      const queued = await p.request.post(`${origin}/api/sessions/${session.id}/rpc`, {
+        data: { method: "turn.follow-up", commandId: "fixture-queued-restore",
+          params: { message: [{ type: "text", text: "待恢复的内容" }, file.result] } },
+      });
+      const admission = await queued.json(); assert.equal(admission.ok, true, JSON.stringify(admission));
       rejectStop = true;
       await approval.getByRole("button", { name: "停止运行", exact: true }).click();
       await approval.getByRole("alert").filter({ hasText: "Injected stop failure" }).waitFor();
@@ -211,6 +224,11 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       await reopen(project);
       await p.getByRole("button", { name: "发送消息", exact: true }).waitFor();
       assert.equal(await p.getByRole("dialog").count(), 0);
+      await p.getByRole("button", { name: "恢复到草稿" }).click();
+      await p.locator(".attachment-list").getByText("queued.txt").waitFor();
+      assert.equal(await input.inputValue(), "待恢复的内容");
+      assert.equal(submitCount(), 1);
+      await p.getByRole("button", { name: "移除 queued.txt" }).click();
       await input.fill("停止后继续对话"); await input.press("Enter");
       await p.locator(".timeline").getByText("Offline continuation complete.", { exact: true }).waitFor();
       assert.equal(submitCount(), 2);
@@ -428,6 +446,75 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       assert.equal(submitCount(), before, "file navigation cannot submit a turn or approval");
       await files.getByRole("button", { name: "关闭文件面板", exact: true }).click();
     });
+    await scenario("MCP import, explicit connection, tool selection, model approval and revocation", async () => {
+      const requests: string[] = [];
+      const listener = createServer(async (req, res) => {
+        let body = "";
+        for await (const chunk of req) body += chunk;
+        const { method, id, params } = JSON.parse(body);
+        requests.push(method === "tools/call" ? params.name : method);
+        const result = method === "server/discover"
+          ? { resultType: "complete", supportedVersions: ["2026-07-28"], capabilities: { tools: {} },
+              _meta: { "io.modelcontextprotocol/serverInfo": { name: "fixture", version: "1" } } }
+          : method === "tools/list" ? { tools: [{ name: "echo", inputSchema: { type: "object" } }] }
+          : { content: [{ type: "text", text: "isolated result" }] };
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+      });
+      listener.listen(0, "127.0.0.1");
+      await once(listener, "listening");
+      try {
+        const address = listener.address(); assert.ok(address && typeof address === "object");
+        const folder = join(root, "mcp"); await mkdir(folder);
+        const profile = (await readFile(join(repository, "test/fixtures/web-interaction-mock.edn"), "utf8"))
+          .replace("{:ns qi.plugins.runtime", "{:ns qi.plugins.mcp-client}\n  {:ns qi.plugins.runtime")
+          .replace('[{:message {:role "assistant"', '[{:message {:role "assistant" :content "Ready for import."} :finish-reason "stop"} {:message {:role "assistant"')
+          .replace(/:name "write"\s+:arguments ".*"/, ':name "mcp__local__echo" :arguments "{}"');
+        assert.ok(profile.includes('"mcp__local__echo"'));
+        await writeFile(join(preset, "agent.edn"), profile);
+        await p.locator(".new-session").click(); await add(folder);
+        await trustDialog.getByRole("button", { name: "信任并继续", exact: true }).click();
+        await trustDialog.waitFor({ state: "hidden" });
+        await input.fill("Start offline session"); await input.press("Enter");
+        await p.locator(".timeline").getByText("Ready for import.", { exact: true }).waitFor();
+        const panel = p.locator(".mcp-panel");
+        const button = (name: string) => panel.getByRole("button", { name, exact: true });
+        const approve = async () => {
+          const approval = p.getByRole("region", { name: "待确认操作", exact: true });
+          await approval.getByRole("button", { name: "Allow once", exact: true }).click();
+          await approval.waitFor({ state: "hidden" });
+        };
+        const open = async () => {
+          await p.locator('button[title="插件（打开会话后可用）"]').click();
+          await panel.locator("summary").click();
+        };
+        await open();
+        await panel.locator("textarea").fill(`[mcp_servers.local]\nurl = "http://127.0.0.1:${address.port}/mcp"`);
+        await button("预览配置").click();
+        assert.deepEqual(requests, []);
+        await button("确认替换配置").click(); await approve();
+        await button("连接").waitFor();
+        assert.deepEqual(requests, []);
+        await button("连接").click(); await approve();
+        await panel.getByRole("checkbox", { name: "mcp__local__echo" }).check();
+        await button("应用选择").click(); await approve();
+        await panel.getByText("已开放 1 / 1").waitFor();
+        assert.deepEqual(requests, ["server/discover", "tools/list"]);
+        await p.getByRole("button", { name: "关闭工作台" }).click();
+        await input.fill("Use the offline tool"); await input.press("Enter");
+        await p.getByRole("region", { name: "待确认操作" }).filter({ hasText: "mcp__local__echo" }).waitFor();
+        assert.equal(requests.length, 2);
+        await approve();
+        await p.locator(".timeline").getByText("Offline continuation complete.", { exact: true }).waitFor();
+        assert.deepEqual(requests, ["server/discover", "tools/list", "echo"]);
+        await open(); await button("撤销全部").click();
+        await panel.getByText("已开放 0 / 1").waitFor();
+        const session = await latestSession(folder);
+        const runtime = await rpc<{ tools: { name: string }[] }>(session.id, "runtime.status");
+        assert.ok(!runtime.tools.some(tool => tool.name.startsWith("mcp__")));
+        await p.getByRole("button", { name: "关闭工作台" }).click();
+      } finally { listener.close(); listener.closeAllConnections(); }
+    });
     await scenario("model continuation preserves history and completed tool effects across refresh", async () => {
       const continuationProject = join(root, "continuation");
       await mkdir(continuationProject);
@@ -469,6 +556,203 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       assert.equal(await input.inputValue(), "Unsent draft stays here");
       assert.equal(await p.getByRole("button", { name: "继续生成", exact: true }).count(), 0);
       if (artifacts) await p.screenshot({ path: join(artifacts, "harness-real-continuation.png") });
+    });
+    let accepted!: { session: string; run: unknown; queue: unknown };
+    await scenario("two tabs resend one discarded attachment and reconcile the lost acceptance", async () => {
+      await reopen(project);
+      const session = await latestSession(project);
+      const before = await rpc<SessionSnapshot>(session.id, "session.snapshot");
+      const original = before.events.find(e => e.type === "queue/discarded")!;
+      assert.ok(original);
+      assert.equal(before.events.some(e => e.data.resend), false, "editing a restored draft is ordinary input");
+      const second = await p.context().newPage();
+      second.setDefaultTimeout(12_000);
+      const responses: any[] = [];
+      let release!: () => void, sent = 0;
+      const both = new Promise<void>(resolve => { release = resolve; });
+      try {
+        await second.goto(p.url());
+        await second.getByRole("combobox", { name: "工作区", exact: true }).selectOption(session.workspaceId);
+        await second.locator(".session-link").first().click();
+        for (const tab of [p, second]) {
+          await tab.route("**/rpc", async route => {
+            const body = route.request().postDataJSON();
+            if (!body.params?.resend) return route.fallback();
+            assert.deepEqual(body.params.message, original.data.message);
+            if (++sent === 2) release();
+            await both;
+            const response = await route.fetch();
+            const result = await response.json();
+            responses.push(result);
+            if (result.ok) await route.abort("failed");
+            else await route.fulfill({ response });
+          });
+          tab.once("dialog", dialog => dialog.accept());
+        }
+        await input.fill("draft stays separate");
+        await Promise.all([p, second].map(tab => tab.getByRole("button", { name: "原样重送" }).click()));
+        await until(async () => responses.length === 2, "Both resend requests should settle");
+        assert.equal(responses.filter(r => r.ok).length, 1, JSON.stringify(responses));
+        assert.equal(await input.inputValue(), "draft stays separate");
+        const lost = await p.evaluate(id => !!sessionStorage.getItem("qi-agent.pending-operation:" + id), session.id) ? p : second;
+        await lost.reload();
+        await lost.getByRole("combobox", { name: "工作区", exact: true }).selectOption(session.workspaceId);
+        await lost.locator(".session-link").first().click();
+        const check = lost.getByRole("button", { name: "核对结果", exact: true });
+        await check.click();
+        await check.waitFor({ state: "hidden" });
+        await lost.getByText(/重送已接纳/).waitFor();
+        assert.equal(await lost.getByRole("button", { name: "原样重送" }).count(), 0);
+        assert.equal(sent, 2);
+        const after = await rpc<SessionSnapshot>(session.id, "session.snapshot");
+        const extra = after.events.slice(before.events.length);
+        const starts = extra.filter(e => e.type === "agent/run/start");
+        assert.equal(starts.length, 1);
+        accepted = { session: session.id, run: starts[0].data["run-id"], queue: original.data.id };
+        assert.equal((starts[0].data.resend as any).queue_id, original.data.id);
+        assert.equal(starts[0].data["run-id"], responses.find(r => r.ok).result["run-id"]);
+        assert.deepEqual(extra.filter(e => e.type === "message" && (e.data.message as any).role === "user")
+          .map(e => (e.data.message as any).content), [original.data.message]);
+      } finally { release(); await second.close(); }
+    });
+    await scenario("another tab clears before reconciliation, both tabs send independent new messages", async () => {
+      const folder = join(root, "retired-resend");
+      await mkdir(folder);
+      const profile = (await readFile(join(repository, "test/fixtures/web-interaction-mock.edn"), "utf8"))
+        .replace(':content "Offline follow-up complete."}', ':content "First new reply."} :finish-reason "stop"} {:message {:role "assistant" :content "Second new reply."}');
+      await writeFile(join(preset, "agent.edn"), profile);
+      await p.locator(".new-session").click();
+      await add(folder);
+      await trustDialog.getByRole("button", { name: "信任并继续", exact: true }).click();
+      await trustDialog.waitFor({ state: "hidden" });
+      await input.fill("Prepare old run"); await input.press("Enter");
+      const approval = p.getByRole("region", { name: "待确认操作", exact: true });
+      await approval.waitFor();
+      const session = await latestSession(folder);
+      const queue = await p.request.post(`${origin}/api/sessions/${session.id}/rpc`, {
+        data: { method: "turn.follow-up", commandId: "queued-before-clear", params: { message: "old question" } },
+      });
+      assert.equal((await queue.json()).ok, true);
+      await approval.getByRole("button", { name: "停止运行", exact: true }).click();
+      const second = await p.context().newPage();
+      second.setDefaultTimeout(12_000);
+      const tabs = [p, second];
+      const responses: { ok: boolean; tab: Page; run?: string }[] = [];
+      let release!: () => void, sent = 0;
+      const both = new Promise<void>(resolve => { release = resolve; });
+      const open = async (tab: Page) => {
+        await tab.goto(origin);
+        await tab.getByRole("combobox", { name: "工作区", exact: true }).selectOption(session.workspaceId);
+        await tab.locator(".session-link").first().click();
+      };
+      try {
+        await open(second);
+        for (const tab of tabs) {
+          await tab.route("**/rpc", async route => {
+            const body = route.request().postDataJSON();
+            if (!body.params?.resend) return route.fallback();
+            assert.equal(body.params.message, "old question");
+            if (++sent === 2) release();
+            await both;
+            const response = await route.fetch();
+            const result = await response.json();
+            responses.push({ ok: result.ok, tab, run: result.result?.["run-id"] });
+            if (result.ok) await route.abort("failed");
+            else await route.fulfill({ response });
+          });
+          tab.once("dialog", dialog => dialog.accept());
+        }
+        await Promise.all(tabs.map(tab => tab.getByRole("button", { name: "原样重送" }).click()));
+        await until(async () => responses.length === 2, "Both requests must settle");
+        assert.equal(responses.filter(r => r.ok).length, 1);
+        const { tab: lost, run } = responses.find(r => r.ok)!;
+        const peer = tabs.find(tab => tab !== lost)!;
+        await lost.getByRole("button", { name: "核对结果", exact: true }).waitFor();
+        const editor = (tab: Page) => tab.locator(".composer-editor textarea");
+        await editor(lost).fill("must remain blocked");
+        assert.equal(await lost.locator(".send-button").first().isDisabled(), true);
+        const key = "qi-agent.pending-operation:" + session.id;
+        assert.ok(await lost.evaluate(k => sessionStorage.getItem(k), key));
+        await lost.goto("about:blank"); // No SSE client while the peer clears.
+        assert.equal((await rpc<SessionSnapshot>(session.id, "session.snapshot")).events
+          .filter(e => e.type === "agent/run/start" && e.data.resend).length, 1);
+        await rpc(session.id, "session.clear");
+        await open(lost);
+        await lost.locator(".retired-resends summary").click();
+        assert.ok((await lost.locator(".retired-resends").innerText()).includes(String(run)));
+        assert.equal(await lost.evaluate(k => sessionStorage.getItem(k), key), null);
+        await lost.reload();
+        await lost.locator(".retired-resends").waitFor();
+        for (const [i, tab] of [lost, peer].entries()) {
+          await editor(tab).fill("new question " + i);
+          await tab.getByRole("button", { name: "发送消息", exact: true }).click();
+          await tab.locator(".timeline").getByText(i ? "Second new reply." : "First new reply.", { exact: true }).waitFor();
+        }
+        const { events } = await rpc<SessionSnapshot>(session.id, "session.snapshot");
+        assert.equal(sent, 2);
+        assert.equal(events.filter(e => e.type === "agent/run/start" && e.data.resend).length, 1);
+        const next = events.slice(events.findIndex(e => e.type === "session/clear") + 1);
+        assert.equal(next.filter(e => e.type === "agent/run/start").length, 2);
+        assert.deepEqual(next.filter(e => (e.data.message as any)?.role === "user").map(e => (e.data.message as any).content),
+          ["new question 0", "new question 1"]);
+      } finally { release(); await second.close(); }
+    });
+    await scenario("live background jobs and pinned Git patches use the trusted session", async () => {
+      const repo = join(root, "review");
+      await mkdir(repo);
+      const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Fixture", "-c", "user.email=test@example.invalid", ...args],
+        { cwd: repo, env: { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: "1" } });
+      git("init", "-q");
+      for (const text of ["first", "second"]) {
+        await writeFile(join(repo, "review.txt"), text + "\n");
+        git("add", "review.txt"); git("commit", "-qm", text);
+      }
+      const args = JSON.stringify({ command: "sleep 1; printf PRIVATE", description: "检查后台结果", run_in_background: true });
+      const profile = (await readFile(join(repository, "test/fixtures/web-interaction-mock.edn"), "utf8"))
+        // This temporary mock profile runs only the fixed sleep/printf fixture after approval.
+        .replace('qi.plugins.execution-world :config {:root "."}', 'qi.plugins.execution-world :config {:root "." :sandbox :none}')
+        .replace("{:ns qi.plugins.tools}", "{:ns qi.plugins.jobs} {:ns qi.plugins.tools}")
+        .replaceAll('"write"', '"bash"')
+        .replace(/:arguments "[^\n]+?"}}\]/, () => ':arguments ' + JSON.stringify(args) + '}}]');
+      assert.ok(profile.includes("run_in_background"));
+      await writeFile(join(preset, "agent.edn"), profile);
+      await p.locator(".new-session").click();
+      await add(repo);
+      await trustDialog.getByRole("button", { name: "信任并继续", exact: true }).click();
+      await trustDialog.waitFor({ state: "hidden" });
+      await input.fill("Run the offline background fixture."); await input.press("Enter");
+      await p.getByRole("button", { name: "Allow once", exact: true }).click();
+      await p.getByRole("button", { name: "会话信息", exact: true }).click();
+      const panel = p.getByRole("region", { name: "后台作业" });
+      await panel.getByText("检查后台结果").waitFor();
+      await panel.getByText("已完成").waitFor();
+      assert.doesNotMatch(await panel.innerText(), /PRIVATE/);
+      const snapshot = await rpc<SessionSnapshot>((await latestSession(repo)).id, "session.snapshot");
+      assert.equal(snapshot.background_jobs?.[0].status, "completed");
+      assert.equal(snapshot.background_jobs?.[0]["source-call-id"], "e2e-write");
+      assert.doesNotMatch(JSON.stringify(snapshot.background_jobs), /PRIVATE/);
+      await p.getByRole("button", { name: "关闭详情" }).click();
+      await p.keyboard.press("Alt+Shift+KeyF");
+      await p.getByRole("button", { name: "提交对比" }).click();
+      await p.locator(".git-file").click();
+      assert.match(await p.locator(".git-review pre").innerText(), /-first\n\+second/);
+    });
+    await scenario("lost two-tab acceptance survives two isolated daemon restarts", async () => {
+      await browser!.close();
+      page = undefined;
+      await copyFile(join(repository, "test/fixtures/web-interaction-mock.edn"), join(preset, "agent.edn"));
+      for (let attempt = 0; attempt < 2; attempt++) {
+        await host!.close();
+        if (!attempt) await until(async () => daemon!.exitCode !== null, "Original daemon did not exit");
+        host = await startWebHost({ codexAuthFile: join(root, "fixture-only-missing-codex-auth.json"),
+          port: 0, workspace: initial, stateDirectory: join(root, "web") });
+        const { worker } = await host.sessions.open(accepted.session);
+        const snapshot = await worker.call("session.snapshot") as SessionSnapshot;
+        const records = snapshot.events.filter(e => (e.data.resend as { queue_id?: string })?.queue_id === accepted.queue);
+        assert.deepEqual(records.map(e => [e.type, e.data["run-id"]]),
+          [["queue/resend-pending", accepted.run], ["agent/run/start", accepted.run]]);
+        assert.equal(snapshot.events.filter(e => e.type === "agent/run/start").at(-1)?.data["run-id"], accepted.run);
+      }
     });
     assert.deepEqual(errors, []);
     console.log(JSON.stringify({ realWebE2E: "passed", externalModelCalls: 0, assertions: "browser + runtime snapshot + persisted trust + actual filesystem" }));

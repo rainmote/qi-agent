@@ -287,3 +287,18 @@ child results, run identities, and workflow propagation.
 source coverage, failed fragments, unfit requests, model selection, middleware,
 and shared UI budgets. Existing recovery tests cover stale summaries,
 cancellation, tool batch integrity, and late child watchers.
+
+## Confirmed resend of discarded follow-ups
+
+Web uses the ordinary daemon-controlled `turn.submit` path, including workspace lease, quotas, attachment validation and turn snapshots.
+The optional top-level `resend` object requires `{session_id, generation, queue_id, confirmed: true}`. Generation is the last
+`session/clear` or `session/fork` event ID, or `initial`. The original message must match both durable queue facts exactly.
+No run options are accepted with resend. Editing a restored draft produces an ordinary submission without this object.
+
+The worker requires an idle, trusted session with a clean, fsync-enabled single-writer log. Under the admission and log locks it
+reserves the key with `queue/resend-pending` and appends `agent/run/start` before acknowledging. Both carry the same
+`run-id` and `resend` identity including the daemon request_id. The first write fences duplicate commands even after restart.
+A failed write invalidates further resend on that store. An unmatched reservation requires review and is never resumed.
+After a lost reply the browser reads `session.snapshot` and checks both events, including run and request IDs.
+Missing or conflicting evidence cannot unlock retry. The receipt proves admission only. A process exit after start can leave
+an uncertain run with no user message or provider request. No automatic replay occurs.

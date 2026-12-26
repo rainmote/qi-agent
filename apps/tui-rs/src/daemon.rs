@@ -2168,13 +2168,21 @@ impl Runtime {
             .insert(agent_id.clone(), agent);
 
         let mut spawned_pid = None;
+        let include_snapshot =
+            parameters.get("include_snapshot").and_then(Value::as_bool) != Some(false);
         let startup = (|| -> Result<_> {
             spawned_pid = Some(spawn_worker_proxy(&descriptor_path)?);
             let connected_descriptor = wait_for_worker(&descriptor_path, Duration::from_secs(20))?;
             let worker = connect_worker(connected_descriptor.clone(), self.database.clone())?;
             self.database
                 .upsert_worker(&connected_descriptor, &descriptor_path)?;
-            let snapshot = worker.call("session.snapshot", json!({}), WORKER_RPC_TIMEOUT)?;
+            // The Web Host subscribes before its negotiated attach snapshot.
+            // Session summary already supplies identity and activity at creation.
+            let snapshot = if include_snapshot {
+                worker.call("session.snapshot", json!({}), WORKER_RPC_TIMEOUT)?
+            } else {
+                Value::Null
+            };
             let summary = worker.call("session.summary", json!({}), WORKER_RPC_TIMEOUT)?;
             Ok((connected_descriptor, worker, snapshot, summary))
         })();
@@ -2221,7 +2229,7 @@ impl Runtime {
         // after a crash, neither of which may run under this lock.
         drop(_residency);
         let mut result = json!({"agent": self.public_agent(&agent_id)?});
-        if parameters.get("include_snapshot").and_then(Value::as_bool) != Some(false) {
+        if include_snapshot {
             result["snapshot"] = decorate_snapshot(
                 &connected_descriptor,
                 worker.generation.load(Ordering::SeqCst),
@@ -2760,6 +2768,7 @@ impl Runtime {
         attachment_id: &str,
         sender: SyncSender<Value>,
         cursor: Option<(u64, u64)>,
+        snapshot_params: Value,
     ) -> Result<Value> {
         let worker = self.worker_for_agent(agent_id)?;
         let root_agent_id = self.root_agent_id_for(agent_id)?;
@@ -2787,11 +2796,11 @@ impl Runtime {
             let sequence =
                 worker.attach_at_sequence(attachment_id.to_owned(), agent_id.to_owned(), sender);
             let snapshot = if root_agent_id == agent_id {
-                worker.call_inner("session.snapshot", json!({}), WORKER_RPC_TIMEOUT)
+                worker.call_inner("session.snapshot", snapshot_params, WORKER_RPC_TIMEOUT)
             } else {
                 worker.call_inner(
                     "subagent.invoke",
-                    json!({"agent_id": agent_id, "method": "session.snapshot", "params": {}}),
+                    json!({"agent_id": agent_id, "method": "session.snapshot", "params": snapshot_params}),
                     WORKER_RPC_TIMEOUT,
                 )
             };
@@ -3963,6 +3972,21 @@ fn handle_client(runtime: Arc<Runtime>, stream: UnixStream) -> Result<()> {
             None
         };
         match journal {
+            Some(JournalEntry::Completed(_))
+                if command.method == "turn.submit" && command.params.get("resend").is_some() =>
+            {
+                // The command journal outlives session.clear. Only the current
+                // generation's reservation and run can confirm this resend.
+                write_value(
+                    &writer,
+                    &wire::error_response(
+                        &command.request_id,
+                        "resend already claimed; check the current session history",
+                        json!({"status": "uncertain"}),
+                    ),
+                )?;
+                continue;
+            }
             Some(JournalEntry::Completed(result)) => {
                 write_command_response(&writer, &command.request_id, result.clone())?;
                 if command.method == "daemon.shutdown" {
@@ -4133,6 +4157,10 @@ fn dispatch(
                 attachment_id,
                 event_tx,
                 cursor,
+                match command.params.get("history_limit") {
+                    Some(limit) => json!({"limit": limit}),
+                    None => json!({}),
+                },
             )?;
             attached_workers.insert(agent_id.to_owned(), runtime.worker_for_agent(agent_id)?);
             Ok(result)

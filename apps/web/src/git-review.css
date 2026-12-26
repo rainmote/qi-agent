@@ -1,0 +1,15 @@
+.workspace-tabs { flex-wrap: wrap; }
+.git-review { font-size: 13px; overflow-wrap: anywhere; }
+.git-review > label { display: grid; gap: 5px; margin: 8px 0 14px; color: var(--text-2); }
+.git-review select, .git-review input:not([type=checkbox]) {
+  width: 100%; min-width: 0; min-height: 40px; box-sizing: border-box;
+  padding: 6px 8px; border: 1px solid var(--border-2); border-radius: var(--radius-sm);
+  background: var(--input); color: var(--text);
+}
+.git-review input:not([type=checkbox]) { font: 12px ui-monospace, monospace; }
+.git-review .git-file { width: 100%; text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.git-file code { color: var(--accent); margin-right: 6px; }
+.git-pages, .git-review .workspace-diff label { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.git-pages { justify-content: space-between; }
+.git-review .workspace-diff label { cursor: pointer; }
+.git-review input:focus-visible, .git-review select:focus-visible { outline: 2px solid var(--accent); }

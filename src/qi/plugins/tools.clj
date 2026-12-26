@@ -220,12 +220,15 @@
       :cwd ((:resolve! world) (or cwd "."))
       :command command})
    :execute
-   (fn [{:keys [command cwd timeout_ms run_in_background]} execution]
+   (fn [{:keys [command cwd timeout_ms run_in_background description]} execution]
      (if run_in_background
-       (let [jobs (or (kernel/service ctx :execution/jobs)
+       (let [summary (when (and (string? description) (not (str/blank? description))
+                                (not= (str/trim description) (str/trim command)))
+                       (subs description 0 (min 512 (count description))))
+             jobs (or (kernel/service ctx :execution/jobs)
                       (throw (ex-info "Background jobs require the jobs plugin" {})))]
          ((:start! jobs) {:command command :cwd (or cwd ".")
-                         :timeout-ms timeout_ms} execution))
+                         :timeout-ms timeout_ms} (assoc execution :description summary)))
        ((:spawn! world)
         {:command command
          :cwd (or cwd ".")

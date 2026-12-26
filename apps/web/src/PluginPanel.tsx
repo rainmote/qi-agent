@@ -1,3 +1,4 @@
+import { McpPanel } from "./McpPanel";
 import { uiText as t } from "./i18n";
 import { useEffect, useState } from "react";
 import { PluginSlots, type PluginSlot } from "./PluginSlots";
@@ -59,6 +60,7 @@ export function PluginPanel({ rpc, readOnly = false }: { rpc: PluginRpc; readOnl
     {readOnly && <p role="status">{t("当前为观察模式，插件管理仅可查看。")}</p>}
     {error && <p role="alert" className="form-error">{error}</p>}
     {notice && <p role="status">{notice}</p>}
+    <McpPanel rpc={rpc} readOnly={readOnly} />
     <form onSubmit={(event) => { event.preventDefault(); void mutate({ action: "install", source: source.trim(),
       ...(sha256 ? { sha256 } : {}), ...(git ? { commit, path } : {}) }); }}
       className="management-form plugin-install-form">

@@ -9,6 +9,7 @@ export function ComputerUsePanel({ status, onCommand, onRefresh }: {
   onCommand?: (command: ComputerCommand) => Promise<void>;
   onRefresh?: () => Promise<void>;
 }) {
+  const panel = useRef<HTMLElement>(null);
   const lock = useRef(false), mounted = useRef(true);
   const [pending, setPending] = useState(false), [error, setError] = useState<string | null>(null);
   const [inspected, setInspected] = useState(false);
@@ -16,7 +17,10 @@ export function ComputerUsePanel({ status, onCommand, onRefresh }: {
   useEffect(() => { setInspected(false); }, [status?.uncertain, status?.connected]);
   const run = async (action: () => Promise<void>) => {
     if (lock.current) return;
-    lock.current = true; setPending(true); setError(null);
+    lock.current = true;
+    // Disabling the focused action would send Escape to the document body.
+    panel.current?.focus({ preventScroll: true });
+    setPending(true); setError(null);
     try { await action(); }
     catch (cause) { if (mounted.current) setError(cause instanceof Error ? cause.message : t("操作失败")); }
     finally { lock.current = false; if (mounted.current) setPending(false); }
@@ -27,7 +31,7 @@ export function ComputerUsePanel({ status, onCommand, onRefresh }: {
   };
   const uncertain = Boolean(status?.uncertain);
   const canConnect = status?.enabled && status.trusted && status["local-desktop"] && status["image-model"];
-  return <section className="computer-use-panel" aria-label={t("电脑操作")} aria-busy={pending}>
+  return <section ref={panel} tabIndex={-1} className="computer-use-panel" aria-label={t("电脑操作")} aria-busy={pending}>
     <h4>{t("电脑操作")}</h4>
     <p role="status">{status ? `${status["configured-provider"]} · ${t(labels[status.state] || "状态未知")}` : t("当前会话未加载电脑操作插件")}</p>
     {status && <>

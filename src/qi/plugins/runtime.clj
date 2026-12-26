@@ -3,8 +3,10 @@
   (:require [qi.attachments :as attachments]
             [qi.cancellation :as cancellation]
             [qi.generation :as generation]
+            [qi.instruction-changes :as instructions]
             [qi.env :as env]
             [qi.kernel :as kernel]
+            [qi.resend :as resend]
             [qi.run-outcome :as outcome]
             [qi.run-progress :as run-progress]
             [qi.session-preferences :as preferences]
@@ -39,7 +41,7 @@
     (throw (ex-info "Unknown system prompt template"
                     {:template system-prompt-template}))))
 
-(defn- system-prompt [ctx config]
+(defn- prompt-sections [ctx config tool-names]
   (let [resources (kernel/service ctx :resources/catalog)
         snapshot (when resources
                    ((or (:prompt-snapshot resources) (:snapshot resources))))
@@ -47,18 +49,21 @@
                    (get-in snapshot [:system-prompt :content]))
         append-prompt (or (nonblank-string (:append-system-prompt config))
                           (get-in snapshot [:append-system-prompt :content]))]
-    (system/assemble
+    (system/sections
      {:base-prompt (base-system-prompt config)
       :custom-prompt custom
       :append-prompt append-prompt
       :contexts (:contexts snapshot)
       :skills (or (:model-skills snapshot) (:skills snapshot))
-      :tool-names (when resources (mapv :name (kernel/tools ctx)))
+      :tool-names (when resources tool-names)
       :workspace (:workspace snapshot)
       :local-date (when resources (str (java.time.LocalDate/now)))
       :response-detail (preferences/selected-detail
                         ((:events (kernel/require-service ctx :session/store))))
       :project-trusted (:project-trusted snapshot)})))
+
+(defn- system-prompt [ctx config]
+  (system/render (prompt-sections ctx config (mapv :name (kernel/tools ctx)))))
 
 (defn- blank-content? [content]
   (or (nil? content)
@@ -556,13 +561,20 @@
         (Thread/sleep slice)
         (recur (- remaining slice))))))
 
-(defn- generate-with-recovery! [ctx config request cancel-token state listeners]
+(defn- generate-with-recovery! [ctx config request cancel-token state listeners step previous]
   (let [context (kernel/service ctx :context/manager)
         max-retries (or (:max-retries config) 2)
         retry-delay-ms (or (:retry-delay-ms config) 250)]
     (loop [attempt 0 overflow-retried? false request request]
       (cancellation/throw-if-cancelled! cancel-token)
-      (let [prepared (if context ((:prepare! context) request) request)]
+      ;; The registration set may change while waiting for a retry or compaction.
+      (let [tools (kernel/tool-schemas ctx)
+            parts (prompt-sections ctx config (mapv #(get-in % [:function :name]) tools))
+            request (assoc request :tools tools :system-prompt (system/render parts))
+            _ (when (and (= step 1) (zero? attempt))
+                (record! ctx "context/snapshot"
+                         {:step step :content (:system-prompt request) :changes-version 1}))
+            prepared (if context ((:prepare! context) request) request)]
         (set-phase! ctx state listeners :model {:attempt attempt})
         (let [outcome (try
                         {:response (kernel/waterfall
@@ -574,6 +586,13 @@
                                           (let [budget ((:budget! context) checked)]
                                             (record! ctx "context/budget" (assoc budget :run-id (:run-id @state)))
                                             (set-phase! ctx state listeners :model {:request-budget budget})))
+                                        ;; Request middleware can restrict the provider-visible tools.
+                                        (let [current (instructions/fingerprint parts (:tools checked))]
+                                          (when (or (not= step (:step @previous))
+                                                    (not= current (:fingerprint @previous)))
+                                            (record! ctx "context/changes"
+                                                     (instructions/changes step (:fingerprint @previous) current))
+                                            (vreset! previous {:step step :fingerprint current})))
                                         (generation/generate! ctx checked
                                                               {:purpose :main :attempt attempt
                                                                :run-id (:run-id @state)}))))}
@@ -645,7 +664,8 @@
       (record-message! ctx {:role "user" :content prompt})
       (publish! ctx listeners :agent.message/start {:role "user" :content prompt})))
   (let [max-steps (or (:max-steps options) (:max-steps config) 256)
-        tool-progress (atom nil)]
+        tool-progress (atom nil)
+        previous (volatile! nil)]
     (loop [step 1 usage {}]
       (cancellation/throw-if-cancelled! cancel-token)
       (when (> step max-steps)
@@ -657,18 +677,12 @@
         (reset! tool-progress nil))
       (record! ctx "step/start" {:step step})
       (publish! ctx listeners :agent.turn/start {:step step})
-      (let [current-system-prompt (system-prompt ctx config)
-            _ (when (= step 1)
-                (record! ctx "context/snapshot"
-                         {:step step :content current-system-prompt}))
-            request {:system-prompt current-system-prompt
-                     :messages (messages ctx)
-                     :tools (kernel/tool-schemas ctx)
+      (let [request {:messages (messages ctx)
                      :cancel-token cancel-token
                      :options (:model-options options)}
             response (try
                        (generate-with-recovery!
-                        ctx config request cancel-token state listeners)
+                        ctx config request cancel-token state listeners step previous)
                        (catch Throwable error
                          ;; Some providers report an ordinary HTTP/transport
                          ;; error after their request has already been aborted.
@@ -755,12 +769,13 @@
                :messages (messages ctx)}))))))))
 
 (defn- run-agent!
-  [ctx config active admission-lock prompt options queue state listeners]
+  [ctx config active admission-lock prompt options queue state listeners admission]
   (let [token (or (:cancel-token options) (cancellation/create-token))
         run-id (str (random-uuid))
         budget (generation/run-budget run-id config)
         root-run-id (:root-run-id budget)
         progress (atom {:steps 0 :usage {}})
+        settled (promise)
         ended? (atom false)
         end! (fn [result]
                (if (compare-and-set! ended? false true)
@@ -790,14 +805,24 @@
                          (contains? #{"provider-error" "output-limit"} (some-> (:reason latest) name)))
             (throw (ex-info "This run cannot be continued; refresh its outcome"
                             {:code :continuation-unavailable :retryable false})))))
-      (when-not (compare-and-set! active nil {:token token :run-id run-id
+      (when-not (compare-and-set! active nil {:token token :run-id run-id :settled settled
                                               :accepting-queue? true})
-        (throw (ex-info "An agent run is already active" {}))))
+        (throw (ex-info "An agent run is already active" {})))
+      (when admission
+        (try
+          (resend/admit! ctx prompt (:identity admission)
+                         {:run-id run-id :root-run-id root-run-id} record!)
+          (catch Throwable cause
+            (reset! active nil)
+            (throw cause)))))
     (set-phase! ctx state listeners :model {:run-id run-id :attempt 0
                                            :last-result nil :last-error nil :request-budget nil})
     (try
-      (record! ctx "agent/run/start" {:run-id run-id :root-run-id root-run-id})
+      (if admission
+        (deliver (:receipt admission) {:run-id run-id})
+        (record! ctx "agent/run/start" {:run-id run-id :root-run-id root-run-id}))
       (generation/record-tree-run! ctx run-id root-run-id :started)
+      (cancellation/throw-if-cancelled! token)
       (let [result (outcome/normalize
                     (assoc (binding [generation/*run* budget]
                              (run-agent-body! ctx config active admission-lock prompt
@@ -826,7 +851,25 @@
             (throw error))))
       (finally
         (locking admission-lock
-          (reset! active nil))))))
+          (reset! active nil)
+          (deliver settled true))))))
+
+(defn- clear-session! [ctx active admission-lock]
+  ;; Cancellation callbacks and run cleanup must be able to acquire both locks.
+  ;; A timeout or another admission leaves the generation unchanged.
+  (let [store (kernel/require-service ctx :session/store)
+        [{:keys [token settled]} cursor] (locking admission-lock [@active (count ((:events store)))])
+        busy! #(throw (ex-info "Session still active; clear was not applied"
+                               {:code :session-busy :retryable false}))]
+    (when token
+      (cancellation/cancel! token)
+      (when-not (deref settled 15000 false) (busy!)))
+    (locking admission-lock
+      (when (or @active
+                (some #(contains? #{"agent/run/start" "session/clear" "session/fork"} (:type %))
+                      (subvec ((:events store)) cursor)))
+        (busy!))
+      ((:append! store) "session/clear" {}))))
 
 (defn- enqueue! [ctx active admission-lock queue listeners kind message]
   (when (blank-content? message)
@@ -903,28 +946,39 @@
            run (fn
                  ([prompt] (kernel/with-plugin-call
                              ctx #(run-agent! ctx config active admission-lock prompt
-                                              {} queue state listeners)))
+                                              {} queue state listeners nil)))
                  ([prompt options]
                   (kernel/with-plugin-call
                     ctx #(run-agent! ctx config active admission-lock prompt options
-                                     queue state listeners))))
+                                     queue state listeners nil))))
            abort! (fn []
                     (when-let [{:keys [token]} @active]
                       (cancellation/cancel! token)))
-           submit! (fn [message options]
+           submit! (fn [message options identity]
                      (let [result (promise)
+                           receipt (when identity (promise))
                            task (future
                                   (try
                                     (deliver result {:ok true
-                                                     :value (run message options)})
+                                                     :value (if receipt
+                                                              (kernel/with-plugin-call
+                                                               ctx #(run-agent! ctx config active admission-lock message
+                                                                                options queue state listeners
+                                                                                {:identity identity :receipt receipt}))
+                                                              (run message options))})
                                     (catch Throwable error
+                                      (when receipt (deliver receipt {:error error}))
                                       (deliver result {:ok false
                                                        :error error}))))]
-                       {:task task :result result}))
+                       (let [{:keys [error run-id]} (when receipt @receipt)]
+                         (when error (throw error))
+                         {:task task :result result :run-id run-id})))
            session
            {:submit! (fn
-                       ([message] (submit! message {}))
-                       ([message options] (submit! message options)))
+                       ([message] (submit! message {} nil))
+                       ([message options] (submit! message options nil)))
+            :clear! #(clear-session! ctx active admission-lock)
+            :resend! #(submit! %1 {} %2)
             :steer! #(enqueue! ctx active admission-lock queue listeners
                                :steer %)
             :follow-up! #(enqueue! ctx active admission-lock queue listeners

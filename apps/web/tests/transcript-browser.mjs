@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { transcriptSpecs } from './ui-cases.mjs';
+import { recoveryEvents, checkRecovery } from './recovery-browser.mjs';
 import { transcript, progress, answer, commandSummaries, summaryOutput } from './fixtures/transcript.mjs';
 
 const output = resolve(process.env.QI_AGENT_BROWSER_ARTIFACTS);
@@ -69,16 +70,169 @@ try {
         else localStorage.removeItem('qi-agent.transcript-view');
       }, row.mode);
       const active = row.kind === 'default' || row.kind === 'focus' || row.live === true;
-      const events = transcript({ active, summaries: row.kind === 'summary', failure: row.kind === 'failure', extraCalls: row.kind === 'scroll' ? 24 : 0 });
+      const events = recoveryEvents(row.kind, module.workspaceId) ?? transcript({ active, summaries: row.kind === 'summary', failure: row.kind === 'failure', extraCalls: row.kind === 'scroll' ? 24 : 0 });
       controls.snapshotOverride = { ...snapshot('A', 0), events, cursor: { generation: 1, sequence: events.length },
         state: { phase: active ? 'tool' : 'idle', revision: 2 } };
+      if (row.kind === 'paged-recovery') {
+        const data = { id: 'q', kind: 'follow-up', message: 'draft from earlier run' };
+        const job = { 'job-id': 'job-123456', description: 'Build', 'session-id': 'A' };
+        const history = { generation: 1, origin: { id: 'clear', seq: 1 }, head: 4, before: 4, more: true,
+          runs: [], calls: [], queues: [{ event_id: 'add', seq: 3, id: 'q', state: 'pending' }],
+          jobs: [{ ...job, event_id: 'job', seq: 2 }], totals: { turns: 0, calls: 0, steps: 0, durationMs: 0 } };
+        controls.snapshotOverride = { ...snapshot('A', 0), history, state: { phase: 'idle' },
+          events: [{ id: 'discard', seq: 4, type: 'queue/discarded', data }] };
+        controls.historyPage = { ...snapshot('A', 0), events: [
+          { id: 'clear', seq: 1, type: 'session/clear', data: {} },
+          { id: 'job', seq: 2, type: 'job/started', data: job },
+          { id: 'add', seq: 3, type: 'queue/added', data }],
+          history: { ...history, before: 1, more: false, jobs: [], queues: [] } };
+      }
+      if (['resend', 'paged-recovery'].includes(row.kind)) {
+        controls.snapshotOverride.trust = { configured: true, decision: 'allow', 'explicit?': true };
+        controls.trustStates = { A: controls.snapshotOverride.trust };
+      }
+      if (row.kind === 'instructions') {
+        controls.snapshotOverride = { ...snapshot('A', 0), events: [
+          { id: 'old', seq: 1, type: 'context/snapshot', data: { content: 'Initial rules' } },
+          { id: 'first', seq: 2, type: 'context/changes', data: { step: 1, added: ['optional'], changed: ['append'],
+            versions: { append: 'a'.repeat(24) } } },
+        ] };
+      }
+      if (row.kind === 'history') {
+        const full = snapshot('A', 10000);
+        full.events.forEach(event => { event.data.message.content = 'x'.repeat(180); });
+        const pageAt = end => ({ ...full, events: full.events.slice(end - 200, end), history: {
+          generation: 0, head: 10000, before: end - 199, more: true, runs: [], calls: [], queues: [], jobs: [],
+          totals: { turns: (end - 200) / 2, calls: 0, steps: 0, durationMs: 0 },
+        } });
+        controls.snapshotOverride = full;
+        await page.goto(base);
+        await page.locator('[data-row-id="A-9999"]').waitFor();
+        row.metrics = { fullMs: await page.evaluate(() => performance.now()), fullBytes: Buffer.byteLength(JSON.stringify(full)) };
+        controls.historyPage = pageAt(9800);
+        controls.snapshotOverride = pageAt(10000);
+        row.metrics.pagedBytes = Buffer.byteLength(JSON.stringify(controls.snapshotOverride));
+      }
       await page.goto(base);
+      const firstScreen = row.kind === 'history' ? await page.locator('[data-row-id="A-9999"]').evaluate(() => performance.now()) : 0;
       await page.locator('.session-header-title button').waitFor();
       await page.locator('.virtualized-timeline').waitFor();
       await page.evaluate(() => document.fonts.ready);
       await settle(page);
 
-      if (row.kind === 'summary') {
+      if (['draft', 'interruption', 'resend'].includes(row.kind)) {
+        await checkRecovery({ page, controls, kind: row.kind, check, dispatch, module });
+      } else if (row.kind === 'paged-recovery') {
+        const restore = page.getByRole('button', { name: '恢复到草稿' });
+        const resend = page.getByRole('button', { name: '原样重送' });
+        const input = page.locator('.composer-editor textarea');
+        const withheld = !await resend.count();
+        await restore.click();
+        check('discard restores across boundary', await input.inputValue() === 'draft from earlier run');
+        await page.getByRole('button', { name: '会话信息' }).click();
+        const panel = page.getByRole('region', { name: '后台作业' });
+        await panel.getByText('Build').waitFor();
+        check('lost job stays unknown', await panel.getByText('未知').count() === 1);
+        await page.getByRole('button', { name: '关闭详情' }).click();
+        await page.locator('.history-before').click();
+        await resend.waitFor();
+        check('resend needs both facts', withheld && await resend.count() === 1 && !controls.submissions.length);
+        await dispatch(page, [{ id: 'next', seq: 5, type: 'session/clear', data: {} }]);
+        await restore.waitFor({ state: 'hidden' });
+        check('clear retires actions', !await resend.count() && !controls.submissions.length);
+      } else if (row.kind === 'instructions') {
+        const initial = controls.snapshotOverride;
+        const second = { id: 'second', seq: 3, type: 'context/changes', data: { step: 2, removed: ['optional', 'sk-test-DO-NOT-RECORD', 'mcp__local__sk-test-DO-NOT-RECORD'],
+          changed: ['append'], versions: { append: 'b'.repeat(24) } } };
+        const details = page.locator('[data-row-id="second"] details');
+        await dispatch(page, [second]);
+        await details.locator('summary').click();
+        await details.locator('code').waitFor();
+        const text = await details.innerText();
+        check('step two live', text.includes('追加指令') && text.includes('移除工具 · optional') && text.includes('b'.repeat(24)));
+        const history = { generation: 0, head: 3, before: 3, more: true, runs: [], jobs: [], calls: [], queues: [],
+          totals: { turns: 0, calls: 0, steps: 0, durationMs: 0 } };
+        controls.historyPage = { ...initial, history: { ...history, before: 1, more: false } };
+        await page.evaluate(snapshot => window.sources.findLast(source => !source.closed).dispatchEvent(
+          new MessageEvent('snapshot', { data: JSON.stringify({ snapshot, events: [] }) })),
+          { ...initial, events: [second], history });
+        await page.locator('.history-before').waitFor();
+        check('same after reset', await details.innerText() === text);
+        await page.locator('.history-before').click();
+        await page.locator('[data-row-id="first"]').waitFor();
+        check('same across pages', await details.innerText() === text);
+        await page.locator('[data-row-id="old"] summary').click();
+        check('legacy gap', (await page.locator('[data-row-id="old"]').innerText()).includes('缺少逐步来源'));
+        check('no credential text', !(await page.locator('body').textContent()).includes('sk-test-DO-NOT-RECORD'));
+      } else if (row.kind === 'history') {
+        await page.locator('[data-row-id="A-9999"]').waitFor();
+        row.metrics.pagedMs = firstScreen;
+        check('bounded first screen', await page.locator('.virtualized-timeline').getAttribute('data-total-rows') === '200');
+        await page.locator('.timeline').evaluate(el => { el.scrollTop = 0; });
+        await settle(page);
+        const anchor = page.locator('[data-row-id="A-9800"]');
+        await page.locator('[data-window-start="0"]').waitFor();
+        await settle(page);
+        const top = (await anchor.boundingBox()).y;
+        await page.locator('.history-before').click();
+        await page.locator('[data-total-rows="400"]:not([data-window-start="0"])').waitFor();
+        await settle(page);
+        const request = controls.rpcRequests.find(item => item.method === 'session.events');
+        check('cursor requested', request?.params.before === 9801 && request.params.limit === 200 && request.params.generation === 0);
+        row.metrics.drift = Math.abs((await anchor.boundingBox()).y - top);
+        check('stable anchor', row.metrics.drift <= 8);
+      } else if (row.kind === 'git') {
+        const ids = ['a', 'b', 'c'].map(c => c.repeat(40));
+        let generation = 0;
+        await page.route('**/git-review?*', async route => {
+          const params = new URL(route.request().url()).searchParams;
+          assert.equal(route.request().method(), 'GET');
+          assert.equal(params.get('session'), 'A');
+          const base = params.get('base'), head = params.get('head'), page = Number(params.get('page'));
+          const result = !base ? { commits: ids.slice(0, generation ? 3 : 2).reverse().map(id => ({ id, subject: 'fixture' })) }
+            : { base, head, page, pages: 2, total: 21, omitted: 0,
+              files: [{ path: page ? 'image.bin' : 'readme.md', index: page * 20, status: 'A' }],
+              detail: params.has('file') ? { index: page * 20, binary: !!page, diff: page ? '' : '+fixture-line' } : undefined };
+          await route.fulfill({ json: { ok: true, result } });
+        });
+        await page.keyboard.press('Alt+Shift+KeyF');
+        await page.getByRole('button', { name: '提交对比' }).click();
+        const panel = page.locator('.git-review');
+        const from = panel.getByRole('combobox', { name: '基准提交' });
+        const to = panel.getByRole('combobox', { name: '目标提交' });
+        await panel.locator('.git-file').waitFor();
+        check('two commit selectors', await from.inputValue() === ids[0] && await to.inputValue() === ids[1]);
+        await panel.locator('.git-file').click();
+        check('patch visible', await panel.locator('pre').innerText() === '+fixture-line');
+        await panel.getByRole('checkbox').check();
+        generation++;
+        await page.locator('.workspace-tabs').getByText('刷新').click();
+        await panel.getByText('已审阅 0 / 21').waitFor();
+        const fresh = await to.inputValue() === ids[2] && !await panel.getByRole('checkbox').isChecked();
+        await from.selectOption(ids[0]);
+        await to.selectOption(ids[1]);
+        await panel.getByText('已审阅 1 / 21').waitFor();
+        check('progress scoped to pair', fresh && await panel.getByRole('checkbox').isChecked());
+        await panel.getByText('下一页').click();
+        await panel.getByText(/image.bin/).click();
+        await panel.getByText('二进制文件').waitFor();
+        check('pagination and binary', await panel.getByText('上一页').isEnabled() &&
+          await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+      } else if (row.kind === 'jobs') {
+        await page.getByRole('button', { name: '会话信息' }).click();
+        const panel = page.getByRole('region', { name: '后台作业' });
+        const a = { 'job-id': 'abcde1234', 'session-id': 'A', description: '检查项目', command: 'PRIVATE' };
+        const b = { 'job-id': '123456789', 'session-id': 'A', command: 'PRIVATE' };
+        await dispatch(page, [['job/started', a], ['job/completed', { ...b, status: 'cancelled' }],
+          ['job/started', b], ['job/completed', { ...a, status: 'completed' }],
+          ['job/completed', { ...a, status: 'completed' }]].map(([type, data], i) =>
+          ({ id: 'job' + i, seq: events.length + i + 1, type, data })), 'tool');
+        await panel.getByText('已取消').waitFor();
+        check('only background jobs', await panel.locator('dt').count() === 2);
+        check('terminal receipts retained', /检查项目\s*已完成/.test(await panel.innerText()) &&
+          /12345678\s*已取消/.test(await panel.innerText()));
+        check('commands hidden', !(await panel.innerHTML()).includes('PRIVATE'));
+      } else if (row.kind === 'summary') {
         await expandTurn(page); await expandGroups(page);
         const commands = page.locator('[data-tool-call="bash"] .tool-batch-row');
         const targets = commands.locator('.tool-target');
@@ -169,7 +323,7 @@ try {
       }
       check('no horizontal overflow', await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
       check('no runtime mutation', controls.rpcRequests.every(request => ['trust.status', 'runtime.status', 'plugins.ui-slots',
-        'plugins.list', 'subagent.status', 'policy.status', 'context.status', 'model.list', 'session.snapshot'].includes(request.method)));
+        'plugins.list', 'subagent.status', 'policy.status', 'context.status', 'model.list', 'session.snapshot', 'session.events'].includes(request.method)));
       row.screenshot = `${row.id}.png`;
       await page.screenshot({ path: resolve(output, row.screenshot), fullPage: true, animations: 'disabled' });
       row.status = 'PASS';

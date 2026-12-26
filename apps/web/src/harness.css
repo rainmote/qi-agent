@@ -483,7 +483,8 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 @media (max-width: 600px) { .session-run-summary { gap: 0; } .composer-stat-trigger, .session-run-summary .context-trigger { padding-inline: 4px; gap: 4px; } }
 @media (pointer: coarse) { .composer-stat-trigger, .session-run-summary .context-trigger { min-height: 36px; } }
 .message-actions time { color: var(--dsw-alias-label-tertiary); }
-@media (prefers-reduced-motion: reduce) and (max-width:1023px) { .app-shell { transition: none; } }
+/* Avoid transient zero-width rows and unmounting expanded tool previews as the sidebar becomes a rail. */
+@media (max-width:1023px) { .app-shell { transition: none; } }
 /* Source-sized visible chrome keeps a 44px pointer target without layout shifts. */
 .composer :is(.toolbar-button,.send-button,.composer-control-trigger,.context-trigger) { position: relative; }
 .composer :is(.toolbar-button,.send-button,.composer-control-trigger,.context-trigger)::before { content: ''; position: absolute; top: 50%; left: 50%; width: max(100%,44px); height: max(100%,44px); transform: translate(-50%,-50%); }
@@ -592,3 +593,6 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 
 .virtualized-timeline .timeline-row:has(> .tool-card, > .message-process, > .context-snapshot, > .decision-row.allowed) { padding-bottom: 4px; }
 .virtualized-timeline .timeline-row:has(> .message-assistant:not(.message-process)) { padding-top: 12px; }
+.history-before { display: block; margin: 0 auto 12px; padding: 6px 12px; border: 1px solid var(--border-2); border-radius: 12px; color: var(--text-2); }
+.history-before:disabled { cursor: progress; opacity: .6; }
+.instruction-changes p { overflow-wrap: anywhere; }

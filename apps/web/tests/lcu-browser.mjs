@@ -22,6 +22,19 @@ const settings = async page => {
   await page.getByRole('region', { name: '电脑操作' }).waitFor();
 };
 
+// Hold the RPC until after dismissal. Give the browser a rendering cycle
+// to move focus off the disabled refresh button before sending Escape.
+const closeDuringRefresh = async (page, panel) => {
+  const dialog = page.getByRole('dialog', { name: '设置', exact: true });
+  await settle(page);
+  assert.equal(await panel.getAttribute('aria-busy'), 'true');
+  assert.equal(await panel.getByRole('button', { name: '刷新状态' }).isDisabled(), true);
+  assert.equal(await dialog.evaluate(node => node.contains(document.activeElement)), true,
+    'Pending refresh must keep keyboard focus in settings');
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({ state: 'hidden' });
+};
+
 let activePage;
 try {
   const { page } = await fixture();
@@ -63,7 +76,7 @@ try {
   // when it belongs to the same session and its replacement panel is mounted.
   holdStatus = gate('same-A'); const sameSession = holdStatus;
   await panel.getByRole('button', { name: '刷新状态' }).click(); await sameSession.seen.promise;
-  await page.keyboard.press('Escape'); await settings(page);
+  await closeDuringRefresh(page, panel); await settings(page);
   await panel.getByRole('button', { name: '连接电脑操作', exact: true }).click();
   await panel.getByRole('button', { name: '断开电脑操作' }).waitFor();
   sameSession.release.resolve(); await sameSession.done.promise; await settle(page);
@@ -90,7 +103,7 @@ try {
   // A late A status reply must not overwrite B after leaving settings/switching sessions.
   await settings(page); holdStatus = gate('old-A'); const stale = holdStatus;
   await panel.getByRole('button', { name: '刷新状态' }).click(); await stale.seen.promise;
-  await page.keyboard.press('Escape'); await open(page, 'B');
+  await closeDuringRefresh(page, panel); await open(page, 'B');
   stale.release.resolve(); await stale.done.promise; await settings(page);
   await panel.getByText('lcu · 当前配置未启用', { exact: true }).waitFor(); await shot(page, 'disabled-B-1440');
   assert.equal(await panel.getByRole('button', { name: '连接电脑操作', exact: true }).count(), 0);

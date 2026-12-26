@@ -19,6 +19,7 @@
             [qi.owner-uid-test]
             [qi.responses-schema-test]
             [qi.tool-recovery-test]
+            [qi.resend-test]
             [qi.context-integrity-test]
             [qi.midturn-compaction-test]
             [qi.generation-test]
@@ -35,6 +36,7 @@
             [qi.jobs-test]
             [qi.mcp-http-test]
             [qi.mcp-client-test]
+            [qi.mcp-history-test]
             [qi.web-tools-test]
             [qi.orchestration-test]
             [qi.orchestration-recovery-test]
@@ -4347,7 +4349,7 @@
 
 (defn -main []
   (let [{:keys [fail error]}
-        (run-tests 'qi.test-runner 'qi.run-outcome-test 'qi.openai-integrity-test 'qi.tool-recovery-test 'qi.context-integrity-test 'qi.midturn-compaction-test 'qi.generation-test 'qi.provenance-test
+        (run-tests 'qi.test-runner 'qi.run-outcome-test 'qi.openai-integrity-test 'qi.tool-recovery-test 'qi.resend-test 'qi.context-integrity-test 'qi.midturn-compaction-test 'qi.generation-test 'qi.provenance-test
                    'qi.web-test 'qi.presets-test 'qi.responses-schema-test 'qi.credential-boundary-test
                           'qi.chatgpt-catalog-test 'qi.owner-uid-test
                    'qi.runtime-inspect-test 'qi.runtime-lab-test
@@ -4356,7 +4358,7 @@
                    'qi.computer-use-test 'qi.lcu-test 'qi.terminal-test
                    'qi.mcp-stdio-test 'qi.mcp-deadline-test 'qi.tool-images-test
                    'qi.attachments-test 'qi.jobs-test
-                   'qi.mcp-http-test 'qi.mcp-client-test 'qi.web-tools-test
+                   'qi.mcp-http-test 'qi.mcp-client-test 'qi.mcp-history-test 'qi.web-tools-test
                    'qi.orchestration-test 'qi.orchestration-recovery-test
                    'qi.planning-protocol-test 'qi.automation-test
                    'qi.plugin-manager-test 'qi.plugin-contract-test)]

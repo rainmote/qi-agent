@@ -1,3 +1,4 @@
+import { GitReview, type ReviewRequest } from "./GitReview";
 import { uiText as t } from "./i18n";
 import { useEffect, useMemo, useRef, useState } from "react";
 import Markdown, { type Components } from "react-markdown";
@@ -11,6 +12,7 @@ export interface WorkspacePanelApi {
   search: (workspaceId: string, query: string, signal: AbortSignal) => Promise<FileListing>;
   preview: (workspaceId: string, path: string, signal: AbortSignal) => Promise<FilePreview>;
   contentUrl: (workspaceId: string, path: string, download?: boolean) => string;
+  gitReview?: ReviewRequest;
   changes?: (workspaceId: string, sessionId: string, signal: AbortSignal) => Promise<ChangeSet | null>;
 }
 export interface WorkspacePanelProps {
@@ -56,7 +58,7 @@ export function WorkspacePanel({ workspaceId, sessionId, api, onReference, onClo
     img: ({ alt }) => <span>{t("[图片：")}{alt || t("未加载")}]</span>,
     a: ({ children, href }) => <WorkspaceLink href={href} directory={preview?.path.split("/").slice(0, -1).join("/")}>{children}</WorkspaceLink>,
   }), [preview?.path]);
-  const [tab, setTab] = useState<"files" | "changes">("files"), [listingBusy, setListingBusy] = useState(false), [previewBusy, setPreviewBusy] = useState(false), [error, setError] = useState("");
+  const [tab, setTab] = useState<"files" | "changes" | "git">("files"), [listingBusy, setListingBusy] = useState(false), [previewBusy, setPreviewBusy] = useState(false), [error, setError] = useState("");
   const busy = listingBusy || previewBusy;
   useEffect(() => { if (!showChanges) setTab("files"); }, [showChanges]);
   const [revision, setRevision] = useState(0), read = useRef<AbortController | null>(null), view = useRef<AbortController | null>(null);
@@ -72,6 +74,9 @@ export function WorkspacePanel({ workspaceId, sessionId, api, onReference, onClo
   };
   useEffect(() => { setPath(""); setQuery(""); setPreview(null); setChanges(null); setListing(null); view.current?.abort(); setPreviewBusy(false); }, [workspaceId]);
   useEffect(() => {
+    if (tab === "git") {
+      view.current?.abort(); setPreviewBusy(false); setListingBusy(false); setError(""); return;
+    }
     const controller = new AbortController(); read.current?.abort(); read.current = controller;
     setListingBusy(true); setError(""); setListing(null); setChanges(null);
     const timer = setTimeout(() => {
@@ -105,6 +110,7 @@ export function WorkspacePanel({ workspaceId, sessionId, api, onReference, onClo
     <header><strong>{t("工作区文件")}</strong>{onClose && <button type="button" aria-label={t("关闭文件面板")} onClick={onClose}>×</button>}</header>
     <nav className="workspace-tabs" aria-label={t("文件视图")}><button type="button" aria-pressed={tab === "files"} onClick={() => setTab("files")}>{t("文件")}</button>
       {showChanges && <button type="button" aria-pressed={tab === "changes"} onClick={() => { setTab("changes"); setPreview(null); }}>{t("本轮变更")}</button>}
+      {showChanges && api.gitReview && sessionId && <button type="button" aria-pressed={tab === "git"} onClick={() => setTab("git")}>{t("提交对比")}</button>}
       <button type="button" onClick={() => setRevision(value => value + 1)} disabled={busy}>{t("刷新")}</button></nav>
     {onResponseDetail && sessionId && <div className="workspace-detail-preference" aria-busy={savingDetail}>
       <label>{t("结果详略")}<select aria-label={t("结果详略")} value={responseDetail} disabled={savingDetail}
@@ -120,6 +126,8 @@ export function WorkspacePanel({ workspaceId, sessionId, api, onReference, onClo
     {busy && <div role="status" className="workspace-feedback"><span>{t("正在读取…")}</span><button type="button" onClick={() => { read.current?.abort(); view.current?.abort(); setListingBusy(false); setPreviewBusy(false); }}>{t("取消")}</button></div>}
     {error && <div role="alert" className="workspace-error">{error}<button type="button" onClick={() => setRevision(value => value + 1)}>{t("重试")}</button></div>}
     <div className="workspace-body">
+      {tab === "git" && api.gitReview && sessionId && <GitReview key={JSON.stringify([workspaceId, sessionId, revision])}
+        workspace={workspaceId} session={sessionId} read={api.gitReview} />}
       {tab === "files" && !preview && listing && <>{listing.entries.length === 0 ? <p className="workspace-muted">{t("没有可显示的文件。隐藏、敏感或构建目录不会列出。")}</p> : <ul className="workspace-file-list">{listing.entries.map(entry => <li key={entry.path}>
         <button type="button" onClick={() => entry.kind === "directory" ? (setQuery(""), setPath(entry.path)) : void openFile(entry.path)}><span aria-hidden="true">{entry.kind === "directory" ? "▸" : "▤"}</span><span>{query ? entry.path : entry.name}</span></button>
         {onReference && entry.kind === "file" && <button type="button" className="workspace-reference" aria-label={t("引用 {0}", entry.path)} onClick={() => onReference(`@file:${JSON.stringify(entry.path)}`)}>{t("引用")}</button>}

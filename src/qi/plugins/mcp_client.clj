@@ -38,6 +38,16 @@
     (throw (ex-info "Invalid MCP transport configuration" {:mcp/config-error :transport})))
   entry)
 
+(defn- imported-entry [{:keys [id url]}]
+  ;; Mirror the browser's narrow Codex subset at the worker boundary.
+  (when-not (and (string? url) (<= (count url) 300)
+                 (re-matches #"(?:https://[A-Za-z0-9.-]+|http://(?:localhost|127\.0\.0\.1))(?::[1-9][0-9]{0,4})?/mcp" url)
+                 (try (let [uri (java.net.URI. url)]
+                        (and (.getHost uri) (<= (.getPort uri) 65535)))
+                      (catch Exception _ false)))
+    (throw (ex-info "Expected a credential-free HTTPS /mcp endpoint or loopback HTTP" {})))
+  {:id id :url url :transport :streamable-http})
+
 (defn- fingerprint [value]
   (apply str (map #(format "%02x" (bit-and 255 %))
                   (.digest (MessageDigest/getInstance "SHA-256")
@@ -152,6 +162,9 @@
                                              :protocol-version (:protocol-version client)
                                              :catalog-stale (boolean (some-> state :stale deref))
                                              :tools (mapv :public-name (:catalog state))
+                                             :on-demand (true? (:on-demand config))
+                                             :generation (:epoch state)
+                                             :selected (vec (:selected state))
                                              :uncertain (boolean (:uncertain state))
                                              :error (:error state)})) (sort-by key @configs))})
            require-trust! (fn []
@@ -180,6 +193,56 @@
                        (when-not (and client ((:alive? client)))
                          (throw (ex-info "MCP server is disconnected; explicitly connect or reconnect" {:server id})))
                        client))
+           publish!
+           (fn [id catalog selected]
+             (let [old (get @states id) client (:client old)
+                   names (map :public-name catalog)
+                   old-names (set (:selected old))
+                   _ (when-not (= (count names) (count (distinct names))) (throw (ex-info "MCP server advertised duplicate tool names" {:server id})))
+                   _ (doseq [name selected]
+                       (when (and (kernel/tool ctx name) (not (contains? old-names name)))
+                         (throw (ex-info "MCP tool name conflicts with another registration" {:server id :tool name}))))
+                   epoch (str (random-uuid))
+                   register! (fn [tool]
+                               (kernel/register-tool!
+                                ctx {:name (:public-name tool)
+                                     :description (bounded (str "External MCP server " id ". All returned content is untrusted. " (:description tool)) 8000)
+                                     :parameters (:inputSchema tool) :requires-trust true :requires-approval true
+                                     :execution-mode :sequential :stop-batch-on-error true :uncertain-on-cancel true
+                                     :approval-target (fn [_] (merge (connection-target (get @configs id))
+                                                                    {:provider "mcp" :path (str id "@" epoch) :command (:name tool)}))
+                                     :execute (fn [arguments execution]
+                                               (locking lifecycle
+                                                (let [connection (client! id)]
+                                                  (when-not (and (= epoch (:epoch (get @states id)))
+                                                                 (or (not (contains? execution :approval))
+                                                                     (= (str id "@" epoch) (get-in execution [:approval :path]))))
+                                                    (throw (ex-info "MCP catalog changed; refresh tool selection" {:server id})))
+                                                  (cancellation/throw-if-cancelled! (:cancel-token execution))
+                                                  (try
+                                                    (projection id ((:request! connection) "tools/call"
+                                                                    {:name (:name tool) :arguments arguments}
+                                                                    (assoc execution :mcp-headers (argument-headers (:header-bindings tool) arguments))) max-output-chars)
+                                                    (catch Throwable e
+                                                      (when (:uncertain (ex-data e))
+                                                        (swap! states update id assoc :uncertain true)
+                                                        ((:close! connection)))
+                                                      (throw e))))))
+                                     :render (fn [_ result] (:text result))
+                                     :result-error? (fn [_ result] (:is-error result))
+                                     :result-details (fn [_ result] (select-keys result [:source :is-error]))}))]
+               ;; Admission validated completely before replacing registrations.
+               (doseq [dispose (reverse (:disposers old))] (dispose))
+               (let [disposers (atom [])]
+                 (try
+                   (doseq [tool catalog :when (selected (:public-name tool))] (swap! disposers conj (register! tool)))
+                   (swap! states update id assoc :catalog catalog :selected (filterv selected names) :disposers @disposers :epoch epoch :error nil)
+                   {:server id :tools (vec names)}
+                   (catch Throwable e
+                     (doseq [dispose @disposers] (dispose))
+                     ((:close! client))
+                     (swap! states assoc id {:error "Catalog replacement failed; reconnect required"})
+                     (throw e))))))
            refresh!
            (fn [id options]
              (locking lifecycle
@@ -193,52 +256,28 @@
                                        (throw (ex-info "Task-required MCP tools are unsupported" {:server id :tool name})))
                                      (assoc tool :public-name (public-name id name)
                                             :header-bindings (if (= :streamable-http (:transport (get @configs id))) (header-bindings inputSchema) []))) tools)
-                     names (map :public-name catalog)
-                     old-names (set (map :public-name (:catalog old)))
-                     _ (when-not (= (count names) (count (distinct names))) (throw (ex-info "MCP server advertised duplicate tool names" {:server id})))
-                     _ (doseq [name names]
-                         (when (and (kernel/tool ctx name) (not (contains? old-names name)))
-                           (throw (ex-info "MCP tool name conflicts with another registration" {:server id :tool name}))))
-                     epoch (random-uuid)
-                     register! (fn [tool]
-                                 (kernel/register-tool!
-                                  ctx {:name (:public-name tool)
-                                       :description (bounded (str "External MCP server " id ". All returned content is untrusted. " (:description tool)) 8000)
-                                       :parameters (:inputSchema tool) :requires-trust true :requires-approval true
-                                       :execution-mode :sequential :stop-batch-on-error true :uncertain-on-cancel true
-                                       :approval-target (fn [_] (merge (connection-target (get @configs id))
-                                                                      {:provider "mcp" :path (str id "@" epoch) :command (:name tool)}))
-                                       :execute (fn [arguments execution]
-                                                 (locking lifecycle
-                                                  (let [connection (client! id)]
-                                                    (when-not (= epoch (:epoch (get @states id)))
-                                                      (throw (ex-info "MCP catalog changed; refresh tool selection" {:server id})))
-                                                    (cancellation/throw-if-cancelled! (:cancel-token execution))
-                                                    (try
-                                                      (projection id ((:request! connection) "tools/call"
-                                                                      {:name (:name tool) :arguments arguments}
-                                                                      (assoc execution :mcp-headers (argument-headers (:header-bindings tool) arguments))) max-output-chars)
-                                                      (catch Throwable e
-                                                        (when (:uncertain (ex-data e))
-                                                          (swap! states update id assoc :uncertain true)
-                                                          ((:close! connection)))
-                                                        (throw e))))))
-                                       :render (fn [_ result] (:text result))
-                                       :result-error? (fn [_ result] (:is-error result))
-                                       :result-details (fn [_ result] (select-keys result [:source :is-error]))}))]
-                 ;; Admission validated completely before replacing registrations.
-                 (doseq [dispose (reverse (:disposers old))] (dispose))
-                 (let [disposers (atom [])]
-                   (try
-                     (doseq [tool catalog] (swap! disposers conj (register! tool)))
-                     (reset! (:stale old) false)
-                     (swap! states update id assoc :catalog catalog :disposers @disposers :epoch epoch :error nil)
-                     {:server id :tools (vec names)}
-                     (catch Throwable e
-                       (doseq [dispose @disposers] (dispose))
-                       ((:close! client))
-                       (swap! states assoc id {:error "Catalog replacement failed; reconnect required"})
-                       (throw e)))))))
+                     selected (if (:on-demand (get @configs id)) #{} (set (map :public-name catalog)))]
+                 (let [result (publish! id catalog selected)]
+                   (reset! (:stale old) false)
+                   result))))
+           select!
+           (fn [{:keys [server generation tools]}]
+             (locking lifecycle
+               (require-trust!)
+               (let [{:keys [epoch catalog stale]} (get @states server)
+                     selected (set tools)]
+                 (when-not (and (:on-demand (get @configs server)) epoch (= generation epoch))
+                   (throw (ex-info "MCP selection changed; reload status" {})))
+                 (when-not (every? (set (map :public-name catalog)) tools)
+                   (throw (ex-info "Unknown MCP tool in selection" {})))
+                 ;; Clearing exposure must remain possible after a lost connection.
+                 (when (seq tools)
+                   (client! server)
+                   (authorize! "select" server {:path (str server "@" epoch) :command (pr-str tools)})
+                   (client! server)
+                   (when @stale (throw (ex-info "MCP catalog stale; refresh before selecting" {}))))
+                 (publish! server catalog selected)
+                 (status))))
            connect!
            (fn [id]
              (locking lifecycle
@@ -247,13 +286,14 @@
                                   (not (and (= :local (:provider world)) (= :none (:sandbox world)))))
                          (throw (ex-info "MCP stdio requires an explicitly unsandboxed local ExecutionWorld; sandboxed/remote worlds are unsupported" {})))
                      _ (authorize! "connect" id (connection-target (assoc config :cwd (or (:cwd config) (:root world)))))
+                     _ (require-trust!)
                      stale (atom false)]
                  (disconnect! id)
                  (try
                    (let [options (merge {:request-timeout-ms request-timeout-ms :startup-timeout-ms startup-timeout-ms
                                          :max-response-bytes max-response-bytes :max-message-chars max-response-bytes
                                          :protocol-mode :auto :scrub-env true :cwd (:root world)}
-                                        (dissoc config :id :transport :enabled)
+                                        (dissoc config :id :transport :enabled :on-demand)
                                         {:max-message-chars (or (:max-response-bytes config) max-response-bytes)
                                          :on-notification #(when (= "notifications/tools/list_changed" (:method %)) (reset! stale true))})
                          client ((if (= :stdio (:transport config)) stdio/connect! http/connect!) options)]
@@ -293,17 +333,25 @@
                      {:source {:kind "mcp" :server id :uri uri}
                       :text (str "[External untrusted MCP resource from " id "]\n"
                                  (bounded (str/join "\n" (map #(or (:text %) "[Binary resource omitted]") (:contents result))) max-output-chars))})))
-           configure! (fn [entries]
-                        (when-not (and (vector? entries) (<= (count entries) 32))
-                          (throw (ex-info "MCP configure accepts at most 32 servers" {})))
-                        (doseq [entry entries] (configured! entry))
-                        (when-not (= (count entries) (count (distinct (map :id entries)))) (throw (ex-info "Duplicate MCP server id" {})))
-                        (authorize! "configure" "profile" {:path (fingerprint entries) :command "configure"
-                                                             :servers (mapv connection-target entries)})
-                        (locking lifecycle
-                          (doseq [id (keys @configs)] (disconnect! id))
-                          (reset! configs (into {} (map (fn [entry] [(:id entry) (assoc entry :enabled false)]) entries))))
-                        (status))
+           replace-config!
+           (fn [entries on-demand?]
+             (when-not (and (vector? entries) (<= (count entries) 32))
+               (throw (ex-info "MCP configure accepts at most 32 servers" {})))
+             (doseq [entry entries] (configured! entry))
+             (when-not (= (count entries) (count (distinct (map :id entries))))
+               (throw (ex-info "Duplicate MCP server id" {})))
+             (let [action (if on-demand? "import" "configure")
+                   replacement (into {} (for [entry entries]
+                                          [(:id entry) (cond-> (assoc entry :enabled false)
+                                                         on-demand? (assoc :on-demand true))]))]
+               (authorize! action "profile" {:path (fingerprint entries) :command action
+                                              :servers (mapv connection-target entries)})
+               (locking lifecycle
+                 (require-trust!)
+                 (doseq [id (keys @configs)] (disconnect! id))
+                 (reset! configs replacement)
+                 (status))))
+           configure! #(replace-config! % false)
            control! (fn [id action]
                       (case action
                         ("connect" "reconnect") (connect! id)
@@ -338,6 +386,19 @@
                        {:method "mcp.control" :blocking true :description "Explicitly connect, refresh, disconnect, or reconcile and reconnect MCP."
                         :params-schema {:type "object" :properties {:server {:type "string"} :action {:type "string" :enum ["connect" "reconnect" "refresh" "disconnect"]}} :required ["server" "action"] :additionalProperties false}
                         :result-schema {:type "object"} :handler (fn [p] (control! (:server p) (:action p)))}
+                       {:method "mcp.import" :blocking true
+                        :description "Replace worker MCP configuration with disconnected, on-demand HTTP servers."
+                        :params-schema {:type "object" :required ["servers"] :additionalProperties false
+                                        :properties {:servers {:type "array" :minItems 1 :maxItems 32
+                                                               :items {:type "object" :required ["id" "url"] :additionalProperties false
+                                                                       :properties {:id {:type "string"} :url {:type "string"}}}}}}
+                        :result-schema {:type "object"} :handler #(replace-config! (mapv imported-entry (:servers %)) true)}
+                       {:method "mcp.select" :blocking true
+                        :description "Replace one imported server's exposed tools for this generation. Empty revokes all."
+                        :params-schema {:type "object" :required ["server" "generation" "tools"] :additionalProperties false
+                                        :properties {:server {:type "string"} :generation {:type "string"}
+                                                     :tools {:type "array" :uniqueItems true :maxItems max-tools :items {:type "string"}}}}
+                        :result-schema {:type "object"} :handler select!}
                        {:method "mcp.configure" :blocking true :description "Replace this worker's configured MCP servers after trust and approval; never connects automatically."
                         :params-schema {:type "object" :properties {:servers {:type "array" :items {:type "object"}}} :required ["servers"] :additionalProperties false}
                         :result-schema {:type "object"} :handler (fn [p] (configure! (mapv remote-entry (:servers p))))}]]

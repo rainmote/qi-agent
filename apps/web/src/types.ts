@@ -111,6 +111,9 @@ export interface Interaction {
 }
 
 export interface SessionSnapshot {
+  history?: import("./history").HistoryBoundary;
+  preferences?: { response_detail: "auto" | "short" | "detailed" };
+  background_jobs?: Record<string, unknown>[] | null;
   session_id: string;
   path: string;
   cursor: { generation: number; sequence: number };

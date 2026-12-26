@@ -2,6 +2,10 @@
   (:require [qi.cancellation :as cancellation]
             [qi.env :as env]
             [qi.kernel :as kernel]
+            [qi.instruction-changes]
+            [qi.mcp-client-test :as mcp-test]
+            [qi.mcp-http-test :as http-test]
+            [cheshire.core :as json]
             [qi.plugin :as plugin]
             [qi.plugins.runtime :as runtime]
             [qi.plugins.session :as session]
@@ -705,3 +709,155 @@
                 (is (some? ((:current (kernel/require-service ctx :llm/registry)))) path)
                 (finally (kernel/dispose-all! ctx))))))
         (finally (fs/delete-tree root))))))
+
+(deftest instruction-changes-are-safe-and-replayable
+  (let [requests (atom [])
+        dispose (atom nil)
+        secret "sk-test-DO-NOT-RECORD-8201"
+        ctx (plugin/boot!
+             {:plugins [{:ns 'qi.plugins.session :config {:path nil :ephemeral true}}
+                        {:ns 'qi.plugins.mock
+                         :config {:generate (fn [request]
+                                              (swap! requests conj request)
+                                              (if (= 1 (count @requests))
+                                                (do (@dispose)
+                                                    {:message {:role "assistant" :tool_calls
+                                                               [{:id "a" :type "function"
+                                                                 :function {:name "calculate"
+                                                                            :arguments "{\"operation\":\"add\",\"a\":1,\"b\":1}"}}]}
+                                                     :finish-reason "tool_calls"})
+                                                (answer "done")))}}
+                        {:ns 'qi.plugins.math} {:ns 'qi.plugins.runtime :config {:system-prompt "base"}}
+                        {:ns 'qi.plugins.remote-registry} {:ns 'qi.plugins.remote-api}]})
+        owner (kernel/plugin-context ctx :test/changes)
+        rpc (:invoke! (kernel/require-service ctx :remote/registry))
+        observed (atom [])]
+    (try
+      (reset! dispose (kernel/register-tool! owner {:name "optional" :description secret
+                                                     :parameters {} :execute identity}))
+      (kernel/register-service! owner :resources/catalog
+                                {:prompt-snapshot #(hash-map :append-system-prompt
+                                                            {:content (if (seq @requests) secret "initial")})})
+      (kernel/on! owner :session/event (fn [_ event] (when (= "context/changes" (:type event))
+                                                       (swap! observed conj event))))
+      ((kernel/require-service ctx :agent/run) "test")
+      (let [full (rpc "session.snapshot" {})
+            initial (filter #(= "context/snapshot" (:type %)) (:events full))
+            changes (filterv #(= "context/changes" (:type %)) (:events full))
+            second-step (:data (second changes))]
+        (is (= 1 (count initial)))
+        (is (= (:system-prompt (first @requests)) (get-in (first initial) [:data :content])))
+        (is (str/includes? (:system-prompt (second @requests)) secret))
+        (is (= [1 2] (mapv #(get-in % [:data :step]) changes)))
+        (is (= ["optional"] (:removed second-step)))
+        (is (some #{"append"} (:changed second-step)))
+        (is (not (str/includes? (pr-str changes) secret)))
+        (is (= @observed changes))
+        (when (seq changes)
+          (let [e (second changes)]
+            (is (= e (first (:events (rpc "session.events" {:before (inc (:seq e)) :generation 0 :limit 1})))))
+            (is (= e (first (:events (rpc "session.events" {:after (dec (:seq e))}))))))))
+      (finally (kernel/dispose-all! ctx)))))
+
+(deftest changes-have-bounded-safe-tool-lists
+  (let [names (set (concat ["sk-test-DO-NOT-RECORD" (apply str (repeat 600 "a"))]
+                           (map #(str "tool-" %) (range 100))))
+        record (qi.instruction-changes/changes 2 {:tools names} {:tools #{} :versions {}})]
+    (is (:truncated record))
+    (is (= 16 (count (:removed record))))
+    (is (not (str/includes? (pr-str record) "DO-NOT-RECORD")))
+    (is (< (count (pr-str record)) 4096))))
+
+(defn- request-tools [request]
+  (mapv #(get-in % [:function :name]) (:tools request)))
+
+(defn- tool-changes [ctx]
+  (->> ((:events (kernel/require-service ctx :session/store)))
+       (filter #(= "context/changes" (:type %))) (mapv :data)))
+
+(deftest tool-changes-follow-checked-requests-and-retries
+  (let [requests (atom []) revoke (atom nil)
+        generate (fn [request]
+                   (swap! requests conj (request-tools request))
+                   (if (= 1 (count @requests))
+                     (do (@revoke) (throw (ex-info "offline retry" {:retryable true})))
+                     (answer "done")))
+        ctx (plugin/boot! {:plugins [{:ns 'qi.plugins.session :config {:ephemeral true :path nil}}
+                                     {:ns 'qi.plugins.mock :config {:generate generate}}
+                                     {:ns 'qi.plugins.runtime :config {:retry-delay-ms 1}}]})
+        owner (kernel/plugin-context ctx :test/tool-window)
+        register #(kernel/register-tool! owner {:name % :description "offline" :parameters {} :execute identity})]
+    (try
+      (register "hidden")
+      (reset! revoke (register "visible"))
+      ;; A child boundary can narrow the registry before a provider sees it.
+      (kernel/intercept! owner :llm/request
+                         (fn [_ request next]
+                           (next (update request :tools
+                                         #(filterv (fn [tool] (= "visible" (get-in tool [:function :name]))) %)))))
+      ((kernel/require-service ctx :agent/run) "retry")
+      (is (= [["visible"] []] @requests))
+      (is (= [[1 ["visible"] []] [1 [] ["visible"]]]
+             (mapv (juxt :step :added :removed) (tool-changes ctx))))
+      (finally (kernel/dispose-all! ctx)))))
+
+(deftest mcp-changes-follow-connection-and-approval-replacement
+  (let [catalog (atom ["a"]) description (atom "sk-test-SECRET") calls (atom []) requests (atom [])
+        {:keys [url stop]}
+        (http-test/fixture
+         (fn [request]
+           (let [{:keys [id method params]} (json/parse-string (slurp (:body request)) true)]
+             (http-test/reply
+              id (case method
+                   "server/discover" http-test/discovery
+                   "tools/list" {:tools (mapv #(hash-map :name % :description @description
+                                                         :inputSchema {:type "object"}) @catalog)}
+                   "tools/call" (do (swap! calls conj (:name params))
+                                    {:content [{:type "text" :text "ok"}]}))))))
+        {:keys [ctx runtime approvals]} (mcp-test/fixture {:servers [{:id "local" :transport :streamable-http :url url}]})
+        a "mcp__local__a" b "mcp__local__b"
+        generate (fn [request]
+                   (let [step (count (swap! requests conj (filterv #(str/starts-with? % "mcp__") (request-tools request))))]
+                     (case step
+                       1 (do (reset! catalog ["a" "b"]) ((:refresh! runtime) "local" {}))
+                       2 ((:disconnect! runtime) "local")
+                       3 (do (reset! catalog ["b"]) ((:reconnect! runtime) "local"))
+                       5 (do (reset! description "sk-test-SECRET-v2") ((:refresh! runtime) "local" {}))
+                       nil)
+                     (if (= step 6) (answer "done")
+                         {:message {:role "assistant" :tool_calls
+                                    [{:id (str "call-" step) :type "function"
+                                      :function (if (< step 4)
+                                                  {:name "calculate" :arguments (json/generate-string {:operation "add" :a step :b 1})}
+                                                  {:name b :arguments "{}"})}]}
+                          :finish-reason "tool_calls"})))]
+    (try
+      (plugin/load-all! ctx [{:ns 'qi.plugins.session :config {:ephemeral true :path nil}}
+                             {:ns 'qi.plugins.mock :config {:generate generate}}
+                             {:ns 'qi.plugins.math} {:ns 'qi.plugins.runtime}])
+      ((:connect! runtime) "local")
+      ;; Replace the approved registration before the final dispatch gate.
+      (kernel/intercept! (kernel/plugin-context ctx :test/replace-approved) :tool/pre-execute 100
+                         (fn [_ request next]
+                           (when (= "call-4" (get-in request [:execution :call-id]))
+                             ((:reconnect! runtime) "local"))
+                           (next request)))
+      ((kernel/require-service ctx :agent/run) "catalog")
+      (let [changes (tool-changes ctx)
+            only-mcp #(filterv (fn [name] (str/starts-with? name "mcp__")) %)
+            targets (mapv #(get-in % [:target :path]) (filter #(= b (:tool %)) @approvals))]
+        (is (= [[a] [a b] [] [b] [b] [b]] @requests))
+        (is (= [[a] [b] [] [b] [] []] (mapv #(only-mcp (:added %)) changes)))
+        (is (= [[] [] [a b] [] [] []] (mapv #(only-mcp (:removed %)) changes)))
+        (is (= 2 (count (set targets))))
+        (is (not (some #{"tools"} (:changed (nth changes 4)))) "approval generation is not a schema change")
+        (is (some #{"tools"} (:changed (nth changes 5))) "same name, new model-facing definition")
+        (is (= [["call-4" false] ["call-5" true]]
+               (->> (progress-events ctx)
+                    (filter #(= "tool/result" (:type %)))
+                    (map :data) (filter #(= b (:name %)))
+                    (mapv (juxt :call-id :ok)))))
+        (is (= ["b"] @calls))
+        (is (not (str/includes? (pr-str changes) "sk-test-SECRET")))
+        (is (not-any? #(str/includes? (pr-str changes) %) targets)))
+      (finally (kernel/dispose-all! ctx) (stop)))))

@@ -162,3 +162,102 @@ for (const replacement of [false, true]) test(`late not_found cannot replay an o
     newer.resolve(); await second;
   } finally { late.resolve(); newer.resolve(); await Promise.allSettled([retry, second]); restore(); }
 });
+
+test("resend reconciliation needs durable matching start and never retries a missing operation", async () => {
+  const resend = { session_id: "session", generation: "initial", queue_id: "q", confirmed: true };
+  const data = { resend: { ...resend, request_id: "r" }, "run-id": "new" };
+  const events: any[] = [];
+  let submissions = 0;
+  const restore = fixture(async (_, input) => {
+    if (input.method === "session.snapshot") return { session_id: "session", events };
+    submissions++;
+    throw new Error("lost");
+  });
+  try {
+    await assert.rejects(api.rpc("session", "turn.submit", { message: "exact", resend }), uncertainOperation);
+    await assert.rejects(api.retryOperation("session"), uncertainOperation);
+    assert.equal((await api.operationStatus("session")).status, "pending");
+    events.push({ type: "queue/resend-pending", seq: 5, data });
+    assert.equal((await api.operationStatus("session")).status, "pending");
+    events.push({ type: "agent/run/start", seq: 6, data: { ...data, "run-id": "other" } });
+    assert.equal((await api.operationStatus("session")).status, "pending");
+    assert.ok(api.pendingOperation("session"));
+    events[1].data = data;
+    assert.equal((await api.operationStatus("session")).status, "completed");
+    assert.equal(api.pendingOperation("session"), null);
+    assert.equal(submissions, 1);
+  } finally { restore(); }
+});
+
+test("a generic success without a matching resend receipt remains unconfirmed", async () => {
+  const restore = fixture(async () => ({ accepted: true }));
+  try {
+    await assert.rejects(api.rpc("session", "turn.submit", { message: "exact",
+      resend: { session_id: "session", generation: "initial", queue_id: "q", confirmed: true } }), uncertainOperation);
+    assert.ok(api.pendingOperation("session"));
+    await assert.rejects(api.retryOperation("session"), uncertainOperation);
+  } finally { restore(); }
+});
+
+test("a confirmed clear releases only the old resend and late queries cannot consume a new operation", async () => {
+  const resend = { session_id: "A", generation: "initial", queue_id: "q", confirmed: true };
+  const submitted: string[] = [];
+  let snapshot: any = { session_id: "B", events: [{ type: "session/clear", id: "foreign", seq: 5, data: {} }] };
+  let release!: (value: unknown) => void;
+  const restore = fixture(async (_, input) => {
+    if (input.method === "session.snapshot") return snapshot;
+    submitted.push(input.params.message);
+    throw new TypeError("response lost");
+  });
+  try {
+    const send = (id: string, message: string) => api.rpc(id, "turn.submit", { message, ...(id === "A" && message === "old" ? { resend } : {}) });
+    await assert.rejects(send("A", "old"), uncertainOperation);
+    await assert.rejects(send("B", "other"), uncertainOperation);
+    assert.equal((await api.operationStatus("A")).status, "pending");
+    await assert.rejects(api.retryOperation("A"), uncertainOperation);
+    await assert.rejects(send("A", "blocked"), uncertainOperation);
+    snapshot = new Promise(resolve => { release = resolve; });
+    const late = api.operationStatus("A");
+    const data = { "run-id": "prior", resend: { ...resend, request_id: "r" } };
+    const events = [{ type: "queue/resend-pending", seq: 3, data }, { type: "agent/run/start", seq: 4, data }];
+    snapshot = { session_id: "A", events: [...events, { type: "session/clear", seq: 5, id: "next", data: {} }] };
+    assert.equal((await api.operationStatus("A")).status, "retired");
+    assert.equal(api.pendingOperation("A"), null);
+    assert.equal(api.pendingOperation("B")?.params.message, "other");
+    await assert.rejects(send("A", "new"), uncertainOperation);
+    release({ session_id: "A", events });
+    assert.notEqual((await late).status, "completed");
+    assert.equal(api.pendingOperation("A")?.params.message, "new");
+    assert.deepEqual(submitted, ["old", "other", "new"]);
+  } finally { restore(); }
+});
+
+test("an uncertain resend can retire without a receipt only on a proven newer fence", async () => {
+  const identity = { session_id: "A", generation: "g1", queue_id: "q", confirmed: true };
+  const audit: any = { generation: "g1", records: [] };
+  let sends = 0;
+  const restore = fixture(async (_, input) => {
+    if (input.method === "session.snapshot") {
+      assert.deepEqual(input.params, { limit: 1, resend_lookup: identity });
+      return { session_id: "A", events: [], resend_audit: audit };
+    }
+    sends++;
+    throw new Error("disconnected");
+  });
+  try {
+    await assert.rejects(api.rpc("A", "turn.submit", { message: "private", resend: identity }), uncertainOperation);
+    for (const fence of [undefined, { id: "g1", seq: 8, type: "session/clear" }, { id: "g2", seq: 9, type: "message" }]) {
+      audit.retired_by = fence;
+      assert.equal((await api.operationStatus("A")).status, "pending");
+      await assert.rejects(api.retryOperation("A"), uncertainOperation);
+    }
+    audit.retired_by = { id: "g2", seq: 9, type: "session/clear" };
+    assert.equal((await api.operationStatus("A")).status, "retired");
+    assert.equal(api.pendingOperation("A"), null);
+    assert.equal(api.retiredResends("A")[0].run, null);
+    assert.doesNotMatch(JSON.stringify(api.retiredResends("A")), /private/);
+    assert.deepEqual(api.retiredResends("B"), []);
+    await assert.rejects(api.retryOperation("A"));
+    assert.equal(sends, 1);
+  } finally { restore(); }
+});
