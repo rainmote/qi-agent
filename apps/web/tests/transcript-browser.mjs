@@ -134,7 +134,9 @@ try {
       }
       await page.goto(base);
       const firstScreen = row.kind === 'history' ? await page.locator('[data-row-id="A-9999"]').evaluate(() => performance.now()) : 0;
-      await page.locator('.session-header-title button').waitFor();
+      const header = page.locator('.session-header-title');
+      if (testControls) await header.locator('.session-subagents-trigger').waitFor();
+      await header.getByRole('button', { name: '会话A', exact: true }).waitFor();
       await page.locator('.virtualized-timeline').waitFor();
       await page.evaluate(() => document.fonts.ready);
       await settle(page);
