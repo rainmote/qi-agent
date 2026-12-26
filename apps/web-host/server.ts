@@ -11,7 +11,8 @@ import type { HostEvent } from "./types.js";
 import { ProviderRegistry, type ProviderSettings } from "./providers.js";
 import { WorkspaceRegistry } from "./workspaces.js";
 import type { AgentWorker } from "./worker.js";
-import { gitReview } from "./git-review.js";
+import { ReviewWatches } from "./review-watch.js";
+import { reviewRequest } from "./review-request.js";
 import { WorkspaceFiles } from "./workspace-files.js";
 import { TurnFiles } from "./turn-files.js";
 import { CodingCandidates, type CodingCandidateConfig } from "./coding-candidates.js";
@@ -50,6 +51,8 @@ interface WebHostOptions {
   verificationControllerSha?: string;
   candidateConfig?: CodingCandidateConfig;
   candidateConfigFile?: string;
+  githubReviewFile?: string;
+  githubTransport?: typeof fetch;
 }
 
 function addressInUse(error: unknown): error is NodeJS.ErrnoException {
@@ -372,6 +375,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
     return { ok: Object.values(checks).every(Boolean), checks };
   };
 
+  const reviewWatches = new ReviewWatches();
   let isClosing = false;
   const server = createServer(async (request, response) => {
     try {
@@ -509,7 +513,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
           result: { removed: await workspaces.remove(workspaceId) },
         });
       }
-      const fileMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/(files|search|preview|content|attachments|references|resolve-references|changes|git-review)(?:\/([^/]+))?$/);
+      const fileMatch = url.pathname.match(/^\/api\/workspaces\/([^/]+)\/(files|search|preview|content|attachments|references|resolve-references|changes|git-review|git-review-events|git-review-display)(?:\/([^/]+))?$/);
       if (fileMatch) {
         const workspaceId = decodeURIComponent(fileMatch[1]), action = fileMatch[2];
         const workspace = workspaces.get(workspaceId), check = workspaces.lease(workspaceId);
@@ -519,6 +523,11 @@ export async function startWebHost(options: WebHostOptions = {}) {
             ? await files.content(workspaceId, path, { download: url.searchParams.get("download") === "1" })
             : await files.attachment(workspaceId, decodeURIComponent(fileMatch[3] || ""), { download: url.searchParams.get("download") !== "0" });
           securityHeaders(response); response.writeHead(200, served.headers); return response.end(served.body);
+        }
+        if (request.method === "POST" && action === "git-review-display" && !fileMatch[3]) {
+          response.setHeader("Cache-Control", "no-store");
+          await reviewWatches.display(workspaceId, await body(request, 2048));
+          return json(response, 202, { ok: true });
         }
         if (request.method === "POST" && action === "attachments" && !fileMatch[3]) {
           const input = await body(request, 12 * 1024 * 1024);
@@ -537,22 +546,15 @@ export async function startWebHost(options: WebHostOptions = {}) {
         }
         if (request.method === "GET") {
           let result: unknown;
-          if (action === "git-review" && !fileMatch[3]) {
-            const session = url.searchParams.get("session");
-            if (!session) throw new Error("Open a trusted session first");
+          if (action === "git-review-events" && !fileMatch[3]) {
+            securityHeaders(response);
             response.setHeader("Cache-Control", "no-store");
-            const worker = await sessions.worker(session, workspaceId);
-            const authorize = async () => {
-              check();
-              if (worker.workspaceRoot !== workspace.path) throw new Error("Wrong review workspace");
-              const trust = await worker.call("trust.status") as Record<string, unknown>;
-              if (trust?.configured !== true || trust.decision !== "allow" || trust.root !== workspace.path)
-                throw new Error("Git review requires a trusted workspace");
-              check();
-            };
-            await authorize();
-            result = await gitReview(workspace.path, url.searchParams);
-            await authorize();
+            await reviewRequest(url.searchParams, workspaceId, workspaces, sessions, candidates, options, reviewWatches, response);
+            return;
+          }
+          if (action === "git-review" && !fileMatch[3]) {
+            response.setHeader("Cache-Control", "no-store");
+            result = await reviewRequest(url.searchParams, workspaceId, workspaces, sessions, candidates, options, reviewWatches);
           } else if (action === "files") result = await files.list(workspaceId, path);
           else if (action === "search") result = await files.search(workspaceId, url.searchParams.get("q") || "");
           else if (action === "preview") result = await files.preview(workspaceId, path);
@@ -564,6 +566,11 @@ export async function startWebHost(options: WebHostOptions = {}) {
           } else throw new Error("Unsupported workspace resource");
           check(); return json(response, 200, { ok: true, result });
         }
+      }
+      if (url.pathname === "/api/session-review" && request.method === "POST") {
+        const input = await body(request);
+        return json(response, 200, { ok: true, result: await sessions.review(
+          String(input.workspaceId), input.query as string | undefined, input.offset as number | undefined) });
       }
       if (url.pathname === "/api/sessions" && request.method === "GET") {
         const workspaceId = url.searchParams.get("workspace");
@@ -610,7 +617,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
         const id = decodeURIComponent(sessionMatch[1]);
         const action = sessionMatch[2];
         if (action === "open" && request.method === "POST") {
-          const opened = await sessions.open(id, request.headers["x-qi-history"] === "1");
+          const opened = await sessions.open(id, request.headers["x-qi-history"] === "1", url.searchParams.get("workspace") || undefined);
           return json(response, 200, {
             ok: true,
             result: { session: opened.summary, snapshot: opened.snapshot, eventCursor: opened.eventCursor },
@@ -618,8 +625,10 @@ export async function startWebHost(options: WebHostOptions = {}) {
         }
         if (action === "fork" && request.method === "POST") {
           const input = await body(request);
+          if (Object.keys(input).some(key => key !== "at" && key !== "name"))
+            throw new Error("Unsupported fork parameter");
           const forked = await sessions.fork(id,
-            typeof input.name === "string" ? input.name : undefined, request.headers["x-qi-history"] === "1");
+            typeof input.name === "string" ? input.name : undefined, request.headers["x-qi-history"] === "1", input.at);
           return json(response, 201, {
             ok: true,
             result: { session: forked.summary, snapshot: forked.snapshot, eventCursor: forked.eventCursor },
@@ -635,6 +644,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
         if (action === "rpc" && request.method === "POST") {
           const input = await body(request);
           if (typeof input.method !== "string") throw new Error("RPC method is required");
+          if (input.method === "agent.message.send") throw new Error("Use subagent.followup for retained session children");
           if (input.method === "session.fork") {
             throw new Error("Session destinations are selected by the Web Host");
           }
@@ -650,7 +660,8 @@ export async function startWebHost(options: WebHostOptions = {}) {
             ? input.params as Record<string, unknown> : {};
           if (["turn.submit", "turn.steer", "turn.follow-up"].includes(input.method)
             && Buffer.byteLength(JSON.stringify(params.message ?? "")) > 256 * 1024) throw new Error("Message references and text exceed 256 KiB");
-          const worker = await sessions.worker(id);
+          const scope = input.method === "session.events" ? url.searchParams.get("workspace") ?? undefined : undefined;
+          const worker = await sessions.worker(id, scope);
           const workspace = workspaces.list().find(item => item.path === worker.workspaceRoot);
           if (workspace && mutation(input.method)) await candidates?.claim(workspace.id, id);
           let turnId: string | undefined;
@@ -661,6 +672,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
           }
           try {
             const result = await worker.call(input.method, params, 30_000, input.commandId as string | undefined);
+            if (scope) worker.authorize();
             if (turnId && workspace) turnFiles.admit(workspace.id, id, turnId, result);
             return json(response, 200, { ok: true, result });
           } catch (error) {
@@ -729,6 +741,7 @@ function parseArguments(arguments_: string[]): WebHostOptions {
     else if (argument === "--workspace") options.workspace = arguments_[++index];
     else if (argument === "--verification-directory") options.verificationDirectory = arguments_[++index];
     else if (argument === "--verification-controller-sha") options.verificationControllerSha = arguments_[++index];
+    else if (argument === "--github-review") options.githubReviewFile = arguments_[++index];
     else if (argument === "--candidate-config") options.candidateConfigFile = arguments_[++index];
     else if (argument === "--unsafe-allow-network") options.unsafeAllowNetwork = true;
     else throw new Error(`Unknown Web Host argument: ${argument}`);

@@ -3,6 +3,7 @@
   (:require [qi.attachments :as attachments]
             [qi.command :as command]
             [qi.resend :as resend]
+            [qi.session-controls :as controls]
             [qi.kernel :as kernel]
             [qi.history :as history]
             [qi.session-preferences :as preferences]
@@ -60,12 +61,16 @@
 (defn- session-summary [ctx]
   (let [store (kernel/require-service ctx :session/store)
         session (kernel/require-service ctx :agent/session)
-        events ((:events store))]
+        events ((:events store))
+        state ((:state session))
+        interactions (kernel/service ctx :interaction/remote)]
     {:session_id (:session-id store)
      :path (:path store)
      :cursor (or (:seq (last events)) 0)
      :lifecycle (session-lifecycle events)
-     :activity (if (= :idle (:phase ((:state session)))) :idle :working)
+     :activity (if (= :idle (:phase state)) :idle :working)
+     :active_run_id (:run-id state)
+     :pending_count (if-let [pending (:pending interactions)] (count (pending)) 0)
      :last_activity_at_ms (session-last-activity-ms store events)}))
 
 (defn- latest-system-prompt [events]
@@ -185,6 +190,7 @@
                          :params-schema params-schema
                          :result-schema result-schema
                          :handler handler}))]
+       (controls/register! ctx method! object-params #(background-jobs % ((:events store))))
        (method! "remote.methods" "Describe every registered remote method."
                 empty-params {:type "array"}
                 (fn [_] ((:methods registry))))
@@ -251,10 +257,15 @@
                 (fn [_] ((:tree store))))
        (method! "session.fork" "Fork the session to a host-selected destination."
                 (object-params
-                 {"destination" {:type "string" :minLength 1}}
+                 {"destination" {:type "string" :minLength 1}
+                  "at" (object-params {"session_id" {:type "string" :minLength 1}
+                                       "generation" {:type "integer" :minimum 0}
+                                       "seq" {:type "integer" :minimum 1}
+                                       "id" {:type "string" :minLength 1}}
+                                      "session_id" "generation" "seq" "id")}
                  "destination")
                 {:type "object"}
-                (fn [{:keys [destination]}] ((:fork! store) destination)))
+                (fn [{:keys [destination at]}] ((:fork! store) destination at)))
        (method! "turn.submit" "Start an agent turn asynchronously."
                 (object-params
                  {"message" attachments/content-schema

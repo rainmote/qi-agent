@@ -4,6 +4,7 @@ import { App } from "./App";
 import "./styles.css";
 import "./workspace-panel.css";
 import "./git-review.css";
+import "./session-review.css";
 import "./AutomationPanel.css";
 import "./orchestration.css";
 import "./harness.css";

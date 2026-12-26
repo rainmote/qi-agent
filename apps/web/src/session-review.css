@@ -1,0 +1,11 @@
+.session-review { font-size: 13px; padding-block: 4px; border-bottom: 1px solid var(--border-1); margin-bottom: 5px; }
+.session-review :is(div,form) { display: flex; gap: 4px; margin-block: 3px; }
+.session-review button, .session-review input { min-height: 32px; border-radius: 7px; padding: 5px 7px; color: inherit; }
+.session-review button { border: 0; background: transparent; cursor: pointer; }
+.session-review button:disabled { opacity: .55; cursor: default; }
+.session-review > div:first-child button { flex: 1; background: var(--input); border: 1px solid var(--border-2); }
+.session-review input { flex: 1; min-width: 0; background: var(--input); border: 1px solid var(--border-2); }
+.session-review button:hover, .session-review > div:first-child button[aria-pressed=true] { background: var(--accent-soft); color: var(--accent); }
+.session-review .review-result { display: grid; text-align: left; width: 100%; overflow-wrap: anywhere; gap: 3px; }
+.review-result span, .session-review p { color: var(--text-2); font-size: 12px; }
+.timeline-row[data-located] { outline: 2px solid var(--accent, #4285be); outline-offset: -2px; border-radius: 8px; }

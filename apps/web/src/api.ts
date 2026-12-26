@@ -1,5 +1,5 @@
 import { matchesResend, resendReceipt, type ResendIdentity } from "./resend";
-import type { ReviewHistory, ReviewPage } from "../../web-host/git-review";
+import type { ReviewResult } from "../../web-host/git-review";
 import { mutation } from "../../shared/methods";
 import { uiText as t } from "./i18n";
 import type { AttachmentRef, ChangeSet, FileListing, FilePreview } from "../../web-host/workspace-files";
@@ -61,12 +61,20 @@ function clearOperation(operation: PendingOperation) {
     sessionStorage.removeItem(storageKey(operation.sessionId));
   }
 }
+function checkChildReceipt(operation: PendingOperation, result: unknown) {
+  if (operation.method !== "subagent.followup") return;
+  const receipt = result as { accepted?: boolean; message_id?: string } | null;
+  if (receipt?.accepted !== true || !receipt.message_id || receipt.message_id !== operation.params.message_id)
+    throw unknownOutcome(operation);
+}
+
 async function submitOperation<T>(operation: PendingOperation): Promise<T> {
   sessionStorage.setItem(storageKey(operation.sessionId), JSON.stringify(operation));
   try {
     const result = await request<T>(`/api/sessions/${encodeURIComponent(operation.sessionId)}/rpc`, {
       method: "POST", body: JSON.stringify(operation),
     });
+    checkChildReceipt(operation, result);
     if (operation.params.resend) {
       const receipt = result as { accepted?: boolean; "run-id"?: string; resend?: unknown };
       if (receipt?.accepted !== true || !receipt["run-id"]
@@ -76,7 +84,7 @@ async function submitOperation<T>(operation: PendingOperation): Promise<T> {
     return result;
   } catch (error) {
     if ((error as { definitive?: boolean }).definitive && !uncertainOperation(error)
-      && !(operation.params.resend && (error as { data?: { status?: string } }).data?.status === "pending")) {
+      && !((operation.params.resend || operation.method === "subagent.followup") && (error as { data?: { status?: string } }).data?.status === "pending")) {
       clearOperation(operation);
       throw error;
     }
@@ -141,6 +149,7 @@ async function operationStatus(id: string): Promise<OperationStatus> {
   if (operation.params.resend) return reconcileResend(operation);
   const result = await request<OperationStatus>(
     `/api/sessions/${encodeURIComponent(id)}/operations/${encodeURIComponent(operation.commandId)}`);
+  if (result.status === "completed") checkChildReceipt(operation, result.result);
   if (result.status === "completed" || result.status === "failed") clearOperation(operation);
   return result;
 }
@@ -148,7 +157,7 @@ async function operationStatus(id: string): Promise<OperationStatus> {
 export const api = {
   workspaceFiles: {
     gitReview: (id: string, session: string, query: Record<string, string>, signal: AbortSignal) =>
-      request<ReviewHistory | ReviewPage>(`/api/workspaces/${encodeURIComponent(id)}/git-review?${new URLSearchParams({ ...query, session })}`, { signal }),
+      request<ReviewResult>(`/api/workspaces/${encodeURIComponent(id)}/git-review?${new URLSearchParams({ ...query, session })}`, { signal }),
     list: (id: string, path: string, signal: AbortSignal) => request<FileListing>(`/api/workspaces/${encodeURIComponent(id)}/files?path=${encodeURIComponent(path)}`, { signal }),
     search: (id: string, query: string, signal: AbortSignal) => request<FileListing>(`/api/workspaces/${encodeURIComponent(id)}/search?q=${encodeURIComponent(query)}`, { signal }),
     preview: (id: string, path: string, signal: AbortSignal) => request<FilePreview>(`/api/workspaces/${encodeURIComponent(id)}/preview?path=${encodeURIComponent(path)}`, { signal }),
@@ -179,6 +188,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify(input),
     }),
+  reviewHistory: (workspaceId: string, id: string, before: number, generation: number) =>
+    request<import("./history").HistoryPage>(`/api/sessions/${encodeURIComponent(id)}/rpc?workspace=${encodeURIComponent(workspaceId)}`, {
+      method: "POST", body: JSON.stringify({ method: "session.events", params: { before, generation, limit: 200 } }),
+    }),
+  review: (workspaceId: string, options: { query?: string; offset: number }, signal: AbortSignal) =>
+    request<import("../../shared/session-review").ReviewPage>("/api/session-review", {
+      method: "POST", signal, body: JSON.stringify({ workspaceId, ...options }),
+    }),
   listSessions: (workspaceId: string) =>
     request<SessionSummary[]>(`/api/sessions?workspace=${encodeURIComponent(workspaceId)}`),
   createSession: (workspaceId: string, name?: string, presetId?: string) =>
@@ -186,14 +203,14 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ workspaceId, name, presetId }),
     }),
-  openSession: (id: string) =>
+  openSession: (id: string, workspaceId?: string) =>
     request<{ session: SessionSummary; snapshot: SessionSnapshot; eventCursor?: string }>(
-      `/api/sessions/${encodeURIComponent(id)}/open`, { method: "POST", headers: { "x-qi-history": "1" }, body: "{}" }),
-  forkSession: (id: string, name?: string) =>
+      `/api/sessions/${encodeURIComponent(id)}/open${workspaceId ? "?workspace=" + encodeURIComponent(workspaceId) : ""}`, { method: "POST", headers: { "x-qi-history": "1" }, body: "{}" }),
+  forkSession: (id: string, name?: string, at?: { session_id: string; generation: number; seq: number; id: string }) =>
     request<{ session: SessionSummary; snapshot: SessionSnapshot; eventCursor?: string }>(
       `/api/sessions/${encodeURIComponent(id)}/fork`, {
         method: "POST", headers: { "x-qi-history": "1" },
-        body: JSON.stringify({ name }),
+        body: JSON.stringify({ name, at }),
       }),
   archiveSession: (id: string) => request<{ archived: boolean }>(
     `/api/sessions/${encodeURIComponent(id)}/archive`, { method: "POST", body: "{}" }),

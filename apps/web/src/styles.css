@@ -473,6 +473,8 @@ svg { flex: 0 0 auto; }
 .interruption-card pre { max-height: 16rem; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 .run-outcome.failed { border-color: var(--danger); color: var(--danger); }
 .run-outcome .button { display: block; margin-top: 8px; }
+.turn-branch { display: inline-block; margin-inline-start: 12px; vertical-align: top; }
+.turn-branch summary { cursor: pointer; color: var(--text-2); }
 .context-snapshot { margin: 0 0 18px; color: var(--text-2); font-size: 12px; }
 .context-snapshot summary { cursor: pointer; }
 .context-snapshot p { margin: 8px 0; }

@@ -1,7 +1,9 @@
+import { checkContextBranch } from "./context-branch-browser.mjs";
 // Production DOM + deterministic worker protocol. Driven by headless-e2e.mjs.
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { setupControls } from './session-controls-browser.mjs';
 import { transcriptSpecs } from './ui-cases.mjs';
 import { recoveryEvents, checkRecovery } from './recovery-browser.mjs';
 import { transcript, progress, answer, commandSummaries, summaryOutput } from './fixtures/transcript.mjs';
@@ -73,6 +75,7 @@ try {
       const events = recoveryEvents(row.kind, module.workspaceId) ?? transcript({ active, summaries: row.kind === 'summary', failure: row.kind === 'failure', extraCalls: row.kind === 'scroll' ? 24 : 0 });
       controls.snapshotOverride = { ...snapshot('A', 0), events, cursor: { generation: 1, sequence: events.length },
         state: { phase: active ? 'tool' : 'idle', revision: 2 } };
+      const testControls = row.kind === 'controls' && await setupControls(page, controls);
       if (row.kind === 'paged-recovery') {
         const data = { id: 'q', kind: 'follow-up', message: 'draft from earlier run' };
         const job = { 'job-id': 'job-123456', description: 'Build', 'session-id': 'A' };
@@ -98,6 +101,22 @@ try {
             versions: { append: 'a'.repeat(24) } } },
         ] };
       }
+      if (row.kind === 'review') {
+        const full = snapshot('A', 400);
+        const history = { generation: 0, head: 400, before: 201, more: true, runs: [], calls: [], queues: [], jobs: [],
+          totals: { turns: 100, calls: 0, steps: 0, durationMs: 0 } };
+        controls.snapshotOverride = { ...full, history, events: full.events.slice(200) };
+        controls.historyPage = { ...full, history: { ...history, before: 1, more: false }, events: full.events.slice(0,200) };
+        let count = 0;
+        controls.queries = [];
+        await page.route('**/api/session-review', async route => {
+          const { workspaceId, query } = route.request().postDataJSON();
+          const item = { workspaceId, sessionId: 'A', name: '会话A', generation: 0, eventId: 'A-21', seq: 22 };
+          if (query) controls.queries.push(query);
+          const items = query ? [{ ...item, state: 'assistant', excerpt: query }] : count++ ? [] : [{...item, state:'offline'}];
+          await route.fulfill({ json: { ok: true, result: { items, next: null, incomplete: Boolean(query) } } });
+        });
+      }
       if (row.kind === 'history') {
         const full = snapshot('A', 10000);
         full.events.forEach(event => { event.data.message.content = 'x'.repeat(180); });
@@ -120,7 +139,14 @@ try {
       await page.evaluate(() => document.fonts.ready);
       await settle(page);
 
-      if (['draft', 'interruption', 'resend'].includes(row.kind)) {
+      if (testControls) {
+        await testControls(check);
+        controls.jobs = [];
+        await dispatch(page, [{ id: 'clear-children', seq: events.length + 1, type: 'session/clear', data: {} }]);
+        await page.locator('.session-subagents-trigger').waitFor({ state: 'detached' });
+        assert.equal(await page.getByText('fresh evidence').count(), 0);
+      }
+      else if (['draft', 'interruption', 'resend'].includes(row.kind)) {
         await checkRecovery({ page, controls, kind: row.kind, check, dispatch, module });
       } else if (row.kind === 'paged-recovery') {
         const restore = page.getByRole('button', { name: '恢复到草稿' });
@@ -164,6 +190,26 @@ try {
         await page.locator('[data-row-id="old"] summary').click();
         check('legacy gap', (await page.locator('[data-row-id="old"]').innerText()).includes('缺少逐步来源'));
         check('no credential text', !(await page.locator('body').textContent()).includes('sk-test-DO-NOT-RECORD'));
+        await checkContextBranch(page, controls, initial);
+      } else if (row.kind === 'review') {
+        const panel = page.locator('.session-review');
+        await panel.getByText('待处理', { exact:true }).click();
+        await panel.locator('.review-result').waitFor();
+        check('offline status', (await panel.innerText()).includes('离线'));
+        await panel.getByText('刷新列表').click();
+        await panel.getByText('暂无待处理事项').waitFor();
+        check('empty after refresh', await panel.locator('.review-result').count() === 0);
+        await panel.getByText('正文搜索').click();
+        await panel.locator('input').fill('A-controlled-message-21');
+        check('explicit search', controls.queries.length === 0);
+        await panel.locator('input').press('Enter');
+        await panel.getByText('部分会话历史无法核实，已从结果中排除。').waitFor();
+        await panel.locator('.review-result').click();
+        const hit = page.locator('[data-located][data-row-id="A-21"]');
+        await hit.waitFor();
+        await settle(page);
+        const rect = await hit.boundingBox(), view = await page.locator('.timeline').boundingBox();
+        check('early message visible', rect.y >= view.y && rect.y < view.y + view.height && controls.queries.length === 1);
       } else if (row.kind === 'history') {
         await page.locator('[data-row-id="A-9999"]').waitFor();
         row.metrics.pagedMs = firstScreen;
@@ -183,16 +229,45 @@ try {
         check('stable anchor', row.metrics.drift <= 8);
       } else if (row.kind === 'git') {
         const ids = ['a', 'b', 'c'].map(c => c.repeat(40));
-        let generation = 0;
+        let generation = 0, github = 0;
+        await page.route('**/git-review-display', async route => {
+          assert.equal(route.request().method(), 'POST');
+          const { nonce, watch, authorization, session } = route.request().postDataJSON();
+          assert.equal(session, 'A');
+          assert.equal(watch, 'fixture-watch');
+          assert.equal(nonce, 'fixture-confirmation');
+          assert.equal(authorization, 'local');
+          await route.fulfill({ status: 202, json: { ok: true } });
+          await page.evaluate(data => {
+            const stream = window.sources.findLast(s => !s.closed && s.url.includes('/git-review-events?'));
+            stream?.dispatchEvent(new MessageEvent('display', { data: JSON.stringify(data) }));
+          }, { id: watch, nonce, authorization });
+        });
         await page.route('**/git-review?*', async route => {
           const params = new URL(route.request().url()).searchParams;
           assert.equal(route.request().method(), 'GET');
           assert.equal(params.get('session'), 'A');
           const base = params.get('base'), head = params.get('head'), page = Number(params.get('page'));
-          const result = !base ? { commits: ids.slice(0, generation ? 3 : 2).reverse().map(id => ({ id, subject: 'fixture' })) }
+          if (params.has('authorization')) {
+            assert.equal(params.get('authorization'), 'local');
+            assert.equal(params.get('watch'), 'fixture-watch');
+            return route.fulfill({ json: { ok: true, result: { authorized: true, authorization: 'local', nonce: 'fixture-confirmation' } } });
+          }
+          if (params.has('pr')) {
+            assert.equal(params.get('pr'), '7');
+            assert.equal(params.get('repository'), 'fixture/repo');
+            github++;
+            if (github === 4) return route.fulfill({ status: 403, json: { ok: false, error: { message: '授权已撤销' } } });
+            const discussion = { authorization: 'local', repository: 'fixture/repo', number: 7, title: 'Review title', base: ids[0], head: ids[1],
+              unavailable: github === 3, comments: github !== 1 ? [] : [
+                { path: 'readme.md', side: 'RIGHT', line: 1, body: 'current comment', stale: false },
+                { path: 'readme.md', side: 'RIGHT', line: 1, body: 'old comment', stale: true }] };
+            return route.fulfill({ json: { ok: true, result: { discussion } } });
+          }
+          const result = !base ? { candidate: { id: 'coding-fixture', base: ids[0] }, commits: ids.slice(0, generation ? 3 : 2).reverse().map(id => ({ id, subject: 'fixture' })) }
             : { base, head, page, pages: 2, total: 21, omitted: 0,
               files: [{ path: page ? 'image.bin' : 'readme.md', index: page * 20, status: 'A' }],
-              detail: params.has('file') ? { index: page * 20, binary: !!page, diff: page ? '' : '+fixture-line' } : undefined };
+              detail: params.has('file') ? { index: page * 20, binary: !!page, diff: page ? '' : github ? '@@ -0,0 +1 @@\n+fixture-line' : '+fixture-line' } : undefined };
           await route.fulfill({ json: { ok: true, result } });
         });
         await page.keyboard.press('Alt+Shift+KeyF');
@@ -204,20 +279,48 @@ try {
         check('two commit selectors', await from.inputValue() === ids[0] && await to.inputValue() === ids[1]);
         await panel.locator('.git-file').click();
         check('patch visible', await panel.locator('pre').innerText() === '+fixture-line');
-        await panel.getByRole('checkbox').check();
+        const recheck = panel.getByRole('checkbox', { name: '展示前再向 GitHub 只读核对一次权限和提交', exact: true });
+        assert.equal(await recheck.isChecked(), false);
+        assert.match(await panel.locator('.git-discussion p[id]').innerText(), /多读一次 PR 元数据.*不会在后台轮询.*15 秒.*短暂显示/);
+        await panel.getByRole('checkbox', { name: '已审阅 readme.md', exact: true }).check();
         generation++;
         await page.locator('.workspace-tabs').getByText('刷新').click();
         await panel.getByText('已审阅 0 / 21').waitFor();
-        const fresh = await to.inputValue() === ids[2] && !await panel.getByRole('checkbox').isChecked();
+        const fresh = await to.inputValue() === ids[2] && !await panel.getByRole('checkbox', { name: '已审阅 readme.md', exact: true }).isChecked();
         await from.selectOption(ids[0]);
         await to.selectOption(ids[1]);
         await panel.getByText('已审阅 1 / 21').waitFor();
-        check('progress scoped to pair', fresh && await panel.getByRole('checkbox').isChecked());
+        check('progress scoped to pair', fresh && await panel.getByRole('checkbox', { name: '已审阅 readme.md', exact: true }).isChecked());
         await panel.getByText('下一页').click();
         await panel.getByText(/image.bin/).click();
         await panel.getByText('二进制文件').waitFor();
         check('pagination and binary', await panel.getByText('上一页').isEnabled() &&
           await panel.evaluate(node => node.scrollWidth <= node.clientWidth + 1));
+        check('candidate identity', github === 0 && (await panel.innerText()).includes('coding-fixture'));
+        await panel.getByLabel('GitHub 仓库').fill('fixture/repo');
+        await panel.getByLabel('PR 编号').fill('7');
+        const load = panel.getByRole('button', { name: '读取 PR 讨论' });
+        await load.click();
+        await panel.getByText('Review title', { exact: true }).waitFor();
+        await panel.getByText(/readme.md/).first().waitFor();
+        await panel.locator('.git-file').click();
+        await panel.locator('.git-inline').waitFor();
+        check('manual line discussion', github === 1 && await panel.locator('.git-inline').count() === 1 &&
+          (await panel.locator('.git-inline').innerText()).includes('current comment') &&
+          (await panel.innerText()).includes('已过期') && (await panel.innerText()).includes('old comment'));
+        await page.evaluate(() => window.sources.findLast(s => !s.closed && s.url.includes('/git-review-events?'))
+          .dispatchEvent(new Event('error')));
+        await panel.getByRole('alert').waitFor();
+        assert.equal(await panel.locator('.git-inline').count(), 0);
+        assert.equal(await panel.getByText('Review title', { exact:true }).count(), 0);
+        await load.click();
+        await panel.getByText('没有可显示的行评论').waitFor();
+        await load.click();
+        await panel.getByText(/本地提交对象不可用/).waitFor();
+        await load.click();
+        await panel.getByText(/授权已撤销/).waitFor();
+        check('missing objects and revoked', github === 4 && !(await panel.innerText()).includes('Review title') &&
+          !await panel.locator('.git-inline').count());
       } else if (row.kind === 'jobs') {
         await page.getByRole('button', { name: '会话信息' }).click();
         const panel = page.getByRole('region', { name: '后台作业' });
@@ -228,6 +331,10 @@ try {
           ['job/completed', { ...a, status: 'completed' }]].map(([type, data], i) =>
           ({ id: 'job' + i, seq: events.length + i + 1, type, data })), 'tool');
         await panel.getByText('已取消').waitFor();
+        // WebKit can report a visible child while the drawer still has empty
+        // rendered text. Wait for both receipts before checking their pairing.
+        await panel.getByText('已完成', { exact: true }).waitFor();
+        await page.waitForFunction(node => node.innerText.length > 0, await panel.elementHandle());
         check('only background jobs', await panel.locator('dt').count() === 2);
         check('terminal receipts retained', /检查项目\s*已完成/.test(await panel.innerText()) &&
           /12345678\s*已取消/.test(await panel.innerText()));
@@ -322,7 +429,7 @@ try {
         check('last tool reachable', /VERIFIED/.test(await page.locator('.tool-details').innerText()));
       }
       check('no horizontal overflow', await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
-      check('no runtime mutation', controls.rpcRequests.every(request => ['trust.status', 'runtime.status', 'plugins.ui-slots',
+      check(testControls ? 'no unrelated mutation' : 'no runtime mutation', controls.rpcRequests.every(request => ['job.list', 'trust.status', 'runtime.status', 'plugins.ui-slots',
         'plugins.list', 'subagent.status', 'policy.status', 'context.status', 'model.list', 'session.snapshot', 'session.events'].includes(request.method)));
       row.screenshot = `${row.id}.png`;
       await page.screenshot({ path: resolve(output, row.screenshot), fullPage: true, animations: 'disabled' });

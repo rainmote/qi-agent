@@ -198,6 +198,33 @@
           (is (thrown? Exception (select! 0 (subvec names 0 2))))
           (reset! approved :allow)
           (select! 0 (subvec names 0 2)) (select! 1 [(last names)])
+          (let [before (status) version (:version before)
+                add {:version version :servers [{:id "c" :url "https://three.example/mcp"}]}
+                prior @calls]
+            (is (string? version))
+            (is (thrown? Exception (invoke "mcp.add" (assoc-in add [:servers 0 :id] "a"))))
+            (is (thrown? Exception (invoke "mcp.add" (assoc-in add [:servers 0 :command] "sh"))))
+            (reset! approved :deny)
+            (is (thrown? Exception (invoke "mcp.add" add)))
+            (is (= before (status)))
+            (reset! approved :allow)
+            ;; Keep the real connection and selection while a legacy full
+            ;; replacement waits for approval and loses to a newer addition.
+            (let [entered (promise) release (promise)
+                  _ (add-watch approvals :legacy
+                               (fn [_ _ _ _]
+                                 (when-not (realized? entered)
+                                   (deliver entered true) (deref release 5000 nil))))
+                  old (future (try (invoke "mcp.import" config) (catch Exception e (ex-message e))))
+                  _ (is (true? (deref entered 2000 false)))
+                  after (try (invoke "mcp.add" add) (finally (deliver release true) (remove-watch approvals :legacy)))]
+              (is (str/includes? (str (deref old 3000 :timeout)) "changed during approval"))
+              (is (thrown? Exception (invoke "mcp.import" (assoc config :version version))))
+              (is (= (:servers before) (take 2 (:servers after))))
+              (is (= [false [] []] ((juxt :connected :tools :selected) (last (:servers after)))))
+              (is (= prior @calls))
+              (is (thrown? Exception (invoke "mcp.add" (assoc-in add [:servers 0 :id] "d"))))
+              (is (= after (status)))))
           (reset! next-call (first names))
           (run "invoke")
           (is (= [(set names) (set names)] (vec (rest @requests))))
@@ -224,3 +251,24 @@
           (is (empty? (last @requests)))
           (is (= 1 (count (filter #(= "tools/call" (second %)) @calls))))))
       (finally (kernel/dispose-all! ctx) ((:stop a)) ((:stop b)) (fs/delete-tree directory)))))
+
+(deftest incremental-import-rechecks-the-version-after-approval
+  (let [{:keys [ctx runtime approvals]} (fixture {})
+        invoke (:invoke! (kernel/service ctx :remote/registry))
+        version (:version ((:status runtime)))
+        entered (promise) release (promise)]
+    (try
+      (add-watch approvals :barrier
+                 (fn [_ _ _ records]
+                   (when (= 1 (count records))
+                     (deliver entered true)
+                     (deref release 5000 nil))))
+      (let [add (fn [id] (invoke "mcp.add" {:version version :servers [{:id id :url "https://docs.example/mcp"}]}))
+            late (future (try (add "late") (catch Exception e (ex-message e))))]
+        (is (= true (deref entered 2000 nil)))
+        (let [accepted (add "first")]
+          (deliver release true)
+          (is (re-find #"changed during approval" (deref late 3000 "")))
+          (is (= ["first"] (mapv :id (:servers accepted))))
+          (is (= accepted ((:status runtime))))))
+      (finally (deliver release true) (kernel/dispose-all! ctx)))))

@@ -3,6 +3,7 @@ import type { DurableEvent } from "./types";
 type Fact = Record<string, unknown> & { event_id: string; seq: number; at: string };
 export interface HistoryBoundary {
   generation: number;
+  checkout?: string | null;
   origin?: { id: string; seq: number } | null;
   head: number;
   before: number;

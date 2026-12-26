@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, opendir, realpath, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import type { Discussion } from "./github-review.js";
 import { allowedPath } from "./workspace-files.js";
 
 const execute = promisify(execFile);
@@ -16,14 +17,15 @@ export interface ReviewPage {
   files: ReviewFile[];
   detail?: { index: number; binary: boolean; truncated: boolean; diff: string };
 }
-export interface ReviewHistory { commits: { id: string; subject: string }[] }
+export type ReviewResult = ReviewHistory | ReviewPage | { discussion: Discussion } | { authorized: true; authorization: string; nonce?: string };
+export interface ReviewHistory { candidate?: { id: string; base: string }; commits: { id: string; subject: string }[] }
 
 function number(value: string | null) {
   if (value === null || !/^(0|[1-9]\d{0,4})$/.test(value)) throw new Error("Invalid review index");
   return Number(value);
 }
 
-async function repository(root: string) {
+export async function reviewRepository(root: string) {
   const git = join(root, ".git"), objects = join(git, "objects");
   for (const dir of [root, git, objects]) {
     if (await realpath(dir) !== dir || !(await lstat(dir)).isDirectory()) throw new Error("Open a standalone repository root");
@@ -60,12 +62,12 @@ function entries(raw: Buffer) {
 
 // The only command using repository configuration resolves HEAD. All object reads
 // run with private metadata, no worktree, refs, local drivers or remote settings.
-export async function gitReview(root: string, query: URLSearchParams): Promise<ReviewHistory | ReviewPage> {
+export async function gitReview(root: string, query: URLSearchParams, detachedTip?: string, discussion?: Discussion): Promise<ReviewResult> {
   if (active >= 3) throw new Error("Git review busy");
   active++;
   let scratch: string | undefined;
   try {
-    const { git, objects } = await repository(root);
+    const { git, objects } = await reviewRepository(root);
     const dir = scratch = await mkdtemp(join(tmpdir(), "qi-review-"));
     const deadline = Date.now() + 6000;
     async function run(args: string[], source = false, patch = false): Promise<Buffer> {
@@ -88,7 +90,7 @@ export async function gitReview(root: string, query: URLSearchParams): Promise<R
     }
     const base = query.get("base"), head = query.get("head");
     const history = base === null && head === null;
-    const tip = history ? (await run(["rev-parse", "--verify", "HEAD"], true)).toString().trim() : head;
+    const tip = history ? detachedTip ?? (await run(["rev-parse", "--verify", "HEAD"], true)).toString().trim() : head;
     if (!tip || !oid.test(tip)) throw new Error("Expected a full commit ID");
     await mkdir(join(dir, "refs"));
     await writeFile(join(dir, "HEAD"), "ref: refs/heads/unused\n");
@@ -102,7 +104,12 @@ export async function gitReview(root: string, query: URLSearchParams): Promise<R
     }
     if (!base || !head || !oid.test(base) || base.length !== head.length) throw new Error("Select two full commit IDs");
     for (const id of [base, head]) {
-      if ((await run(["cat-file", "-t", id])).toString().trim() !== "commit") throw new Error("Expected a commit");
+      const type = await run(["cat-file", "-t", id]).catch(error => {
+        if (!discussion) throw error;
+        return null;
+      });
+      if (!type) return { discussion: { ...discussion!, unavailable: true, comments: [] } };
+      if (type.toString().trim() !== "commit") throw new Error("Expected a commit");
     }
     const raw = await run(["diff-tree", "-r", "--raw", "-z", "--no-abbrev", "--no-ext-diff", "--no-textconv",
       "--ignore-submodules=none", "-M", "-l200", base, head, "--"]);
@@ -112,6 +119,16 @@ export async function gitReview(root: string, query: URLSearchParams): Promise<R
     const visible = files.slice(page * pageSize, (page + 1) * pageSize);
     const result: ReviewPage = { base, head, page, pages, total: files.length, omitted,
       files: visible.map(({ index, path, from, status }) => ({ index, path, from, status })) };
+    if (discussion) {
+      const paths = new Set(files.map(f => f.path));
+      // GitHub's old side is the merge base. Only align it when it is
+      // provably the same object as the selected base.
+      const sameLeft = !discussion.comments.some(c => !c.stale && c.side === "LEFT") ||
+        await run(["merge-base", base, head]).then(bytes => bytes.toString().trim() === base, () => false);
+      const comments = discussion.comments.map(comment =>
+        paths.has(comment.path) && (comment.side === "RIGHT" || sameLeft) ? comment : { ...comment, stale: true });
+      return { discussion: { ...discussion, comments } };
+    }
     if (!query.has("file")) return result;
     const index = number(query.get("file")), file = visible.find(item => item.index === index);
     if (!file) throw new Error("File outside this page");

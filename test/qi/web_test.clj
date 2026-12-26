@@ -181,3 +181,34 @@
         (append! "session/clear" {})
         (is (empty? (:background_jobs (rpc "session.snapshot" {:limit 1})))))
       (finally (kernel/dispose-all! ctx)))))
+
+(deftest background-controls-require-current-manager-and-visible-id
+  (let [ctx (plugin/boot! {:plugins [{:ns 'qi.plugins.session :config {:ephemeral true :path nil}}
+                                     {:ns 'qi.plugins.mock} {:ns 'qi.plugins.runtime}
+                                     {:ns 'qi.plugins.remote-registry} {:ns 'qi.plugins.remote-api}]})
+        rpc (:invoke! (kernel/service ctx :remote/registry))
+        test-ctx (kernel/plugin-context ctx :test/jobs)
+        mode (atom :deny) kills (atom [])
+        job {:job-id "j" :status :running :command "private" :output-chars 20}
+        params {:job_id "j" :manager_id "current"}]
+    (try
+      (kernel/register-service! test-ctx :approval/policy {:status #(hash-map :mode @mode)})
+      (kernel/register-service! test-ctx :execution/jobs
+       {:manager-id "current" :list (constantly [job]) :limits {:max-read-chars 4}
+        :kill! (fn [id] (swap! kills conj id) (assoc job :status :cancelling))
+        :output (fn [{:keys [offset limit]} _]
+                  (assoc job :output "tail" :offset offset :next-offset (+ offset limit)))})
+      (is (= "current" (try (:manager_id (rpc "job.list" {})) (catch Exception _ nil))))
+      (is (= {:output "tail" :status :running :offset 16 :next-offset 20}
+             (rpc "job.output" params)))
+      (is (thrown? Exception (rpc "job.stop" (assoc params :confirmed true))))
+      (reset! mode :allow)
+      (doseq [bad [params (assoc params :confirmed false) (assoc params :confirmed true :pid 2)
+                   (assoc params :confirmed true :manager_id "old") (assoc params :confirmed true :job_id "foreign")]]
+        (is (thrown? Exception (rpc "job.stop" bad))))
+      (is (= {:status :cancelling :job-id "j"} (rpc "job.stop" (assoc params :confirmed true))))
+      (rpc "session.clear" {})
+      (is (thrown? Exception (rpc "job.output" params)))
+      (is (thrown? Exception (rpc "job.stop" (assoc params :confirmed true))))
+      (is (= ["j"] @kills))
+      (finally (kernel/dispose-all! ctx)))))

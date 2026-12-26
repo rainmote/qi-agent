@@ -56,6 +56,7 @@ test("trusted HTTP review pins commits, matches Git and never runs configured he
   }
   assert.deepEqual((await read()).commits.map((c: any) => c.id), [head, base]);
   const pair = `&base=${base}&head=${head}`;
+  assert.equal((await request("&repository=other/repo&pr=7")).status, 400, "unapproved PR associations must fail closed");
   const page = await read(pair);
   assert.equal(page.files.map((f: any) => [f.status, f.from, f.path].filter(Boolean).join("\t")).join("\n"), expected);
   for (const file of page.files) {

@@ -20,7 +20,19 @@ function deferred(){let resolve;const promise=new Promise(r=>resolve=r);return {
 async function fixture(initialCount=2, pageOptions={}){
  const page=await browser.newPage({viewport:{width:1440,height:1000},...pageOptions});
  page.on('pageerror',e=>errors.push(e.message));
- await page.addInitScript(()=>{if(window===window.top&&!localStorage.getItem('qi-agent.transcript-view'))localStorage.setItem('qi-agent.transcript-view','standard');window.sources=[];window.EventSource=class extends EventTarget{constructor(url){super();this.url=url;window.sources.push(this);queueMicrotask(()=>this.dispatchEvent(new Event('ready')));}close(){this.closed=true;}}});
+ await page.addInitScript(()=>{if(window===window.top&&!localStorage.getItem('qi-agent.transcript-view'))localStorage.setItem('qi-agent.transcript-view','standard');window.sources=[];window.EventSource=class extends EventTarget{
+   static OPEN=1;
+   constructor(url){
+     super();this.url=url;window.sources.push(this);
+     queueMicrotask(()=>{
+       if(this.closed)return;
+       this.readyState=1;
+       if(url.includes('/git-review-events?'))this.dispatchEvent(new MessageEvent('grant',{data:JSON.stringify({id:'fixture-watch',authorization:'local'})}));
+       else this.dispatchEvent(new Event('ready'));
+     });
+   }
+   close(){this.closed=true;this.readyState=2;}
+ }});
  const controls={policySelections:[],rejectPolicy:false,holdSnapshot:null,holdOpen:null,holdPolicy:null,holdModels:null,holdCatalog:null,catalogGates:[],additionalSessions:[],forks:0,snapshotOverride:null,dropFollowUp:false,dropSteer:false,steers:[],followUps:[],rpcRequests:[],modelCatalog:models,providerSaves:0,providerRetries:0,dropSubmit:false,rejectSubmit:false,uploads:[],submissions:[],operationStatus:"completed",preferenceEvents:{A:[],B:[]},rejectPreference:false,verification:undefined};
  const sessionSnapshot=(id,n=2)=>{const value=snapshot(id,n);value.events.push(...controls.preferenceEvents[id]);if(controls.trustStates)value.trust=controls.trustStates[id];return value;};
  const sessionList=()=>controls.sessions||[...sessions,...controls.additionalSessions];
@@ -54,6 +66,7 @@ async function fixture(initialCount=2, pageOptions={}){
    else if(method==='runtime.status') result=controls.runtimeStatus||{plugins:[],tools:[],commands:[]};
    else if(method==='plugins.ui-slots') result={slots:[]};
    else if(method==='plugins.list') result={plugins:[]};
+   else if(method==='job.list') result={jobs:[]};
    else if(method==='subagent.status') result={providers:[],jobs:controls.jobs || []};
    else if(method==='policy.status') {result=policy;if(id===controls.holdPolicy?.id){held=controls.holdPolicy;result={...policy,mode:'allow'};}}
    else if(method==='policy.select') {controls.policySelections.push(route.request().postDataJSON());if(controls.rejectPolicy){controls.rejectPolicy=false;await route.fulfill({status:400,json:{ok:false,error:{message:'Fixture policy rejected'}}});return;}result={mode:route.request().postDataJSON().params.mode};}

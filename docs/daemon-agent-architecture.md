@@ -193,6 +193,8 @@ session 现在沿三条互不替代的轴公开状态：
 | `activity` | `working / idle` | 当前 agent loop 是否仍在执行 |
 | `residency` | `resident / inactive / stopped` | worker/child runtime 是否还驻留内存 |
 
+`session.summary` 增加 `active_run_id` 和 `pending_count`，仅在取得在线 worker 的摘要时由 `agent.list` 转交。前者在空闲时为 null，后者含直接命令产生的待确认操作。字段不包含交互正文，也不存为持久在线状态。Web 按工作区路径、会话路径、会话 ID 与运行 ID 关联，失联时不凭历史请求恢复审批。查询目录使用禁止启动 daemon 的控制连接。
+
 正常闲置回收只把 `resident` 变为 `inactive`。它不会归档或删除 session JSONL、artifact、durable state
 与 retained-child roster。后续 attach、agent message、schedule tick 或其他需要 runtime 的命令会从原 session
 惰性恢复；`session_id` 保持不变，worker `generation` 递增。显式 `qi-agent stop`/`qi-agent shutdown` 才把 lifecycle

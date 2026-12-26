@@ -232,6 +232,8 @@ export function applyHostEvent(projection: Projection, envelope: HostEvent): Pro
     const preferences = event.type === "session/preferences"
       ? event.data as SessionSnapshot["preferences"] : projection.preferences;
     const history = projection.history && { ...projection.history, head: Math.max(projection.history.head, event.seq) };
+    if (history && appending && event.type === "session/compaction" && event.data.checkout_event_id)
+      history.checkout = event.id;
     const next = { ...projection, history, jobSnapshot: event.type === "session/clear" ? undefined : projection.jobSnapshot, preferences, events, eventIds: projection.eventIds.add(event.id), timeline,
       clearedRunIds: cleared, summary: addSummary(projection.summary, event) };
     return event.type === "agent/run/end" || event.type === "agent.run/end" ? withOutcome(next, event.data)

@@ -4,7 +4,7 @@ import type { PluginRpc } from "./PluginPanel";
 import { previewCodexMcp, type McpEndpoint } from "./mcp-import";
 
 type Server = {
-  id: string; connected: boolean; "on-demand": boolean; generation: string | null;
+  id: string; "import-url"?: string; connected: boolean; "on-demand": boolean; generation: string | null;
   tools: string[]; selected: string[]; "catalog-stale": boolean; uncertain: boolean; error?: string;
 };
 type Action = (method: string, params?: Record<string, unknown>) => Promise<void>;
@@ -45,18 +45,26 @@ export function McpPanel({ rpc, readOnly }: { rpc: PluginRpc; readOnly: boolean 
   const [source, setSource] = useState("");
   const [preview, setPreview] = useState<McpEndpoint[]>([]);
   const [servers, setServers] = useState<Server[]>();
+  const [version, setVersion] = useState<string>();
+  const classify = (entry: McpEndpoint) => {
+    const existing = servers?.find(server => server.id === entry.id);
+    return !existing ? "add" : existing["import-url"] === entry.url ? "same" : "conflict";
+  };
+  const additions = preview.filter(item => classify(item) === "add");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const act: Action = async (method, params = {}) => {
     if (busy || (readOnly && method !== "mcp.status")) return;
     setBusy(true); setError("");
     try {
-      const result = await rpc(method, params) as { servers: Server[] };
+      const result = await rpc(method, params) as { servers: Server[]; version: string };
       setServers(result.servers);
-      if (method === "mcp.import") setPreview([]);
+      setVersion(result.version);
+      if (method === "mcp.add" || method === "mcp.status") setPreview([]);
     } catch {
-      setServers(undefined);
-      setError(t("操作未确认，请先重新读取状态。"));
+      setServers(undefined); setVersion(undefined); setPreview([]);
+      setError(method === "mcp.add" ? t("未确认新增。请重新读取状态，检查同名冲突或配置变化后再预览。")
+        : t("操作未确认，请先重新读取状态。"));
     } finally { setBusy(false); }
   };
   const parse = () => {
@@ -74,15 +82,18 @@ export function McpPanel({ rpc, readOnly }: { rpc: PluginRpc; readOnly: boolean 
       placeholder={'[mcp_servers.docs]\nurl = "https://docs.example/mcp"'}
       disabled={busy || readOnly} onChange={e => { setSource(e.target.value); setPreview([]); setError(""); }} /></label>
     <div className="management-actions">
-      <button className="button ghost" disabled={!source || busy || readOnly} onClick={parse}>{t("预览配置")}</button>
+      <button className="button ghost" disabled={!source || busy || readOnly || !servers || !version} onClick={parse}>{t("预览配置")}</button>
       <button className="button ghost" disabled={busy} onClick={() => void act("mcp.status")}>{t("重新读取状态")}</button>
     </div>
     {error && <p role="alert">{error}</p>}
     {!!preview.length && <>
-      <p>{t("将断开并替换本会话全部 MCP 服务器，不自动连接。")}</p>
-      {preview.map(s => <p key={s.id}><strong>{s.id}</strong> <code>{s.url}</code></p>)}
+      <p>{t("只添加新增项，保留已有连接和工具选择。冲突项不会覆盖。")}</p>
+      {(servers?.length ?? 0) + additions.length > 32 && <p role="alert">{t("服务器总数不能超过 32 台。")}</p>}
+      {preview.map(s => <p key={s.id}><strong>{s.id}</strong> · {classify(s) === "add" ? t("新增") :
+        classify(s) === "same" ? t("保持不变") : t("冲突，跳过")} <code>{s.url}</code></p>)}
       <div className="management-actions">
-        <button className="button primary" disabled={busy || readOnly || !servers} onClick={() => void act("mcp.import", { servers: preview })}>{t("确认替换配置")}</button>
+        <button className="button primary" disabled={busy || readOnly || !version || !additions.length || (servers?.length ?? 0) + additions.length > 32}
+          onClick={() => void act("mcp.add", { version, servers: additions })}>{t("确认新增 {0} 台", additions.length)}</button>
         <button className="button ghost" disabled={busy} onClick={() => setPreview([])}>{t("取消")}</button>
       </div>
     </>}

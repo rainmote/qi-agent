@@ -48,6 +48,15 @@
     (throw (ex-info "Expected a credential-free HTTPS /mcp endpoint or loopback HTTP" {})))
   {:id id :url url :transport :streamable-http})
 
+(defn- versioned [servers]
+  (with-meta servers {:version (str (random-uuid))}))
+
+(def ^:private import-schema
+  {:type "object" :required ["servers"] :additionalProperties false
+   :properties {:servers {:type "array" :minItems 1 :maxItems 32
+                          :items {:type "object" :required ["id" "url"] :additionalProperties false
+                                  :properties {:id {:type "string"} :url {:type "string"}}}}}})
+
 (defn- fingerprint [value]
   (apply str (map #(format "%02x" (bit-and 255 %))
                   (.digest (MessageDigest/getInstance "SHA-256")
@@ -152,9 +161,11 @@
      (when-not (= (count servers) (count (distinct (map :id servers))))
        (throw (ex-info "MCP server ids must be unique" {})))
      (let [world (kernel/require-service ctx :execution/world)
-           configs (atom (into {} (map (juxt :id identity) servers)))
+           configs (atom (versioned (into {} (map (juxt :id identity) servers))))
            states (atom {}) active? (atom true) lifecycle (Object.)
-           status (fn [] {:servers (mapv (fn [[id config]]
+           status (fn [] (let [snapshot @configs]
+                           {:version (:version (meta snapshot))
+                            :servers (mapv (fn [[id config]]
                                           (let [state (get @states id) client (:client state)]
                                             {:id id :transport (name (:transport config))
                                              :enabled (true? (:enabled config))
@@ -163,10 +174,12 @@
                                              :catalog-stale (boolean (some-> state :stale deref))
                                              :tools (mapv :public-name (:catalog state))
                                              :on-demand (true? (:on-demand config))
+                                             ;; Only imported entries have passed the credential-free URL validator.
+                                             :import-url (when (:on-demand config) (:url config))
                                              :generation (:epoch state)
                                              :selected (vec (:selected state))
                                              :uncertain (boolean (:uncertain state))
-                                             :error (:error state)})) (sort-by key @configs))})
+                                             :error (:error state)})) (sort-by key snapshot))}))
            require-trust! (fn []
                             (kernel/require-service ctx :tool/policy)
                             (kernel/require-service ctx :approval/request)
@@ -334,7 +347,11 @@
                       :text (str "[External untrusted MCP resource from " id "]\n"
                                  (bounded (str/join "\n" (map #(or (:text %) "[Binary resource omitted]") (:contents result))) max-output-chars))})))
            replace-config!
-           (fn [entries on-demand?]
+           (fn [before version entries on-demand?]
+             ;; Legacy callers have no preview token. Pin the configuration at
+             ;; admission, before parsing or waiting for a human decision.
+             (when (and version (not= version (:version (meta before))))
+               (throw (ex-info "MCP configuration changed; preview again" {})))
              (when-not (and (vector? entries) (<= (count entries) 32))
                (throw (ex-info "MCP configure accepts at most 32 servers" {})))
              (doseq [entry entries] (configured! entry))
@@ -344,14 +361,37 @@
                    replacement (into {} (for [entry entries]
                                           [(:id entry) (cond-> (assoc entry :enabled false)
                                                          on-demand? (assoc :on-demand true))]))]
-               (authorize! action "profile" {:path (fingerprint entries) :command action
+               (authorize! action "profile" {:path (fingerprint [(:version (meta before)) entries]) :command action
                                               :servers (mapv connection-target entries)})
                (locking lifecycle
                  (require-trust!)
-                 (doseq [id (keys @configs)] (disconnect! id))
-                 (reset! configs replacement)
+                 (when-not (identical? before @configs)
+                   (throw (ex-info "MCP configuration changed during approval; preview again" {})))
+                 (doseq [id (keys before)] (disconnect! id))
+                 (reset! configs (versioned replacement))
                  (status))))
-           configure! #(replace-config! % false)
+           add!
+           (fn [{:keys [version servers]}]
+             (let [entries (mapv (comp configured! imported-entry) servers)
+                   ids (mapv :id entries)
+                   before @configs]
+               (when-not (= version (:version (meta before)))
+                 (throw (ex-info "MCP configuration changed; preview again" {})))
+               (when (or (not= (count ids) (count (distinct ids)))
+                         (some #(contains? before %) ids)
+                         (> (+ (count before) (count ids)) 32))
+                 (throw (ex-info "MCP server conflict or limit exceeded" {})))
+               (authorize! "import" "profile" {:path (fingerprint [version entries]) :command "add"
+                                                 :servers (mapv connection-target entries)})
+               (locking lifecycle
+                 (require-trust!)
+                 (when-not (identical? before @configs)
+                   (throw (ex-info "MCP configuration changed during approval; preview again" {})))
+                 (reset! configs (versioned (reduce (fn [m entry]
+                                                      (assoc m (:id entry) (assoc entry :enabled false :on-demand true)))
+                                                    before entries)))
+                 (status))))
+           configure! #(replace-config! @configs nil % false)
            control! (fn [id action]
                       (case action
                         ("connect" "reconnect") (connect! id)
@@ -388,11 +428,13 @@
                         :result-schema {:type "object"} :handler (fn [p] (control! (:server p) (:action p)))}
                        {:method "mcp.import" :blocking true
                         :description "Replace worker MCP configuration with disconnected, on-demand HTTP servers."
-                        :params-schema {:type "object" :required ["servers"] :additionalProperties false
-                                        :properties {:servers {:type "array" :minItems 1 :maxItems 32
-                                                               :items {:type "object" :required ["id" "url"] :additionalProperties false
-                                                                       :properties {:id {:type "string"} :url {:type "string"}}}}}}
-                        :result-schema {:type "object"} :handler #(replace-config! (mapv imported-entry (:servers %)) true)}
+                        :params-schema (assoc-in import-schema [:properties :version] {:type "string" :minLength 1})
+                        :result-schema {:type "object"} :handler #(replace-config! @configs (:version %) (mapv imported-entry (:servers %)) true)}
+                       {:method "mcp.add" :blocking true
+                        :description "Add only new, disconnected HTTP endpoints at a reviewed configuration version."
+                        :params-schema (-> import-schema (update :required conj "version")
+                                           (assoc-in [:properties :version] {:type "string" :minLength 1}))
+                        :result-schema {:type "object"} :handler add!}
                        {:method "mcp.select" :blocking true
                         :description "Replace one imported server's exposed tools for this generation. Empty revokes all."
                         :params-schema {:type "object" :required ["server" "generation" "tools"] :additionalProperties false
@@ -400,8 +442,8 @@
                                                      :tools {:type "array" :uniqueItems true :maxItems max-tools :items {:type "string"}}}}
                         :result-schema {:type "object"} :handler select!}
                        {:method "mcp.configure" :blocking true :description "Replace this worker's configured MCP servers after trust and approval; never connects automatically."
-                        :params-schema {:type "object" :properties {:servers {:type "array" :items {:type "object"}}} :required ["servers"] :additionalProperties false}
-                        :result-schema {:type "object"} :handler (fn [p] (configure! (mapv remote-entry (:servers p))))}]]
+                        :params-schema {:type "object" :properties {:version {:type "string" :minLength 1} :servers {:type "array" :items {:type "object"}}} :required ["servers"] :additionalProperties false}
+                        :result-schema {:type "object"} :handler (fn [p] (replace-config! @configs (:version p) (mapv remote-entry (:servers p)) false))}]]
            (kernel/track-effect! ctx ((:register! remote) (kernel/wrap-plugin-value ctx entry)))))
        (doseq [{:keys [id enabled]} servers] (when enabled (connect! id)))
        nil))})
