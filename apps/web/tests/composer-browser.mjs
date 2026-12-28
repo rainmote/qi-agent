@@ -205,6 +205,7 @@ async function checkDuplicateId(page, controls, { base, workspaceId, sessions, s
   await page.waitForURL(url => url.hash.includes('session=A'));
   const second = page.locator(`[data-workspace-id="${other}"]`);
   assert.equal(await page.locator('.session-link[aria-current=page]').count(), 1);
+  await second.locator('.session-row').hover();
   await second.locator('.session-more').click();
   assert.equal(await page.locator('.session-menu').count(), 1);
   await second.locator('.session-more').click();

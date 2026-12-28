@@ -27,7 +27,10 @@ export async function checkContextBranch(page, controls, initial) {
   await button.click();
   assert.match(warning, /当前工作树.*不会回滚代码/);
   let sent;
-  await page.route('**/api/sessions/A/fork', route => {
+  const workspace = new URLSearchParams(new URL(page.url()).hash.slice(1)).get('workspace');
+  assert.ok(workspace);
+  await page.route('**/api/sessions/A/fork*', route => {
+    assert.equal(new URL(route.request().url()).searchParams.get('workspace'), workspace);
     sent = route.request().postDataJSON();
     return route.fulfill({ status: 400, json: { ok: false, error: { message: '轮次已失效' } } });
   });
