@@ -263,12 +263,12 @@ try{
   const {page,controls}=await fixture();await page.goto(base);await page.locator('.session-header-title button').waitFor();
   const held=gate('A');controls.holdModels=held;
   await page.locator('.new-session').click();await held.seen.promise;
-  await page.getByRole('button',{name:'模型：Model A',exact:true}).click();await page.locator('.model-root-cell[data-pane=model]').click();
-  await page.getByRole('menuitemradio',{name:'Model B',exact:true}).click();
+  await page.getByRole('button',{name:'模型：mock-a / Model A',exact:true}).click();await page.locator('.model-root-cell[data-pane=model]').click();
+  await page.getByRole('menuitemradio',{name:'mock-b / Model B',exact:true}).click();
   await page.getByRole('button',{name:'访问权限：Workspace Write',exact:true}).click();
   await page.getByRole('menuitemradio',{name:/仅可查看/}).click();
   held.release.resolve();await held.done.promise;await settle(page);
-  assert.equal(await page.getByRole('button',{name:'模型：Model B',exact:true}).count(),1);
+  assert.equal(await page.getByRole('button',{name:'模型：mock-b / Model B',exact:true}).count(),1);
   assert.equal(await page.getByRole('button',{name:'访问权限：Read Only',exact:true}).count(),1);await page.close();
  }
  for(const outcome of ['completed','not_found']){
@@ -445,7 +445,7 @@ try{
   const {page,controls}=await fixture();
   controls.modelCatalog={current:models.current,providers:[...models.providers,...['C','D','E','F'].map(letter=>({id:`mock-${letter.toLowerCase()}`,model:`Model ${letter}`}))]};
   await page.goto(base);await page.locator('.session-header-title button').waitFor();
-  await page.locator('.new-session').click();await page.getByRole('button',{name:'模型：Model A',exact:true}).waitFor();
+  await page.locator('.new-session').click();await page.getByRole('button',{name:'模型：mock-a / Model A',exact:true}).waitFor();
   const trigger=page.locator('.model-trigger');
   await trigger.click();await page.locator('.model-root-cell[data-pane=model]').click();
   const search=page.getByRole('searchbox',{name:'搜索模型',exact:true});await search.waitFor();
@@ -455,8 +455,8 @@ try{
   await search.dispatchEvent('keydown',{key:'Enter',isComposing:true});
   assert.equal(await trigger.getAttribute('aria-expanded'),'true');
   await search.press('ArrowDown');assert.equal(await search.evaluate(e=>e===document.activeElement),true,'search arrows keep input focus');await page.keyboard.press('Enter');
-  assert.equal(await trigger.getAttribute('aria-label'),'模型：Model F');
-  await trigger.click();await page.keyboard.press('Tab');await search.waitFor();await search.fill('Model E');await search.press('Tab');assert.equal(await trigger.getAttribute('aria-label'),'模型：Model E','Tab accepts the highlighted search result');
+  assert.equal(await trigger.getAttribute('aria-label'),'模型：mock-f / Model F');
+  await trigger.click();await page.keyboard.press('Tab');await search.waitFor();await search.fill('Model E');await search.press('Tab');assert.equal(await trigger.getAttribute('aria-label'),'模型：mock-e / Model E','Tab accepts the highlighted search result');
   await trigger.click();await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');await page.locator('.model-root-cell[data-pane=model]').waitFor();await page.keyboard.press('Shift+Tab');assert.equal(await trigger.getAttribute('aria-expanded'),'false','Shift+Tab from root closes the model menu');assert.equal(await trigger.evaluate(e=>e===document.activeElement),true);
   assert.equal(await trigger.evaluate(node=>node===document.activeElement),true);
   for(const width of [1440,768,414,375,320]){
@@ -484,7 +484,7 @@ try{
    await page.setViewportSize({width,height:844});await settle(page);await trigger.focus();await page.keyboard.press('Enter');
    const summary=page.locator('.model-root-cell[data-pane=model]');await summary.waitFor();
    assert.equal(await summary.evaluate(e=>e===document.activeElement),true,'initial focus skips hidden options');
-   await page.keyboard.press('Enter');const option=page.getByRole('menuitemradio',{name:'Model A',exact:true});await option.waitFor();await settle(page);
+   await page.keyboard.press('Enter');const option=page.getByRole('menuitemradio',{name:'mock-a / Model A',exact:true});await option.waitFor();await settle(page);
    assert.equal(await option.evaluate(e=>e===document.activeElement),true);
    let box=await page.locator('.harness-model-menu').boundingBox();
    assert.ok(box.x>=11&&box.x+box.width<=width-11&&box.y>=11&&box.y+box.height<=844-11,`single ${width}: ${JSON.stringify(box)}`);

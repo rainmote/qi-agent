@@ -1,6 +1,11 @@
 // Reviewed UI case catalog. IDs and assertion names are part of acceptance.
 export const composerSpecs = [
   { id: 'mcp-import-selection', width: 1250, height: 760, trust: 'allow', mcp: true },
+  { id: 'remember-provider-model', width: 1250, height: 760, trust: 'allow', assertions: [
+    'provider distinguishes same-name models', 'rejected switch keeps selection and reload respects the existing session',
+    'fresh draft uses remembered model before first submission', 'draft retry uses the latest choice',
+    'removed model falls back without selecting it',
+  ] },
   { id: 'trusted-stats-1440', width: 1440, height: 900, trust: 'allow', stats: true },
   { id: 'trusted-stats-320', width: 320, height: 844, trust: 'allow', stats: true },
   { id: 'trusted-stats-light', width: 1440, height: 900, trust: 'allow', stats: true, theme: 'light' },
@@ -84,6 +89,6 @@ export const transcriptSpecs = [
     assertions: ['overflowing group is scrollable', 'panel capped at half viewport', 'last tool reachable', ...common] },
 ];
 export const suites = {
-  composer: { script: 'composer-browser.mjs', specs: composerSpecs.map(spec => ({ ...spec, assertions: spec.mcp ? [...composerAssertions, "local MCP preview", "explicit MCP exposure and revoke", "incremental MCP preserves selection"] : composerAssertions })) },
+  composer: { script: 'composer-browser.mjs', specs: composerSpecs.map(spec => ({ ...spec, assertions: spec.mcp ? [...composerAssertions, "local MCP preview", "explicit MCP exposure and revoke", "incremental MCP preserves selection"] : spec.assertions || composerAssertions })) },
   transcript: { script: 'transcript-browser.mjs', specs: transcriptSpecs },
 };

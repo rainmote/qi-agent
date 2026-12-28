@@ -96,7 +96,7 @@ test("model control shows reasoning effort without a leading model icon", () => 
     "thinking-levels": ["off", "low", "high", "max"], "thinking-level": "high",
   }]} selectedId="deepseek" thinkingLevel="high"
     onSelectModel={() => undefined} onSelectThinking={() => undefined} />);
-  assert.match(html, /模型：deepseek-v4-flash，推力 High/);
+  assert.match(html, /模型：deepseek \/ deepseek-v4-flash，推力 High/);
   assert.match(html, /model-trigger-effort">High/);
   assert.doesNotMatch(html, /<rect x="4" y="7" width="16" height="13"/);
 });

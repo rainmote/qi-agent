@@ -441,12 +441,11 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 .harness-model-menu :is(.model-options,.effort-options) button { display: flex; align-items: center; gap: 6px; min-height: 34px; padding: 5px 7px; border: 0; border-radius: var(--dsw-radius-md); background: transparent; font-size: 13px; line-height: 18px; text-align: left; }
 .harness-model-menu .model-options button svg { width: 14px; height: 14px; }
 .harness-model-menu .effort-section { border: 0; padding: 0; }
-.model-provider-label { padding: 4px 7px 2px; color: var(--dsw-alias-label-tertiary); font-size: 11px; line-height: 16px; font-weight: 500; }
 .harness-model-menu button:is(:hover,:focus-visible) { outline: none; background: var(--dsw-alias-interactive-bg-hover); }
 .harness-model-menu .model-options button { color: var(--dsw-alias-label-primary); }
 .harness-model-menu .model-options button:is([aria-checked="true"],.is-active) { background: var(--dsw-alias-interactive-bg-hover); }
 .harness-model-menu .model-options button svg { color: var(--dsw-alias-label-primary); }
-.harness-model-menu .model-options button span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.harness-model-menu .model-options button span { min-width: 0; white-space: normal; overflow-wrap: anywhere; }
 .composer .model-trigger[aria-expanded="true"] { background: transparent; }
 .session-row.active { background: var(--dsw-alias-interactive-bg-hover); }
 @media (min-width:1024px) { .sidebar { border-right: 0; box-shadow: inset -.5px 0 var(--dsw-alias-border-l4); } }

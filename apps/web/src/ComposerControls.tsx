@@ -1,6 +1,7 @@
 import { uiText as t } from "./i18n";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type KeyboardEvent } from "react";
 import { Icon, type IconName } from "./icons";
+import { modelLabel } from "./model-choice";
 import { MenuSurface } from "./MenuSurface";
 import { rankByName } from "./vendor/harness-rank-by-name";
 import type { ContextStatus, ModelEntry, PolicyStatus } from "./types";
@@ -241,15 +242,16 @@ export function matchingModels(models: ModelEntry[], query: string): ModelEntry[
   if (!query.trim()) return models;
   return [...rankByName(models.map(entry => ({
     name: entry["display-name"] || entry.model || entry.id,
-    label: `${entry["display-name"] || ""} ${entry.model || ""} ${entry.id}`,
+    label: `${entry["provider-name"] || entry["settings-provider-id"] || ""} ${entry["display-name"] || ""} ${entry.model || ""} ${entry.id}`,
     entry,
   })), query.trim())].map(match => match.entry);
 }
 
-export function ModelControl({ models, selectedId, thinkingLevel, onSelectModel, onSelectThinking }: {
+export function ModelControl({ models, selectedId, thinkingLevel, disabled, onSelectModel, onSelectThinking }: {
   models: ModelEntry[];
   selectedId: string | null;
   thinkingLevel?: string | null;
+  disabled?: boolean;
   onSelectModel: (id: string) => void;
   onSelectThinking: (level: string) => void;
 }) {
@@ -270,7 +272,7 @@ export function ModelControl({ models, selectedId, thinkingLevel, onSelectModel,
   const drill = (next: "model" | "effort") => {
     returnPane.current = next; setQuery(""); setHighlightedIndex(Math.max(0, models.findIndex(entry => entry.id === selectedId))); setPane(next);
   };
-  const chooseModel = (model: ModelEntry) => { popover.dismiss(); if (model.id !== current.id) onSelectModel(model.id); };
+  const chooseModel = (model: ModelEntry) => { popover.dismiss(); onSelectModel(model.id); };
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return;
     if ((event.key === "Escape" || (event.key === "Tab" && event.shiftKey)) && pane !== "root") {
@@ -302,13 +304,13 @@ export function ModelControl({ models, selectedId, thinkingLevel, onSelectModel,
   if (!current) return null;
   const levels = current["thinking-levels"] || [];
   const level = thinkingLevel || current["thinking-level"] || levels[levels.length - 1];
-  const name = current["display-name"] || current.model || current.id;
+  const name = modelLabel(current);
   const filtered = matchingModels(models, query);
   return <div className="composer-control model-control" ref={popover.root} onKeyDown={onKeyDown}>
-    <button ref={popover.trigger} type="button" className="composer-control-trigger model-trigger"
+    <button ref={popover.trigger} type="button" className="composer-control-trigger model-trigger" aria-disabled={disabled || undefined} title={name}
       aria-label={t("模型：{0}{1}", name, level ? t("，推力 {0}", effortLabel(level)) : "")}
       aria-haspopup="menu" aria-expanded={open} aria-controls={open ? menuId : undefined}
-      onClick={() => open ? close() : setOpen(true)}>
+      onClick={() => { if (!disabled) open ? close() : setOpen(true); }}>
       <Icon name="model" className="model-trigger-icon" /><span className="model-trigger-name">{name}</span>
       {level && <span className="model-trigger-effort">{effortLabel(level)}</span>}
       <Icon name="chevron" />
@@ -326,13 +328,11 @@ export function ModelControl({ models, selectedId, thinkingLevel, onSelectModel,
       <div className="model-options" id={`${menuId}-models`} role="menu" aria-label={t("选择模型")}>
         {filtered.map((model, index) => {
           const selected = model.id === current.id;
-          return <div key={model.id}>
-          {model.provider && model.provider !== filtered[index - 1]?.provider && <div className="model-provider-label">{model.provider}</div>}
-          <button type="button" role="menuitemradio" aria-checked={selected} id={`${menuId}-model-${model.id}`}
+          return <button key={model.id} type="button" title={modelLabel(model)} role="menuitemradio" aria-checked={selected} id={`${menuId}-model-${model.id}`}
             className={models.length > 4 && index === highlightedIndex ? "is-active" : undefined}
             onClick={() => chooseModel(model)}>
-            <span>{model["display-name"] || model.model || model.id}</span>{selected && <Icon name="check" />}
-          </button></div>;
+            <span>{modelLabel(model)}</span>{selected && <Icon name="check" />}
+          </button>;
         })}
       </div>
       {!filtered.length && <p className="model-empty" role="status">{t("没有匹配的模型")}</p>}
