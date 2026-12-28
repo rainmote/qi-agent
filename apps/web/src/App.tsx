@@ -63,6 +63,11 @@ function writeNavigation(workspaceId: string | null, sessionId: string | null, m
   if (url.href !== window.location.href) window.history[mode === "push" ? "pushState" : "replaceState"](null, "", url);
 }
 
+type SessionIdentity = Pick<SessionSummary, "workspaceId" | "id">;
+function sameSession(a?: SessionIdentity | null, b?: SessionIdentity | null) {
+  return !!a && !!b && a.workspaceId === b.workspaceId && a.id === b.id;
+}
+
 function readNavigation(data: Bootstrap) {
   const route = new URLSearchParams(window.location.hash.slice(1));
   const requestedWorkspace = route.get("workspace");
@@ -70,7 +75,8 @@ function readNavigation(data: Bootstrap) {
   const sessions = data.catalogs.find(catalog => catalog.workspaceId === workspaceId)?.sessions || [];
   const requestedSession = route.get("session");
   const explicit = route.has("workspace") || route.has("session");
-  const session = explicit ? sessions.find(session => session.id === requestedSession) : sessions[0];
+  const session = explicit ? sessions.find(entry => entry.workspaceId === (requestedWorkspace ?? workspaceId)
+    && entry.id === requestedSession) : sessions.find(entry => entry.workspaceId === workspaceId);
   return { workspaceId, session, missing: Boolean((requestedWorkspace && requestedWorkspace !== workspaceId) || (requestedSession && !session)) };
 }
 
@@ -361,7 +367,8 @@ export function App() {
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState<"recent" | "name">("recent");
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
-  const [sessionMenu, setSessionMenu] = useState<string | null>(null);
+  const [sessionMenu, setSessionMenu] = useState<SessionIdentity | null>(null);
+  const [catalogWarning, setCatalogWarning] = useState(false);
   const [conversationView, setConversationView] = useState<ConversationView>("chat");
   const [theme, setTheme] = useState<Theme>(() =>
     ((localStorage.getItem("qi-agent.theme") || localStorage.getItem("dao.theme")) as Theme | null)
@@ -377,7 +384,7 @@ export function App() {
     if (activeSession) void api.rpc<{ slots: PluginSlot[] }>(activeSession.id, "plugins.ui-slots")
       .then(result => { if (active && Array.isArray(result.slots)) setPluginSlots(result.slots); }).catch(() => undefined);
     return () => { active = false; };
-  }, [activeSession?.id, workbench]);
+  }, [workspaceId, activeSession?.id, workbench]);
 
   // Review belongs to the active workspace, independent of the sidebar filter.
   const reviewSessions = bootstrap?.catalogs.find(catalog => catalog.workspaceId === workspaceId)?.sessions;
@@ -386,8 +393,8 @@ export function App() {
     const needle = search.trim().toLocaleLowerCase();
     const catalogs = new Map(bootstrap.catalogs.map(catalog => [catalog.workspaceId, catalog.sessions]));
     return bootstrap.workspaces.map(workspace => {
-      const sessions = (catalogs.get(workspace.id) || []).filter(session =>
-        !needle || `${session.name || ""} ${session.label || ""}`.toLocaleLowerCase().includes(needle));
+      const sessions = (catalogs.get(workspace.id) || []).filter(session => session.workspaceId === workspace.id &&
+        (!needle || `${session.name || ""} ${session.label || ""}`.toLocaleLowerCase().includes(needle)));
       sessions.sort(sortBy === "name"
         ? (a, b) => String(a.name).localeCompare(String(b.name), "zh-CN")
         : (a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
@@ -486,9 +493,9 @@ export function App() {
     rememberModel(selected);
   };
 
-  const acceptSnapshot = useCallback((snapshot: SessionSnapshot) => {
-    if (staleSnapshot(snapshot, latestDraft.current.projection)) return;
-    const prior = latestDraft.current.projection;
+  const acceptSnapshot = useCallback((snapshot: SessionSnapshot, switchingWorkspace = false) => {
+    const prior = switchingWorkspace ? null : latestDraft.current.projection;
+    if (staleSnapshot(snapshot, prior)) return;
     if (prior?.sessionId === snapshot.session_id && snapshot.history && prior.history &&
         snapshot.history.generation !== prior.history.generation) {
       ++childRequest.current;
@@ -496,7 +503,7 @@ export function App() {
       setLocation(undefined);
       void loadRuntime(snapshot.session_id).catch(showError);
     }
-    setProjection(current => fromSnapshot(snapshot, current));
+    setProjection(current => fromSnapshot(snapshot, switchingWorkspace ? null : current));
     setModels(snapshot.models);
     setPolicy(snapshot.policy || null);
     setContextStatus(snapshot.context || null);
@@ -509,6 +516,7 @@ export function App() {
   const acceptOpen = useCallback((session: SessionSummary, snapshot: SessionSnapshot, eventCursor?: string, navigation: NavigationMode = "push") => {
     trust.reset(); stopInFlight.current = false; setStopping(false); setStopRequestPending(false); setStopError(null);
     setLocation(undefined);
+    setCatalogWarning(false);
     openingCursor.current = eventCursor;
     setPendingOperation(api.pendingOperation(session.id));
     setOperationMissing(false);
@@ -525,7 +533,7 @@ export function App() {
     setActiveSession(session);
     setDraftSession(null);
     setWorkspaceId(session.workspaceId);
-    acceptSnapshot(snapshot);
+    acceptSnapshot(snapshot, workspaceId !== session.workspaceId);
     setMobileSidebar(false);
     setSessionMenu(null);
     setNotice(null);
@@ -554,7 +562,7 @@ export function App() {
     try {
       const opened = await api.openSession(item.sessionId, item.workspaceId);
       if (!current()) return;
-      if (opened.session.workspaceId !== item.workspaceId || opened.session.id !== item.sessionId)
+      if (opened.session.workspaceId !== item.workspaceId || opened.session.id !== item.sessionId || opened.snapshot.session_id !== item.sessionId)
         throw new Error(t("会话已不可用"));
       const located = await locateReview(item, opened.snapshot, current);
       if (!current() || staleSnapshot(located.snapshot, latestDraft.current.projection)) throw new Error(t("记录已变化，请刷新后重试。"));
@@ -574,8 +582,9 @@ export function App() {
     trust.reset();
     setBusy(true);
     try {
-      const opened = await api.openSession(session.id);
+      const opened = await api.openSession(session.id, session.workspaceId);
       if (current() && (!initialRouteCurrent || initialRouteCurrent())) {
+        if (!sameSession(opened.session, session) || opened.snapshot.session_id !== session.id) throw new Error(t("会话已不可用"));
         acceptOpen(opened.session, opened.snapshot, opened.eventCursor, navigation);
       }
     } catch (error) { if (current()) showError(error); }
@@ -627,10 +636,10 @@ export function App() {
       setProjection((current) => current ? applyHostEvent(current, event) : current);
       if (event.durable && event.event === "session/name" && typeof event.data?.name === "string") {
         const name = String(event.data.name);
-        setActiveSession((current) => current ? { ...current, name } : current);
-        setBootstrap((current) => current ? { ...current, catalogs: current.catalogs.map((catalog) => ({
+        setActiveSession(current => current && sameSession(current, activeSession) ? { ...current, name } : current);
+        setBootstrap((current) => current ? { ...current, catalogs: current.catalogs.map(catalog => catalog.workspaceId !== activeSession.workspaceId ? catalog : ({
           ...catalog,
-          sessions: catalog.sessions.map((session) => session.id === activeSession.id
+          sessions: catalog.sessions.map(session => sameSession(session, activeSession)
             ? { ...session, name }
             : session),
         })) } : current);
@@ -666,7 +675,14 @@ export function App() {
   const refreshCatalog = useCallback(async (targetWorkspace = workspaceId) => {
     if (!targetWorkspace) return;
     const current = catalogScope(targetWorkspace).advance();
-    const next = await api.listSessions(targetWorkspace);
+    const view = viewScope.current.capture();
+    let next: SessionSummary[];
+    try { next = await api.listSessions(targetWorkspace); }
+    catch {
+      if (current() && view()) setCatalogWarning(true);
+      return;
+    }
+    if (current() && view()) setCatalogWarning(false);
     if (!current()) return;
     setBootstrap((data) => current() && data?.workspaces.some(workspace => workspace.id === targetWorkspace)
       ? { ...data, catalogs: data.catalogs.map((catalog) =>
@@ -678,6 +694,7 @@ export function App() {
     navigationScope.current.advance();
     const current = viewScope.current.advance();
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
+    setCatalogWarning(false);
     const sameWorkspace = targetWorkspace === workspaceId;
     const savedModel = readModelChoice();
     const savedCatalog = savedModel && { current: savedModel, providers: [savedModel] };
@@ -857,7 +874,7 @@ export function App() {
       const content = selectedAttachments.length ? [...(expanded ? [{ type: "text", text: expanded }] : []), ...selectedAttachments] : expanded;
       const requestedModel = models?.providers.find(entry => entry.id === pendingModel) || readModelChoice();
       if (!activeSession && session && session.presetId !== pendingPreset) {
-        await api.archiveSession(session.id);
+        await api.archiveSession(session.id, session.workspaceId);
         if (!current()) return;
         session = null;
         setDraftSession(null);
@@ -865,6 +882,7 @@ export function App() {
       if (!session) {
         const created = await api.createSession(workspaceId, undefined, pendingPreset);
         if (!current()) return;
+        if (created.session.workspaceId !== workspaceId || created.snapshot.session_id !== created.session.id) throw new Error(t("会话已不可用"));
         session = created.session;
         setDraftSession(session);
         showDraftModels(created.snapshot.models, requestedModel, pendingThinking);
@@ -890,10 +908,12 @@ export function App() {
         if (!current()) return;
         const snapshot = await api.rpc<SessionSnapshot>(session.id, "session.snapshot", { limit: 200 });
         if (!current()) return;
+        if (snapshot.session_id !== session.id) throw new Error(t("会话已不可用"));
         acceptOpen(session, snapshot);
         current = captureOperation();
         setBusy(true);
-        await refreshCatalog(workspaceId);
+        // acceptOpen already registered the session. Listing is independent of dispatch.
+        void refreshCatalog(workspaceId);
       }
       if (!current()) return;
       setComposer(""); setAttachments([]);
@@ -1090,8 +1110,8 @@ export function App() {
     const name = window.prompt(t("会话名称"), session.name || "");
     if (!name?.trim()) return;
     try {
-      await api.rpc(session.id, "session.rename", { name: name.trim() });
-      if (current() && session.id === activeSessionId.current) setActiveSession((active) => active ? { ...active, name: name.trim() } : active);
+      await api.rpc(session.id, "session.rename", { name: name.trim() }, session.workspaceId);
+      if (current() && sameSession(session, activeSession)) setActiveSession((active) => active ? { ...active, name: name.trim() } : active);
       await refreshCatalog(session.workspaceId);
     } catch (error) { if (current()) showError(error); }
   };
@@ -1101,7 +1121,8 @@ export function App() {
     if (!session) return;
     setBusy(true);
     try {
-      const forked = await api.forkSession(session.id, t("{0} · 分支", session.name || t("未命名会话")), at);
+      const forked = await api.forkSession(session.id, t("{0} · 分支", session.name || t("未命名会话")), at, session.workspaceId);
+      if (forked.session.workspaceId !== session.workspaceId || forked.snapshot.session_id !== forked.session.id) throw new Error(t("会话已不可用"));
       if (current()) acceptOpen(forked.session, forked.snapshot, forked.eventCursor);
       await refreshCatalog(session.workspaceId);
     } catch (error) { if (current()) showError(error); }
@@ -1112,8 +1133,8 @@ export function App() {
     const current = captureOperation();
     if (!window.confirm(t("归档会话“{0}”？正在运行的任务会停止，会话文件会移到工作区的归档目录。", session.name || t("未命名会话")))) return;
     try {
-      await api.archiveSession(session.id);
-      if (current() && activeSessionId.current === session.id) startNewSession();
+      await api.archiveSession(session.id, session.workspaceId);
+      if (current() && sameSession(session, activeSession)) startNewSession();
       await refreshCatalog(session.workspaceId);
       if (current()) flashNotice(t("会话已归档"));
     } catch (error) { if (current()) showError(error); }
@@ -1386,6 +1407,8 @@ export function App() {
         ? t("清空前已接纳，运行 {0}。执行结果需另行核对。", entry.run)
         : t("清空前是否接纳仍未知，请核对外部记录。")}</p>)}
     </details>}
+    {catalogWarning && <div className="provider-reload-notice" role="status">{t("会话列表刷新失败")}
+      <button type="button" onClick={() => void refreshCatalog()}>{t("刷新列表")}</button></div>}
     {pendingOperation && <div className="provider-reload-notice" role="status">
       <p>{t("上一项操作的结果尚未确认。核对完成前暂停新提交，以免重复执行。")}</p>
       {pendingOperation.method === "subagent.followup" && <p>{t("追问未确认，请核对消息 ID {0}", String(pendingOperation.params.message_id))}</p>}
@@ -1476,6 +1499,7 @@ export function App() {
     {stopError && !projection?.interactions.length && <p className="composer-error" role="alert">{stopError} <button type="button" onClick={() => void stopRun()}>{t("重试停止")}</button></p>}
   </div>;
 
+  const sessionKey = JSON.stringify([workspaceId, activeSession?.id]);
   return <WorkspaceLinkProvider value={workspaceId ? { workspaceId, contentUrl: api.workspaceFiles.contentUrl, open: path => {
     setFileRequest({ path, serial: ++fileSerial.current, scope: `${workspaceId}:${activeSession?.id || "draft"}` }); setWorkbench("files");
   } } : null}><div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${detailsOpen ? "details-open" : ""}`}>
@@ -1535,15 +1559,15 @@ export function App() {
                 <span id={labelId}>{workspace.name}</span><Icon name="plus" />
               </button>
               {hasDraft && <div className="session-row active draft-session-row"><button type="button" className="draft-session-link" aria-current="page" onClick={() => openWorkspaceDraft(workspace.id)}>{t("新会话")}</button></div>}
-              {sessions.map((session) => <div className={`session-row ${session.id === activeSession?.id ? "active" : ""}`} key={session.id}>
-                <button type="button" className="session-link" aria-current={session.id === activeSession?.id ? "page" : undefined}
+              {sessions.map((session) => <div className={`session-row ${sameSession(session, activeSession) ? "active" : ""}`} key={session.id}>
+                <button type="button" className="session-link" aria-current={sameSession(session, activeSession) ? "page" : undefined}
                   title={t("{0} · {1} 条消息", session.name || t("未命名会话"), session.messageCount)} onClick={() => void openSession(session)}>
                   <span className="session-title">{session.name || t("未命名会话")}</span>
                   <span className="session-meta">{sessionAge(session.updatedAt)}</span>
                 </button>
                 <button type="button" className="session-more" aria-label={t("会话操作: {0}", session.name || t("未命名会话"))}
-                  onClick={() => setSessionMenu((current) => current === session.id ? null : session.id)}><Icon name="more" /></button>
-                {sessionMenu === session.id && <div className="session-menu" role="menu">
+                  onClick={() => setSessionMenu((current) => sameSession(current, session) ? null : session)}><Icon name="more" /></button>
+                {sameSession(sessionMenu, session) && <div className="session-menu" role="menu">
                   <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void renameSession(session); }}><Icon name="edit" />{t("重命名")}</button>
                   <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void forkSession(session); }}><Icon name="branch" />{t("创建分支")}</button>
                   <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void archiveSession(session); }}><Icon name="archive" />{t("归档")}</button>
@@ -1594,10 +1618,10 @@ export function App() {
             <button type="button" onClick={() => void renameSession()}>{activeSession.name || t("未命名会话")}</button>
             {activeSession.presetId && <span className="session-preset"><Icon name="bot" />{presets.find((preset) => preset.id === activeSession.presetId)?.name
               || activeSession.presetId}</span>}
-            {!!subagents?.jobs.length && <SubagentMenu key={activeSession.id} jobs={subagents.jobs} {...sessionControls} />}
+            {!!subagents?.jobs.length && <SubagentMenu key={sessionKey} jobs={subagents.jobs} {...sessionControls} />}
           </div>
           <div className="session-header-actions">
-            <SessionActions key={activeSession.id} onRename={() => void renameSession()}
+            <SessionActions key={sessionKey} onRename={() => void renameSession()}
               onFork={() => void forkSession()} onArchive={() => void archiveSession(activeSession)} />
             <div className="view-tabs" role="tablist" aria-label={t("会话视图")}><button type="button" role="tab" aria-selected={conversationView === "chat"}
               onClick={() => setConversationView("chat")}>{t("对话")}</button>{preferences.codeView && <button type="button" role="tab" aria-selected={conversationView === "trajectory"}
@@ -1613,7 +1637,7 @@ export function App() {
           calls={projection?.summary.calls ?? 0} waitingCount={projection?.interactions.length ?? 0}
           context={contextStatus} compact={stepsView === "compact" && conversationView === "chat"} />}
         <div className={`timeline ${conversationView === "trajectory" ? "trajectory-mode" : ""}`} ref={timeline} tabIndex={0} aria-label={t("会话内容")}>
-          {conversationView === "chat" && projection && <Timeline location={reviewLocation} onHistory={loadHistory} key={activeSession.id} projection={projection} scrollRef={timeline} pluginSlots={pluginSlots} view={stepsView} collapseTiming={stepsCollapseTiming} foldedReplies={repliesAfterCollapse}
+          {conversationView === "chat" && projection && <Timeline location={reviewLocation} onHistory={loadHistory} key={sessionKey} projection={projection} scrollRef={timeline} pluginSlots={pluginSlots} view={stepsView} collapseTiming={stepsCollapseTiming} foldedReplies={repliesAfterCollapse}
             onBranch={event => {
               if (!window.confirm(t("从本轮结束处创建新会话？文件仍是当前工作树，分支不会回滚代码。"))) return;
               const generation = projection.history?.generation ?? projection.events.slice().reverse().find(e => e.type === "session/clear")?.seq ?? 0;
@@ -1624,7 +1648,7 @@ export function App() {
             onRestore={restoreQueued} restoreDisabled={restoreBlocked}
             onContinue={continuedRuns.current.has(`${activeSession.id}:${continuableRun(projection)}`) ? undefined : id => void continueGeneration(id)}
             continueDisabled={busy || uploading || stopping || !!pendingOperation} />}
-          {conversationView === "trajectory" && <Trajectory onHistory={projection?.history?.more ? loadHistory : undefined} key={activeSession.id} events={projection?.events || []} />}
+          {conversationView === "trajectory" && <Trajectory onHistory={projection?.history?.more ? loadHistory : undefined} key={sessionKey} events={projection?.events || []} />}
         </div>
         <div className="composer-wrap">{composerNode}<ComposerStats partial={projection?.history?.more} summary={projection?.summary || { turns: 0, steps: 0, calls: 0, durationMs: 0 }}
           events={projection?.events || []} context={contextStatus} capacity={selectedModel?.["context-window"]}
@@ -1643,8 +1667,8 @@ export function App() {
       <section aria-label={t("运行摘要")}><p>{runSummary}</p></section>
       <section><h3>{t("会话")}</h3><dl><div><dt>{t("工作区")}</dt><dd>{activeWorkspace?.name}</dd></div><div><dt>{t("连接")}</dt><dd>{connected ? t("实时") : t("重连中")}</dd></div>
         <div><dt>{t("状态")}</dt><dd>{phaseLabel(phase)}</dd></div><div><dt>{t("事件")}</dt><dd>{projection?.events.length || 0}</dd></div></dl></section>
-      {projection && <BackgroundJobs key={activeSession.id} {...sessionControls} session={activeSession.id} projection={projection} connected={connected} />}
-      <section><h3>{t("子代理")}</h3>{subagents?.jobs.length ? <SubagentPanel key={activeSession.id} jobs={subagents.jobs} {...sessionControls} /> : <p>{t("暂无子代理任务")}</p>}</section>
+      {projection && <BackgroundJobs key={sessionKey} {...sessionControls} session={activeSession.id} projection={projection} connected={connected} />}
+      <section><h3>{t("子代理")}</h3>{subagents?.jobs.length ? <SubagentPanel key={sessionKey} jobs={subagents.jobs} {...sessionControls} /> : <p>{t("暂无子代理任务")}</p>}</section>
       <section><h3>{t("能力")}</h3><div className="detail-metrics"><span><strong>{runtime?.tools.length ?? "—"}</strong>{t("工具")}</span>
         <span><strong>{runtime?.plugins.length ?? "—"}</strong>{t("插件")}</span></div></section>
     </aside>}
@@ -1678,7 +1702,7 @@ export function App() {
       }}>
       <span tabIndex={workbenchModal ? 0 : -1} data-focus-boundary="start" className="workbench-focus-boundary"
         onFocus={() => { if (workbenchElement.current) workbenchControls(workbenchElement.current).at(-1)?.focus(); }} />
-      <div className="workbench-content">{workbench === "files" ? <WorkspacePanel key={activeSession?.id || workspaceId} workspaceId={workspaceId} sessionId={activeSession?.id} api={api.workspaceFiles} showChanges={preferences.codeView}
+      <div className="workbench-content">{workbench === "files" ? <WorkspacePanel key={sessionKey} workspaceId={workspaceId} sessionId={activeSession?.id} api={api.workspaceFiles} showChanges={preferences.codeView}
         officeRpc={activeSession?.workspaceId === workspaceId ? workbenchRpc : undefined} readOnly={policy?.mode === "deny"}
         previewRequest={fileRequest?.scope === `${workspaceId}:${activeSession?.id || "draft"}` ? fileRequest : undefined}
         responseDetail={projection?.preferences?.response_detail || ([...projection?.events || []].reverse().find(event => event.type === "session/preferences")?.data.response_detail as "short" | "auto" | "detailed") || "auto"}
@@ -1691,10 +1715,10 @@ export function App() {
         onClose={() => setWorkbench(null)} onReference={reference => { setComposer(value => `${value}${value ? " " : ""}${reference} `); workbenchReturnFocus.current = composerInput.current; setWorkbench(null); }} />
         : <><header className="workbench-heading"><strong>{workbench === "terminal" ? t("终端") : workbench === "automation" ? t("自动化") : workbench === "plugins" ? t("插件") : t("计划与协作")}</strong>
           <button type="button" onClick={() => setWorkbench(null)} aria-label={t("关闭工作台")}>×</button></header>
-          {activeSession && workbench === "terminal" && <TerminalPanel key={activeSession.id} sessionId={activeSession.id} rpc={workbenchRpc} readOnly={policy?.mode === "deny"} />}
+          {activeSession && workbench === "terminal" && <TerminalPanel key={sessionKey} sessionId={activeSession.id} rpc={workbenchRpc} readOnly={policy?.mode === "deny"} />}
           {activeSession && workbench === "automation" && <AutomationPanel agentId={activeSession.id} readOnly={policy?.mode === "deny"}
             rpc={workbenchRpc} />}
-          {activeSession && workbench === "plugins" && <PluginPanel key={activeSession.id} readOnly={policy?.mode === "deny"}
+          {activeSession && workbench === "plugins" && <PluginPanel key={sessionKey} readOnly={policy?.mode === "deny"}
             rpc={workbenchRpc} />}
           {activeSession && workbench === "orchestration" && <OrchestrationPanel sessionId={activeSession.id} onError={showError} />}</>}
       </div>

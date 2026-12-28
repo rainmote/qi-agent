@@ -29,7 +29,10 @@ export interface Bootstrap {
   activeWorkspaceId: string | null;
 }
 
+const workspaceQuery = (id?: string) => id ? `?workspace=${encodeURIComponent(id)}` : "";
+
 export interface PendingOperation {
+  workspaceId?: string;
   sessionId: string;
   commandId: string;
   method: string;
@@ -71,7 +74,7 @@ function checkChildReceipt(operation: PendingOperation, result: unknown) {
 async function submitOperation<T>(operation: PendingOperation): Promise<T> {
   sessionStorage.setItem(storageKey(operation.sessionId), JSON.stringify(operation));
   try {
-    const result = await request<T>(`/api/sessions/${encodeURIComponent(operation.sessionId)}/rpc`, {
+    const result = await request<T>(`/api/sessions/${encodeURIComponent(operation.sessionId)}/rpc${workspaceQuery(operation.workspaceId)}`, {
       method: "POST", body: JSON.stringify(operation),
     });
     checkChildReceipt(operation, result);
@@ -205,15 +208,15 @@ export const api = {
     }),
   openSession: (id: string, workspaceId?: string) =>
     request<{ session: SessionSummary; snapshot: SessionSnapshot; eventCursor?: string }>(
-      `/api/sessions/${encodeURIComponent(id)}/open${workspaceId ? "?workspace=" + encodeURIComponent(workspaceId) : ""}`, { method: "POST", headers: { "x-qi-history": "1" }, body: "{}" }),
-  forkSession: (id: string, name?: string, at?: { session_id: string; generation: number; seq: number; id: string }) =>
+      `/api/sessions/${encodeURIComponent(id)}/open${workspaceQuery(workspaceId)}`, { method: "POST", headers: { "x-qi-history": "1" }, body: "{}" }),
+  forkSession: (id: string, name?: string, at?: { session_id: string; generation: number; seq: number; id: string }, workspaceId?: string) =>
     request<{ session: SessionSummary; snapshot: SessionSnapshot; eventCursor?: string }>(
-      `/api/sessions/${encodeURIComponent(id)}/fork`, {
+      `/api/sessions/${encodeURIComponent(id)}/fork${workspaceQuery(workspaceId)}`, {
         method: "POST", headers: { "x-qi-history": "1" },
         body: JSON.stringify({ name, at }),
       }),
-  archiveSession: (id: string) => request<{ archived: boolean }>(
-    `/api/sessions/${encodeURIComponent(id)}/archive`, { method: "POST", body: "{}" }),
+  archiveSession: (id: string, workspaceId?: string) => request<{ archived: boolean }>(
+    `/api/sessions/${encodeURIComponent(id)}/archive${workspaceQuery(workspaceId)}`, { method: "POST", body: "{}" }),
   listDirectories: (path?: string) => request<{
     path: string;
     parent: string | null;
@@ -237,15 +240,15 @@ export const api = {
     if (status.status === "failed") throw new Error(status.error?.message || t("原操作失败"));
     throw unknownOutcome(operation);
   },
-  rpc: <T>(id: string, method: string, params: Record<string, unknown> = {}): Promise<T> => {
-    if (!mutation(method)) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc`, {
+  rpc: <T>(id: string, method: string, params: Record<string, unknown> = {}, workspaceId?: string): Promise<T> => {
+    if (!mutation(method)) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc${workspaceQuery(workspaceId)}`, {
       method: "POST", body: JSON.stringify({ method, params }),
     });
     const pending = pendingOperation(id);
     // Interrupt remains available while the original outcome is uncertain.
     if (pending && !["turn.abort", "repl.interrupt", "interaction.resolve", "planning.cancel", "planning.exit", "terminal.stop", "terminal.cancel", "workspace.office-cancel"].includes(method)) return Promise.reject(unknownOutcome(pending));
-    const operation = { sessionId: id, method, params, commandId: `web-${crypto.randomUUID()}` };
-    if (pending) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc`, {
+    const operation = { sessionId: id, ...(workspaceId ? { workspaceId } : {}), method, params, commandId: `web-${crypto.randomUUID()}` };
+    if (pending) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc${workspaceQuery(workspaceId)}`, {
       method: "POST", body: JSON.stringify(operation),
     });
     return submitOperation<T>(operation);

@@ -66,8 +66,10 @@ export function parseChatGptModels(value: unknown): ProviderModelSettings[] {
   return models;
 }
 
-export async function fetchChatGptModels(authFile: string) {
-  const login = await readChatGptLogin(authFile);
+export type ChatGptLogin = Awaited<ReturnType<typeof readChatGptLogin>>;
+
+export async function fetchChatGptModels(authFile: string, signal?: AbortSignal, initial?: ChatGptLogin) {
+  const login = initial ?? await readChatGptLogin(authFile);
   if (login.authStatus !== "configured") throw new CatalogError("ChatGPT 登录不可用，请重新登录后刷新模型列表");
   const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
   timer.unref();
@@ -75,7 +77,7 @@ export async function fetchChatGptModels(authFile: string) {
     const response = await fetch(catalogUrl, { headers: {
       authorization: `Bearer ${login.accessToken}`, "chatgpt-account-id": login.accountId!,
       originator: "codex_cli_rs", "user-agent": "qi-agent/0.1", accept: "application/json",
-    }, redirect: "error", signal: controller.signal });
+    }, redirect: "error", signal: signal ? AbortSignal.any([signal, controller.signal]) : controller.signal });
     if (!response.ok) throw new CatalogError(`获取 ChatGPT 模型失败（HTTP ${response.status}）`);
     if (!response.body) throw new CatalogError("ChatGPT 模型目录响应为空");
     const reader = response.body.getReader(), chunks: Uint8Array[] = [];

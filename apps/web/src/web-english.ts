@@ -21,6 +21,7 @@ export const english: Record<string, string> = {
   "记录已变化或无法读取，请刷新列表并检查权限。": "Records changed or are unavailable. Refresh and check workspace access.",
   "记录已变化，请刷新后重试。": "Records changed. Refresh and try again.",
   "旧记录 #{0} 缺少可验证的运行信息。": "Legacy record #{0} lacks verifiable run information.",
+  "会话列表刷新失败": "Could not refresh the session list",
   "会话已不可用": "Session unavailable",
   "在线 · 待审批": "Online · Awaiting approval",
   "正在执行": "Running",

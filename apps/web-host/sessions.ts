@@ -310,16 +310,24 @@ export class SessionManager {
     }
   }
 
+  private async scopedSession(id: string, workspaceId: string) {
+    const valid = this.lease(workspaceId);
+    const matches = (await this.list(this.workspaces.get(workspaceId))).filter(row => row.id === id);
+    valid();
+    if (matches.length !== 1) throw new Error("Session is no longer available in this workspace");
+    return matches[0];
+  }
+
   async open(id: string, paged = false, workspaceId?: string): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
     return this.withSessionOperation(id, async () => {
       if (workspaceId) {
         const valid = this.lease(workspaceId);
-        const matches = (await this.list(this.workspaces.get(workspaceId))).filter(row => row.id === id);
+        const target = await this.scopedSession(id, workspaceId);
         const existing = this.#open.get(id)?.summary;
-        if (matches.length !== 1 || (existing && existing.path !== matches[0].path))
+        if (existing && (existing.workspaceId !== workspaceId || existing.path !== target.path))
           throw new Error("Session is no longer available in this workspace");
         valid();
-        const opened = await this.openUnlocked(id, paged, matches[0]);
+        const opened = await this.openUnlocked(id, paged, target);
         valid();
         return opened;
       }
@@ -379,10 +387,10 @@ export class SessionManager {
     }
   }
 
-  async fork(id: string, name?: string, paged = false, at?: unknown): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
+  async fork(id: string, name?: string, paged = false, at?: unknown, workspaceId?: string): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
     if (at !== undefined && (!at || typeof at !== "object" || !("session_id" in at) || at.session_id !== id))
       throw new Error("Invalid fork source");
-    const source = await this.open(id, paged);
+    const source = await this.open(id, paged, workspaceId);
     const valid = this.lease(source.summary.workspaceId);
     const destination = join(dirname(source.summary.path),
       `${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}-${randomUUID().slice(0, 8)}.jsonl`);
@@ -456,14 +464,17 @@ export class SessionManager {
     finally { await control.close(); }
   }
 
-  async archive(id: string): Promise<{ archived: boolean }> {
-    return this.withSessionOperation(id, () => this.archiveUnlocked(id));
+  async archive(id: string, workspaceId?: string): Promise<{ archived: boolean }> {
+    return this.withSessionOperation(id, () => this.archiveUnlocked(id, workspaceId));
   }
 
-  private async archiveUnlocked(id: string): Promise<{ archived: boolean }> {
+  private async archiveUnlocked(id: string, workspaceId?: string): Promise<{ archived: boolean }> {
     await Promise.all([this.loadProfiles(), this.loadArchiveTargets()]);
     const open = this.#open.get(id);
-    const summary = this.#archiveTargets.get(id) || open?.summary || await this.find(id);
+    const known = this.#archiveTargets.get(id) || open?.summary;
+    if (workspaceId && ((known && known.workspaceId !== workspaceId) || (open && open.summary.workspaceId !== workspaceId)))
+      throw new Error("Session is no longer available in this workspace");
+    const summary = known || (workspaceId ? await this.scopedSession(id, workspaceId) : await this.find(id));
     if (!summary) throw new Error("Session was not found in an allowlisted workspace");
     const workspace = this.workspaces.get(summary.workspaceId);
     const valid = this.lease(workspace.id);
