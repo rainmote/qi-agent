@@ -46,6 +46,7 @@
             [qi.automation-test]
             [qi.plugin-manager-test]
             [qi.plugin-contract-test]
+            [qi.session-catalog-test]
             [qi.session-title-test]
             [qi.protocol :as protocol]
             [qi.sandbox :as sandbox]
@@ -4363,7 +4364,7 @@
                    'qi.web-test 'qi.ptc-test 'qi.presets-test 'qi.responses-schema-test 'qi.credential-boundary-test
                           'qi.chatgpt-catalog-test 'qi.owner-uid-test
                    'qi.runtime-inspect-test 'qi.runtime-lab-test
-                   'qi.session-title-test 'qi.runtime-recovery-test
+                   'qi.session-catalog-test 'qi.session-title-test 'qi.runtime-recovery-test
                    'qi.remote-snapshot-test 'qi.remote-interaction-cancel-test
                    'qi.computer-use-test 'qi.lcu-test 'qi.terminal-test
                    'qi.mcp-stdio-test 'qi.mcp-deadline-test 'qi.tool-images-test
