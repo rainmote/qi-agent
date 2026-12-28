@@ -376,9 +376,12 @@ export async function startWebHost(options: WebHostOptions = {}) {
   const reviewWatches = new ReviewWatches();
   let isClosing = false;
   const refresh = async (login: ChatGptLogin, signal: AbortSignal) => {
-    const provider = await providers.refreshChatGptModels(login, signal);
+    await providers.refreshChatGptModels(login, signal);
     signal.throwIfAborted();
     const reload = await sessions.reloadProviderSettings();
+    // Reload may wait on a worker for seconds. Project the catalog against the
+    // login that is current at response time, even if no new refresh started.
+    const provider = (await providers.list()).find(entry => entry.id === "chatgpt")!;
     signal.throwIfAborted();
     return { ...provider, reload };
   };
@@ -679,9 +682,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
             ? input.params as Record<string, unknown> : {};
           if (["turn.submit", "turn.steer", "turn.follow-up"].includes(input.method)
             && Buffer.byteLength(JSON.stringify(params.message ?? "")) > 256 * 1024) throw new Error("Message references and text exceed 256 KiB");
-          const worker = workspaceId && input.method !== "session.events"
-            ? (await sessions.open(id, true, workspaceId)).worker
-            : await sessions.worker(id, workspaceId);
+          const worker = await sessions.worker(id, workspaceId, input.method !== "session.events");
           const workspace = workspaces.list().find(item => item.path === worker.workspaceRoot);
           if (workspace && mutation(input.method)) await candidates?.claim(workspace.id, id);
           let turnId: string | undefined;
@@ -721,7 +722,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
   });
 
   const actualPort = await listenOnAvailablePort(server, host, port);
-  const initialCatalog = refreshCatalog(true).catch(() => {
+  const initialCatalog = refreshCatalog(true).then(() => undefined, () => {
     // Transport errors are already exposed through the redacted provider list.
     if (!isClosing) console.warn("ChatGPT 模型目录未更新，请在设置中刷新。");
   });

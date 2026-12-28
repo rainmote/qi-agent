@@ -368,7 +368,7 @@ export function App() {
   const [sortBy, setSortBy] = useState<"recent" | "name">("recent");
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
   const [sessionMenu, setSessionMenu] = useState<SessionIdentity | null>(null);
-  const [catalogWarning, setCatalogWarning] = useState(false);
+  const [failedCatalog, setFailedCatalog] = useState<string | null>(null);
   const [conversationView, setConversationView] = useState<ConversationView>("chat");
   const [theme, setTheme] = useState<Theme>(() =>
     ((localStorage.getItem("qi-agent.theme") || localStorage.getItem("dao.theme")) as Theme | null)
@@ -516,7 +516,7 @@ export function App() {
   const acceptOpen = useCallback((session: SessionSummary, snapshot: SessionSnapshot, eventCursor?: string, navigation: NavigationMode = "push") => {
     trust.reset(); stopInFlight.current = false; setStopping(false); setStopRequestPending(false); setStopError(null);
     setLocation(undefined);
-    setCatalogWarning(false);
+    setFailedCatalog(null);
     openingCursor.current = eventCursor;
     setPendingOperation(api.pendingOperation(session.id));
     setOperationMissing(false);
@@ -615,7 +615,7 @@ export function App() {
           const source = data.catalogs.find(catalog => catalog.workspaceId === route.workspaceId)?.sessions[0];
           if (source) {
             const current = captureOperation(), modelCurrent = modelScope.current.capture();
-            void api.rpc<SessionSnapshot["models"]>(source.id, "model.list").then(catalog => {
+            void api.rpc<SessionSnapshot["models"]>(source.id, "model.list", {}, source.workspaceId).then(catalog => {
               if (current() && modelCurrent()) showDraftModels(catalog);
             }).catch(error => { if (current()) showError(error); });
           } else showDraftModels({ current: saved, providers: [saved] });
@@ -679,10 +679,10 @@ export function App() {
     let next: SessionSummary[];
     try { next = await api.listSessions(targetWorkspace); }
     catch {
-      if (current() && view()) setCatalogWarning(true);
+      if (current() && view()) setFailedCatalog(targetWorkspace);
       return;
     }
-    if (current() && view()) setCatalogWarning(false);
+    if (current() && view()) setFailedCatalog(failed => failed === targetWorkspace ? null : failed);
     if (!current()) return;
     setBootstrap((data) => current() && data?.workspaces.some(workspace => workspace.id === targetWorkspace)
       ? { ...data, catalogs: data.catalogs.map((catalog) =>
@@ -694,7 +694,7 @@ export function App() {
     navigationScope.current.advance();
     const current = viewScope.current.advance();
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
-    setCatalogWarning(false);
+    setFailedCatalog(null);
     const sameWorkspace = targetWorkspace === workspaceId;
     const savedModel = readModelChoice();
     const savedCatalog = savedModel && { current: savedModel, providers: [savedModel] };
@@ -715,9 +715,9 @@ export function App() {
       : bootstrap?.catalogs.find(catalog => catalog.workspaceId === targetWorkspace)?.sessions[0];
     if (source) {
       void Promise.all([
-        api.rpc<RuntimeStatus>(source.id, "runtime.status"),
-        api.rpc<{ current: ModelEntry | null; providers: ModelEntry[] }>(source.id, "model.list"),
-        api.rpc<PolicyStatus>(source.id, "policy.status"),
+        api.rpc<RuntimeStatus>(source.id, "runtime.status", {}, source.workspaceId),
+        api.rpc<{ current: ModelEntry | null; providers: ModelEntry[] }>(source.id, "model.list", {}, source.workspaceId),
+        api.rpc<PolicyStatus>(source.id, "policy.status", {}, source.workspaceId),
       ]).then(([nextRuntime, nextModels, nextPolicy]) => {
         if (!current()) return;
         setRuntime(nextRuntime);
@@ -779,7 +779,7 @@ export function App() {
     const current = viewScope.current.capture();
     const prior = latestDraft.current.projection;
     const snapshot = await api.rpc<SessionSnapshot>(id, "session.snapshot", { limit: 200 });
-    if (!current() || activeSessionId.current !== id) return;
+    if (!current() || activeSessionId.current !== id || snapshot.session_id !== id) return;
     if (staleSnapshot(snapshot, latestDraft.current.projection)) return;
     setProjection(live => {
       // A review RPC can finish after newer SSE notifications. Preserve just
@@ -1224,6 +1224,7 @@ export function App() {
     try {
       const created = await api.createSession(workspace.id, undefined, pendingPreset);
       if (!current()) return;
+      if (created.session.workspaceId !== workspace.id || created.snapshot.session_id !== created.session.id) throw new Error(t("会话已不可用"));
       setDraftSession(created.session);
       showDraftModels(created.snapshot.models); setPolicy(created.snapshot.policy || null);
       await trust.check(created.session.id, current, "enter");
@@ -1407,8 +1408,8 @@ export function App() {
         ? t("清空前已接纳，运行 {0}。执行结果需另行核对。", entry.run)
         : t("清空前是否接纳仍未知，请核对外部记录。")}</p>)}
     </details>}
-    {catalogWarning && <div className="provider-reload-notice" role="status">{t("会话列表刷新失败")}
-      <button type="button" onClick={() => void refreshCatalog()}>{t("刷新列表")}</button></div>}
+    {failedCatalog && <div className="provider-reload-notice" role="status">{t("会话列表刷新失败")}
+      <button type="button" onClick={() => void refreshCatalog(failedCatalog)}>{t("刷新列表")}</button></div>}
     {pendingOperation && <div className="provider-reload-notice" role="status">
       <p>{t("上一项操作的结果尚未确认。核对完成前暂停新提交，以免重复执行。")}</p>
       {pendingOperation.method === "subagent.followup" && <p>{t("追问未确认，请核对消息 ID {0}", String(pendingOperation.params.message_id))}</p>}

@@ -440,10 +440,14 @@ export class SessionManager {
     return this.worker(entry.summary.id, workspaceId);
   }
 
-  async worker(id: string, openWorkspaceId?: string): Promise<AgentWorker> {
+  async worker(id: string, workspaceId?: string, allowScopedOpen = false): Promise<AgentWorker> {
     return this.withSessionOperation(id, async () => {
       const existing = this.#open.get(id);
-      if (openWorkspaceId !== undefined && existing?.summary.workspaceId !== openWorkspaceId)
+      if (!existing && workspaceId && allowScopedOpen) {
+        const target = await this.scopedSession(id, workspaceId);
+        return (await this.openUnlocked(id, true, target)).worker;
+      }
+      if (workspaceId !== undefined && existing?.summary.workspaceId !== workspaceId)
         throw new Error("Review requires an open session in this workspace");
       if (!existing) return (await this.openUnlocked(id, true)).worker;
       this.workspaces.get(existing.summary.workspaceId);
