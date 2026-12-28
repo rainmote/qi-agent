@@ -58,6 +58,34 @@ async function profiles(state: string): Promise<Record<string, string>> {
   }
 }
 
+test("a sidebar action cannot fork or archive an open session with the same ID in another project", async () => {
+  const value = await fixture();
+  const other = join(value.root, "other");
+  const writes: string[] = [];
+  const manager = new SessionManager(value.registry, value.root, {}, () => new FakeWorker({ session_id: "same" }, async method => {
+    if (method === "session.fork" || method === "session.archive") {
+      writes.push(method);
+      throw new Error("Unexpected cross-project write");
+    }
+    return { session_id: "same" };
+  }));
+  try {
+    for (const root of [value.workspace, other]) {
+      const directory = join(root, ".qi-agent", "sessions");
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, "same.jsonl"), JSON.stringify({ type: "session/start", data: { session_id: "same" } }) + "\n");
+    }
+    const target = await value.registry.add(other);
+    await manager.open("same", true, value.workspaceId);
+    await assert.rejects(manager.fork("same", undefined, true, undefined, target.id));
+    await assert.rejects(manager.archive("same", target.id));
+    assert.deepEqual(writes, [], "Mismatched workspace must be rejected before dispatch");
+  } finally {
+    await manager.closeAll();
+    await rm(value.root, { recursive: true, force: true });
+  }
+});
+
 test("catalog keeps legacy .bb-agent sessions visible", async () => {
   const value = await fixture();
   const directory = join(value.workspace, ".bb-agent", "sessions");

@@ -7,6 +7,14 @@ export const composerSpecs = [
     'empty project opens its own draft with the remembered model', 'session actions clear the timestamp',
     'navigation does not submit or create a session',
   ] })),
+  { id: 'first-send-pending-catalog', width: 1250, height: 760, assertions: [
+    'trust and model selection precede first send', 'submission completes while catalog is pending',
+    'catalog failure is separate and never resubmits or restores the message',
+  ] },
+  { id: 'sidebar-duplicate-session-id', width: 1250, height: 760, assertions: [
+    'one active row and menu for duplicate session IDs', 'live title stays in its project',
+    'opens carry workspace and mismatched responses are rejected',
+  ] },
   { id: 'remember-provider-model', width: 1250, height: 760, trust: 'allow', assertions: [
     'provider distinguishes same-name models', 'rejected switch keeps selection and reload respects the existing session',
     'fresh draft uses remembered model before first submission', 'draft retry uses the latest choice',

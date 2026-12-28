@@ -838,6 +838,56 @@ test("an opening snapshot cursor avoids SSE snapshots and Last-Event-ID takes pr
   } finally {await fixture.close();}
 });
 
+test("local health and bootstrap stay available while startup and manual refresh share a pending catalog", { timeout: 8000 }, async t => {
+  const root = await temporaryRoot(), originalFetch = globalThis.fetch;
+  const authFile = join(root, "auth.json"), stateDirectory = join(root, "state");
+  await writeFile(authFile, JSON.stringify({ auth_mode: "chatgpt", tokens: {
+    access_token: "fixture-token", account_id: "fixture-account" } }), { mode: 0o600 });
+  await writeFile(join(root, "index.html"), "fixture");
+  let start!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let requests = 0, reloads = 0;
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (!String(url).startsWith("https://chatgpt.com/")) return originalFetch(url, init);
+    requests++;
+    start();
+    await gate;
+    return Response.json({ models: [{ slug: "fresh", visibility: "list" }] });
+  });
+  const options = { port: 0, workspace: root, staticRoot: root, stateDirectory, codexAuthFile: authFile };
+  const before = performance.now();
+  const opening = startWebHost(options);
+  try {
+    await started;
+    const host = await Promise.race([opening, new Promise<null>(resolve => setTimeout(resolve, 1000, null).unref())]);
+    assert.ok(host, "Host must listen before the model catalog responds");
+    const base = `http://127.0.0.1:${host.port}`, headers = { Authorization: `Bearer ${host.token}` };
+    host.sessions.reloadProviderSettings = async () => {
+      reloads++;
+      return { scope: "open-web-sessions", applied: [], failures: [] };
+    };
+    const refresh = () => fetch(`${base}/api/providers/chatgpt/refresh`, { method: "POST", headers });
+    const pending = [refresh(), refresh()];
+    assert.equal((await fetch(`${base}/health/live`)).status, 200);
+    const ready = await fetch(`${base}/health/ready`);
+    const result = await ready.json() as { checks: Record<string, boolean> };
+    assert.equal(result.checks.staticAssets && result.checks.runtimeConfig && result.checks.workspaces, true);
+    assert.equal(ready.status, result.checks.daemonBinary ? 200 : 503);
+    assert.equal((await fetch(`${base}/api/bootstrap`, { headers })).status, 200);
+    t.diagnostic(`pending catalog: live 200, ready ${ready.status}, bootstrap 200 in ${Math.round(performance.now() - before)} ms`);
+    release();
+    for (const response of await Promise.all(pending)) {
+      assert.equal((await response.json() as any).result.models[0].id, "fresh");
+    }
+    assert.deepEqual({ requests, reloads }, { requests: 1, reloads: 1 });
+  } finally {
+    release();
+    await (await opening).close();
+    await removeTemporaryRoot(root);
+  }
+});
+
 test("subscription refresh persists catalog and reports worker reload and discovery failures independently", async () => {
   const root = await temporaryRoot(), originalFetch = globalThis.fetch;
   const workspace = join(root, "workspace"), authFile = join(root, "fixture-codex-auth.json");
@@ -858,6 +908,7 @@ test("subscription refresh persists catalog and reports worker reload and discov
   try {
     host = await startWebHost({ port: 0, workspace, codexAuthFile: authFile,
       stateDirectory: join(root, "state"), token: "fixture-auth" });
+    await host.initialCatalog;
     assert.equal(requests, 1, "startup discovers the signed-in account catalog");
     let reloads = 0;
     host.sessions.reloadProviderSettings = async () => { reloads++; return { scope: "open-web-sessions", applied: [],
