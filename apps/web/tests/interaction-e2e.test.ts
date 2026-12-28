@@ -592,7 +592,11 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       await p.reload();
       await p.getByText("轮次操作", { exact: true }).last().click();
       p.once("dialog", dialog => void dialog.accept());
-      const response = p.waitForResponse(r => r.url().endsWith("/fork"));
+      const response = p.waitForResponse(r => {
+        const url = new URL(r.url());
+        return url.pathname === `/api/sessions/${encodeURIComponent(session.id)}/fork`
+          && url.searchParams.get("workspace") === session.workspaceId;
+      });
       await p.getByRole("button", { name: "从这里分支" }).last().click();
       const fork = await (await response).json();
       assert.equal(fork.ok, true, JSON.stringify(fork.error));

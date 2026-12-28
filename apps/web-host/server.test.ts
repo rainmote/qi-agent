@@ -925,6 +925,15 @@ test("subscription refresh persists catalog and reports worker reload and discov
     assert.equal(failed.ok, true); assert.match(failed.result.modelCatalogError, /HTTP 503/);
     assert.equal(failed.result.models[0].id, "fixture-model-2"); assert.equal(reloads, 2);
     assert.doesNotMatch(JSON.stringify(failed), /fixture-only-token|fixture-only-account|private diagnostic/);
+    unavailable = false;
+    host.sessions.reloadProviderSettings = async () => {
+      await writeFile(authFile, JSON.stringify({ auth_mode: "chatgpt", tokens: {
+        account_id: "other-account", access_token: "other-token" } }));
+      return { scope: "open-web-sessions", applied: [], failures: [] };
+    };
+    const switched = await (await post()).json() as any;
+    assert.deepEqual(switched.result.models, [], "Login changes during worker reload must hide the old catalog");
+    assert.doesNotMatch(JSON.stringify(switched), /other-token|other-account|fixture-model/);
   } finally { globalThis.fetch = originalFetch; await host?.close(); await removeTemporaryRoot(root); }
 });
 
