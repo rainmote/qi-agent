@@ -120,8 +120,9 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
     const reopen = async (path: string) => {
       await p.reload();
       const workspace = host!.workspaces.list().find(workspace => workspace.path === path)!;
-      await p.getByRole("combobox", { name: "工作区", exact: true }).selectOption(workspace.id);
-      await p.locator(".session-link").first().click();
+      const group = p.getByRole("navigation", { name: "会话列表" }).getByRole("group", { name: workspace.name, exact: true });
+      await group.locator(".session-link").first().click();
+      await p.waitForURL(url => new URLSearchParams(url.hash.slice(1)).get("workspace") === workspace.id);
       await p.locator(".session-header-title button").waitFor();
     };
     const add = async (path: string) => {
@@ -619,8 +620,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       const both = new Promise<void>(resolve => { release = resolve; });
       try {
         await second.goto(p.url());
-        await second.getByRole("combobox", { name: "工作区", exact: true }).selectOption(session.workspaceId);
-        await second.locator(".session-link").first().click();
+        await second.locator(`[data-workspace-id="${session.workspaceId}"] .session-link`).first().click();
         for (const tab of [p, second]) {
           await tab.route("**/rpc", async route => {
             const body = route.request().postDataJSON();
@@ -643,8 +643,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
         assert.equal(await input.inputValue(), "draft stays separate");
         const lost = await p.evaluate(id => !!sessionStorage.getItem("qi-agent.pending-operation:" + id), session.id) ? p : second;
         await lost.reload();
-        await lost.getByRole("combobox", { name: "工作区", exact: true }).selectOption(session.workspaceId);
-        await lost.locator(".session-link").first().click();
+        await lost.locator(`[data-workspace-id="${session.workspaceId}"] .session-link`).first().click();
         const check = lost.getByRole("button", { name: "核对结果", exact: true });
         await check.click();
         await check.waitFor({ state: "hidden" });
@@ -689,8 +688,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       const both = new Promise<void>(resolve => { release = resolve; });
       const open = async (tab: Page) => {
         await tab.goto(origin);
-        await tab.getByRole("combobox", { name: "工作区", exact: true }).selectOption(session.workspaceId);
-        await tab.locator(".session-link").first().click();
+        await tab.locator(`[data-workspace-id="${session.workspaceId}"] .session-link`).first().click();
       };
       try {
         await open(second);
@@ -899,7 +897,9 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
           : {session_id:"search-e2e"},
       }));
       await writeFile(join(directory, "search.jsonl"), records.join("\n") + "\n");
-      await p.getByRole("combobox", { name:"工作区", exact:true }).selectOption(host!.workspaces.list().find(w=>w.path===initial)!.id);
+      const initialWorkspace = host!.workspaces.list().find(w => w.path === initial)!;
+      await p.locator(`[data-workspace-id="${initialWorkspace.id}"] .sidebar-project-heading`).click();
+      await p.waitForURL(url => new URLSearchParams(url.hash.slice(1)).get("workspace") === initialWorkspace.id);
       await p.getByRole("button", {name:"待处理", exact:true}).click();
       await p.locator(".review-result").filter({hasText:"离线"}).click();
       await p.locator('[data-located] .interruption-card').filter({hasText:"interrupted-run"}).waitFor();

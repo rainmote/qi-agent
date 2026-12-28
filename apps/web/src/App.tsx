@@ -379,16 +379,21 @@ export function App() {
     return () => { active = false; };
   }, [activeSession?.id, workbench]);
 
-  const allSessions = useMemo(() => bootstrap?.catalogs
-    .find((catalog) => catalog.workspaceId === workspaceId)?.sessions || [], [bootstrap, workspaceId]);
-  const sessions = useMemo(() => {
+  // Review belongs to the active workspace, independent of the sidebar filter.
+  const reviewSessions = bootstrap?.catalogs.find(catalog => catalog.workspaceId === workspaceId)?.sessions;
+  const workspaceGroups = useMemo(() => {
+    if (!bootstrap) return [];
     const needle = search.trim().toLocaleLowerCase();
-    const filtered = needle ? allSessions.filter((session) =>
-      `${session.name || ""} ${session.label || ""}`.toLocaleLowerCase().includes(needle)) : allSessions;
-    return [...filtered].sort(sortBy === "name"
-      ? (a, b) => String(a.name).localeCompare(String(b.name), "zh-CN")
-      : (a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
-  }, [allSessions, search, sortBy]);
+    const catalogs = new Map(bootstrap.catalogs.map(catalog => [catalog.workspaceId, catalog.sessions]));
+    return bootstrap.workspaces.map(workspace => {
+      const sessions = (catalogs.get(workspace.id) || []).filter(session =>
+        !needle || `${session.name || ""} ${session.label || ""}`.toLocaleLowerCase().includes(needle));
+      sessions.sort(sortBy === "name"
+        ? (a, b) => String(a.name).localeCompare(String(b.name), "zh-CN")
+        : (a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
+      return { workspace, sessions };
+    }).filter(group => !needle || group.sessions.length);
+  }, [bootstrap, search, sortBy]);
   const runSummary = useMemo(() => {
     const durationMs = projection?.summary.durationMs || 0;
     const timing = durationMs > 0 ? t("工具累计耗时 {0}s · ", (durationMs / 1_000).toFixed(1)) : "";
@@ -512,7 +517,7 @@ export function App() {
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
     setRuntime(null); setSubagents(null);
     // An unedited recovery belongs only to its source conversation.
-    if (activeSessionId.current !== session.id && restoredText.current !== null) {
+    if (workspaceId !== session.workspaceId || (activeSessionId.current !== session.id && restoredText.current !== null)) {
       setComposer("");
       restoredText.current = null;
     }
@@ -540,7 +545,7 @@ export function App() {
     writeNavigation(session.workspaceId, session.id, navigation);
     const current = viewScope.current.capture();
     void loadRuntime(session.id).catch((error) => { if (current()) showError(error); });
-  }, [acceptSnapshot, loadRuntime, showError, catalogScope]);
+  }, [acceptSnapshot, loadRuntime, showError, catalogScope, workspaceId]);
 
   const openReview = async (item: ReviewItem) => {
     if (workspaceId !== item.workspaceId) return;
@@ -673,8 +678,13 @@ export function App() {
     navigationScope.current.advance();
     const current = viewScope.current.advance();
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
-    showDraftModels(models);
-    setPendingPolicy(policy?.mode || null);
+    const sameWorkspace = targetWorkspace === workspaceId;
+    const savedModel = readModelChoice();
+    const savedCatalog = savedModel && { current: savedModel, providers: [savedModel] };
+    showDraftModels(sameWorkspace ? models : savedCatalog, savedModel);
+    setPendingPolicy(sameWorkspace ? policy?.mode || null : null);
+    if (!sameWorkspace) { setRuntime(null); setPolicy(null); }
+    setSessionMenu(null);
     setPendingPreset(defaultPresetId(presets) || "standard");
     activeSessionId.current = null;
     setPendingOperation(null); setOperationMissing(false);
@@ -684,7 +694,8 @@ export function App() {
     setComposer(""); setAttachments([]); setWorkbench(null); setCommandIndex(0); setDetailsOpen(false); setMobileSidebar(false); setConversationView("chat");
     const modelCurrent = modelScope.current.capture();
     const policyCurrent = policyScope.current.capture();
-    const source = activeSession;
+    const source = sameWorkspace ? activeSession
+      : bootstrap?.catalogs.find(catalog => catalog.workspaceId === targetWorkspace)?.sessions[0];
     if (source) {
       void Promise.all([
         api.rpc<RuntimeStatus>(source.id, "runtime.status"),
@@ -697,8 +708,13 @@ export function App() {
         if (policyCurrent()) { setPolicy(nextPolicy); setPendingPolicy(nextPolicy.mode); }
       }).catch((error) => { if (current()) showError(error); });
     }
-  }, [models, policy, presets, activeSession, showError, showDraftModels]);
+  }, [bootstrap, workspaceId, models, policy, presets, activeSession, showError, showDraftModels]);
   const startNewSession = () => resetSessionView(workspaceId);
+  const openWorkspaceDraft = (id: string) => {
+    if (activeSession || id !== workspaceId) resetSessionView(id);
+    else setMobileSidebar(false);
+    requestAnimationFrame(() => composerInput.current?.focus());
+  };
 
   useEffect(() => {
     if (!bootstrap) return;
@@ -1494,15 +1510,10 @@ export function App() {
       </nav>
       {(!sidebarCollapsed || mobileSidebar) && <>
         <div className="workspace-heading"><span>{t("工作区")}</span><div>
-          <button className={`icon-button compact ${searchOpen ? "active" : ""}`} type="button" onClick={() => setSearchOpen((value) => !value)} aria-label={t("搜索会话")}><Icon name="search" /></button>
+          <button className={`icon-button compact ${searchOpen ? "active" : ""}`} type="button" onClick={() => { if (searchOpen) setSearch(""); setSearchOpen(!searchOpen); }} aria-label={t("搜索会话")}><Icon name="search" /></button>
           <button className={`icon-button compact ${viewMenuOpen ? "active" : ""}`} type="button" onClick={() => setViewMenuOpen((value) => !value)} aria-label={t("视图选项")}><Icon name="sliders" /></button>
           <button className="icon-button compact" type="button" onClick={() => setWorkspaceDialogOpen(true)} aria-label={t("添加工作区")} title={t("添加工作区")}><Icon name="folderAdd" /></button>
         </div></div>
-        <div className="sidebar-workspace">
-          <label className="workspace-select"><Icon name="folder" /><select value={workspaceId || ""} aria-label={t("工作区")}
-            onChange={(event) => resetSessionView(event.target.value)}>
-            {bootstrap?.workspaces.map((workspace) => <option value={workspace.id} key={workspace.id}>{workspace.name}</option>)}</select></label>
-        </div>
         {searchOpen && <input className="session-search" value={search} onChange={(event) => setSearch(event.target.value)}
           placeholder={t("搜索会话…")} aria-label={t("搜索会话")} />}
         {viewMenuOpen && <div className="view-menu" role="menu">
@@ -1512,23 +1523,36 @@ export function App() {
             onClick={() => { setSortBy("name"); setViewMenuOpen(false); }}>{t("按名称")}</button>
         </div>}
         <nav className="session-nav" aria-label={t("会话列表")}>
-          {workspaceId && <SessionReview key={JSON.stringify([workspaceId, viewRevision, origin, projection?.history?.checkout, allSessions.map(s => s.id)])}
+          {workspaceId && <SessionReview key={JSON.stringify([workspaceId, viewRevision, origin, projection?.history?.checkout, reviewSessions?.map(s => s.id)])}
             workspaceId={workspaceId} busy={busy} onOpen={openReview} />}
-          {!activeSession && workspaceId && <div className="session-row active draft-session-row"><button type="button" className="draft-session-link" aria-current="page" onClick={() => composerInput.current?.focus()}>{t("新会话")}</button></div>}
-          {sessions.length ? sessions.map((session) => <div className={`session-row ${session.id === activeSession?.id ? "active" : ""}`} key={session.id}>
-            <button type="button" className="session-link" aria-current={session.id === activeSession?.id ? "page" : undefined}
-              title={t("{0} · {1} 条消息", session.name || t("未命名会话"), session.messageCount)} onClick={() => void openSession(session)}>
-              <span className="session-title">{session.name || t("未命名会话")}</span>
-              <span className="session-meta">{sessionAge(session.updatedAt)}</span>
-            </button>
-            <button type="button" className="session-more" aria-label={t("会话操作: {0}", session.name || t("未命名会话"))}
-              onClick={() => setSessionMenu((current) => current === session.id ? null : session.id)}><Icon name="more" /></button>
-            {sessionMenu === session.id && <div className="session-menu" role="menu">
-              <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void renameSession(session); }}><Icon name="edit" />{t("重命名")}</button>
-              <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void forkSession(session); }}><Icon name="branch" />{t("创建分支")}</button>
-              <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void archiveSession(session); }}><Icon name="archive" />{t("归档")}</button>
-            </div>}
-          </div>) : <div className="empty-nav">{search ? t("没有匹配的会话") : t("暂无会话")}</div>}
+          {workspaceGroups.map(({ workspace, sessions }) => {
+            const hasDraft = !activeSession && workspace.id === workspaceId && !search.trim();
+            const labelId = `sidebar-project-${workspace.id}`;
+            return <div key={workspace.id} className="sidebar-project" data-workspace-id={workspace.id} role="group" aria-labelledby={labelId}>
+              <button type="button" className="sidebar-project-heading" title={workspace.path}
+                aria-label={t("在{0}中新建会话", workspace.name)} onClick={() => openWorkspaceDraft(workspace.id)}>
+                <Icon name={workspace.id === workspaceId ? "folderOpen" : "folderClosed"} />
+                <span id={labelId}>{workspace.name}</span><Icon name="plus" />
+              </button>
+              {hasDraft && <div className="session-row active draft-session-row"><button type="button" className="draft-session-link" aria-current="page" onClick={() => openWorkspaceDraft(workspace.id)}>{t("新会话")}</button></div>}
+              {sessions.map((session) => <div className={`session-row ${session.id === activeSession?.id ? "active" : ""}`} key={session.id}>
+                <button type="button" className="session-link" aria-current={session.id === activeSession?.id ? "page" : undefined}
+                  title={t("{0} · {1} 条消息", session.name || t("未命名会话"), session.messageCount)} onClick={() => void openSession(session)}>
+                  <span className="session-title">{session.name || t("未命名会话")}</span>
+                  <span className="session-meta">{sessionAge(session.updatedAt)}</span>
+                </button>
+                <button type="button" className="session-more" aria-label={t("会话操作: {0}", session.name || t("未命名会话"))}
+                  onClick={() => setSessionMenu((current) => current === session.id ? null : session.id)}><Icon name="more" /></button>
+                {sessionMenu === session.id && <div className="session-menu" role="menu">
+                  <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void renameSession(session); }}><Icon name="edit" />{t("重命名")}</button>
+                  <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void forkSession(session); }}><Icon name="branch" />{t("创建分支")}</button>
+                  <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void archiveSession(session); }}><Icon name="archive" />{t("归档")}</button>
+                </div>}
+              </div>)}
+              {!sessions.length && !hasDraft && <div className="empty-nav">{t("暂无会话")}</div>}
+            </div>;
+          })}
+          {!workspaceGroups.length && <div className="empty-nav">{search.trim() ? t("没有匹配的会话") : t("暂无会话")}</div>}
         </nav>
       </>}
       <div className="rail-workspace-actions">

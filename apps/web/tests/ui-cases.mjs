@@ -1,6 +1,12 @@
 // Reviewed UI case catalog. IDs and assertion names are part of acceptance.
 export const composerSpecs = [
   { id: 'mcp-import-selection', width: 1250, height: 760, trust: 'allow', mcp: true },
+  ...[1440, 390].map(width => ({ id: `sidebar-projects-${width}`, width, height: 844, assertions: [
+    'all project groups visible together', 'same-name session opens in its own project',
+    'cross-project history restores selection', 'search finds sessions across projects',
+    'empty project opens its own draft with the remembered model', 'session actions clear the timestamp',
+    'navigation does not submit or create a session',
+  ] })),
   { id: 'remember-provider-model', width: 1250, height: 760, trust: 'allow', assertions: [
     'provider distinguishes same-name models', 'rejected switch keeps selection and reload respects the existing session',
     'fresh draft uses remembered model before first submission', 'draft retry uses the latest choice',

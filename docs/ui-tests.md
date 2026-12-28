@@ -22,7 +22,7 @@ npm run test:web-headless
 npm run test:web-headless -- --suite composer --ui-root /absolute/production-assets
 ```
 
-单引擎或单套件通过只代表所选范围，不代表完整 UI 验收。默认 `--suite all --browser all`，每个浏览器必须执行 **16 个输入区场景 + 1 个 MCP 场景 + 30 个对话过程场景，双引擎共 94 个场景**。每个引擎、每套场景限时 180 秒；无自动重试。
+单引擎或单套件通过只代表所选范围，不代表完整 UI 验收。默认 `--suite all --browser all`，每个浏览器必须执行 **18 个输入区与导航场景 + 1 个 MCP 场景 + 30 个对话过程场景，双引擎共 98 个场景**。每个引擎、每套场景限时 180 秒；无自动重试。
 
 ## 用例目录
 
@@ -56,6 +56,7 @@ npm run test:web-headless -- --suite composer --ui-root /absolute/production-ass
 | `transcript-focus-settlement` | 流式结束保留原焦点控件；整轮折叠重置子详情；历史分组标题焦点稳定；可重新打开结果 |
 | `transcript-scroll-cap-320` | 实际制造超长列表；分组高度不超过 `min(400px,50vh)`；内部可滚动，最后一个工具可点击 |
 | `mcp-import-selection` | 插件工作台本地拒绝带凭据的配置，预览无写入，新增保留旧连接与选择，确认后显式连接、按代选择和撤销工具 |
+| `sidebar-projects-{1440,390}` | 桌面侧栏与手机导航一起展示多个项目；跨项目同名会话、历史返回、全局搜索和空项目草稿 |
 | `remember-provider-model` | 区分不同提供商的同名模型；切换失败、重新打开及新草稿首条消息使用正确的模型；目录移除后的回退 |
 | `trusted-stats-{1440,320,light}`、`trusted-unknown-stats-320` | 下方轮次/步数、真实 token 与缓存读数；去重、未知小计；上下文移到卡片外；明暗主题；键盘展开统计详情及焦点返回 |
 | `trusted-empty-*`、`restricted-empty-*` | 不同窗口中的完整输入卡、底部统计栏和工具栏；已信任状态移入权限菜单且保留管理入口；受限警示仍在卡片上方 |

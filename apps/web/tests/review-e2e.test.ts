@@ -54,8 +54,7 @@ for (const scenario of ["original", "ordered display", "bilingual consent"]) tes
     const origin = new URL(host.url).origin;
     await page.route("**/*", route => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     await page.goto(host.url);
-    await page.getByRole("combobox", { name: "工作区", exact: true }).selectOption(record.candidate_workspace_id);
-    await page.locator(".session-link").first().click();
+    await page.locator(`[data-workspace-id="${record.candidate_workspace_id}"] .session-link`).first().click();
     await page.locator(".session-header-title button").waitFor();
     await page.keyboard.press("Alt+Shift+KeyF");
     await page.getByRole("button", { name: "提交对比" }).click();

@@ -294,6 +294,7 @@ export const english: Record<string, string> = {
   "编辑快捷键": "Edit shortcuts",
   "查看和编辑当前可用的快捷键和输入操作": "View and edit available shortcuts and input actions",
   "新会话": "New session",
+  "在{0}中新建会话": "Start a new session in {0}",
   "新建会话": "New session",
   "收起侧边栏": "Collapse sidebar",
   "工作区文件": "Workspace files",
