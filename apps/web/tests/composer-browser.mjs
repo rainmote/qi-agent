@@ -135,63 +135,6 @@ async function checkSidebarProjects(page, controls, { base, workspaceId, session
   assert.deepEqual(controls.submissions, []);
 }
 
-async function checkFirstSend(page, controls, { base, workspaceId, sessions, snapshot, models, deferred, settle }) {
-  const release = deferred(), order = [];
-  let held = false, creates = 0;
-  controls.modelCatalog = structuredClone(models);
-  controls.trustStates = { B: { configured: true, decision: 'allow', 'explicit?': true, root: '/mock' } };
-  await page.route('**/api/sessions**', async route => {
-    const req = route.request(), url = new URL(req.url());
-    if (url.pathname === '/api/sessions') {
-      if (req.method() === 'POST') {
-        creates++;
-        return route.fulfill({ json: { ok: true, result: { session: sessions[1], snapshot: snapshot('B', 0) } } });
-      }
-      held = true;
-      await release.promise;
-      return route.fulfill({ status: 503, json: { ok: false, error: { message: 'catalog offline' } } });
-    }
-    if (url.pathname === '/api/sessions/B/rpc') {
-      const { method, params } = req.postDataJSON();
-      if (['trust.status', 'model.list', 'model.select', 'session.snapshot', 'turn.submit'].includes(method)) order.push(method);
-      if (method === 'model.select') {
-        const selected = models.providers.find(entry => entry.id === params.provider);
-        controls.modelCatalog.current = selected;
-        return route.fulfill({ json: { ok: true, result: selected } });
-      }
-      if (method === 'session.snapshot') return route.fulfill({ json: { ok: true, result: {
-        ...snapshot('B', 0), models: controls.modelCatalog, trust: controls.trustStates.B,
-      } } });
-    }
-    return route.fallback();
-  });
-  await page.goto(base);
-  await page.locator('.session-header').waitFor();
-  await page.locator('.new-session').click();
-  await page.locator('.new-session-center .model-trigger').click();
-  await page.locator('[data-pane=model]').click();
-  await page.getByRole('menuitemradio', { name: 'mock-b / Model B', exact: true }).click();
-  await page.locator('.composer textarea').fill('send once');
-  try {
-    const received = page.waitForResponse(r => r.request().postDataJSON()?.method === 'turn.submit', { timeout: 2500 })
-      .then(() => true, () => false);
-    await page.getByRole('button', { name: '发送消息', exact: true }).click();
-    await page.waitForURL(url => url.hash === `#workspace=${workspaceId}&session=B`);
-    assert.equal(await received, true, 'First submission must finish before releasing the session catalog');
-    await settle(page);
-    assert.equal(held, true);
-    assert.deepEqual(order, ['trust.status', 'model.list', 'model.select', 'session.snapshot', 'turn.submit']);
-    assert.equal(controls.modelCatalog.current.id, 'mock-b');
-    assert.equal(await page.locator('.new-session').isEnabled(), true);
-    assert.equal(await page.locator('.composer textarea').inputValue(), '');
-  } finally { release.resolve(); }
-  await page.getByRole('status').filter({ hasText: '会话列表刷新失败' }).waitFor();
-  await settle(page);
-  assert.equal(await page.locator('.composer textarea').inputValue(), '');
-  assert.equal(creates, 1);
-  assert.deepEqual(controls.submissions.map(entry => entry.params.message), ['send once']);
-}
-
 async function checkDuplicateId(page, controls, { base, workspaceId, sessions, settle }) {
   const other = 'abcdef1234567890';
   controls.workspaces = [{ id: workspaceId, name: '项目甲', path: '/mock/alpha' }, { id: other, name: '项目乙', path: '/mock/beta' }];
@@ -201,7 +144,7 @@ async function checkDuplicateId(page, controls, { base, workspaceId, sessions, s
     const url = new URL(req.url());
     if (url.pathname.endsWith('/open')) opened.push(url.searchParams.get('workspace'));
   });
-  await page.goto(base);
+  await page.goto(base + '/?duplicate=1');
   await page.waitForURL(url => url.hash.includes('session=A'));
   const second = page.locator(`[data-workspace-id="${other}"]`);
   assert.equal(await page.locator('.session-link[aria-current=page]').count(), 1);
@@ -223,7 +166,7 @@ async function checkDuplicateId(page, controls, { base, workspaceId, sessions, s
   assert.equal(await second.locator('.active').count(), 0);
 }
 
-async function checkRememberedModel(page, controls, { base, sessions, snapshot, fixture }) {
+async function checkRememberedModel(page, controls, { base, sessions, snapshot, fixture, deferred, settle }) {
   const catalog = ['North', 'South'].map(name => ({
     id: name.toLowerCase() + '--shared', provider: 'openai-compatible', model: 'shared',
     'settings-provider-id': name.toLowerCase(), 'provider-name': name, 'display-name': 'Shared',
@@ -232,16 +175,21 @@ async function checkRememberedModel(page, controls, { base, sessions, snapshot, 
   controls.modelCatalog = { current: north, providers: catalog };
   const workerSnapshot = id => ({ ...snapshot(id, 0), models: controls.modelCatalog });
   let rejectSwitch = false, rejectSnapshot = false;
-  const selections = [], submissions = [];
+  const selections = [], submissions = [], order = [];
+  let creates = 0;
   await page.route('**/api/sessions/*/open*', route => {
     const session = sessions.find(entry => new URL(route.request().url()).pathname.endsWith('/' + entry.id + '/open'));
     return route.fulfill({ json: { ok: true, result: { session, snapshot: workerSnapshot(session.id) } } });
   });
-  await page.route('**/api/sessions', route => route.request().method() === 'POST'
-    ? route.fulfill({ json: { ok: true, result: { session: sessions[1], snapshot: workerSnapshot('B') } } })
-    : route.fallback());
+  await page.route('**/api/sessions', route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    creates++;
+    return route.fulfill({ json: { ok: true, result: { session: sessions[1], snapshot: workerSnapshot('B') } } });
+  });
   await page.route('**/api/sessions/*/rpc', async route => {
     const { method, params } = route.request().postDataJSON();
+    if (new URL(route.request().url()).pathname === '/api/sessions/B/rpc' &&
+        ['trust.status', 'model.list', 'model.select', 'session.snapshot', 'turn.submit'].includes(method)) order.push(method);
     if (method === 'turn.submit') submissions.push(controls.modelCatalog.current.id);
     if (method === 'session.snapshot') {
       if (rejectSnapshot) return route.fulfill({ status: 400, json: { ok: false, error: { message: 'Snapshot refused' } } });
@@ -297,7 +245,28 @@ async function checkRememberedModel(page, controls, { base, sessions, snapshot, 
   const submit = () => Promise.all([
     page.waitForResponse(response => response.request().postDataJSON()?.method === 'turn.submit'), send(),
   ]);
-  await submit();
+  let held = false;
+  const release = deferred();
+  await page.route(/\/api\/sessions\?workspace=/, async route => {
+    held = true;
+    await release.promise;
+    return route.fulfill({ status: 503, json: { ok: false, error: { message: 'catalog offline' } } });
+  }, { times: 1 });
+  try {
+    const received = page.waitForResponse(r => r.request().postDataJSON()?.method === 'turn.submit', { timeout: 2500 })
+      .then(() => true, () => false);
+    await send();
+    await page.waitForURL(url => url.hash.includes('session=B'));
+    assert.equal(await received, true, 'First submission must finish before releasing the session catalog');
+    await settle(page);
+    assert.equal(held, true);
+    assert.deepEqual(order, ['trust.status', 'model.list', 'model.select', 'session.snapshot', 'turn.submit']);
+    assert.equal(await page.locator('.new-session').isEnabled(), true);
+    assert.equal(await page.locator('.composer textarea').inputValue(), '');
+  } finally { release.resolve(); }
+  await page.getByRole('status').filter({ hasText: '会话列表刷新失败' }).waitFor();
+  assert.equal(await page.locator('.composer textarea').inputValue(), '');
+  assert.equal(creates, 1);
   assert.deepEqual(submissions, [north.id]);
 
   await page.locator('.new-session').click();
@@ -347,13 +316,12 @@ try {
         localStorage.setItem('qi-agent.transcript-view', 'compact');
         localStorage.setItem('qi-agent.theme', theme || 'dark');
       }, row.theme);
-      const scenario = row.id.startsWith('sidebar-projects-') ? checkSidebarProjects : ({
-        'remember-provider-model': checkRememberedModel,
-        'first-send-pending-catalog': checkFirstSend,
-        'sidebar-duplicate-session-id': checkDuplicateId,
-      })[row.id];
-      if (scenario) {
-        await scenario(page, controls, module, row.width);
+      if (row.id === 'remember-provider-model' || row.id.startsWith('sidebar-projects-')) {
+        if (row.id === 'remember-provider-model') await checkRememberedModel(page, controls, module);
+        else {
+          await checkSidebarProjects(page, controls, module, row.width);
+          if (row.width === 1440) await checkDuplicateId(page, controls, module);
+        }
         row.assertions = Object.fromEntries(row.assertions.map(name => [name, true]));
         row.screenshot = row.id + '.png';
         await page.screenshot({ path: resolve(output, row.screenshot), animations: 'disabled' });

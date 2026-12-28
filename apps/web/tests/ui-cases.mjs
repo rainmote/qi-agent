@@ -6,19 +6,15 @@ export const composerSpecs = [
     'cross-project history restores selection', 'search finds sessions across projects',
     'empty project opens its own draft with the remembered model', 'session actions clear the timestamp',
     'navigation does not submit or create a session',
+    ...(width === 1440 ? ['one active row and menu for duplicate session IDs', 'live title stays in its project',
+      'opens carry workspace and mismatched responses are rejected'] : []),
   ] })),
-  { id: 'first-send-pending-catalog', width: 1250, height: 760, assertions: [
-    'trust and model selection precede first send', 'submission completes while catalog is pending',
-    'catalog failure is separate and never resubmits or restores the message',
-  ] },
-  { id: 'sidebar-duplicate-session-id', width: 1250, height: 760, assertions: [
-    'one active row and menu for duplicate session IDs', 'live title stays in its project',
-    'opens carry workspace and mismatched responses are rejected',
-  ] },
   { id: 'remember-provider-model', width: 1250, height: 760, trust: 'allow', assertions: [
     'provider distinguishes same-name models', 'rejected switch keeps selection and reload respects the existing session',
     'fresh draft uses remembered model before first submission', 'draft retry uses the latest choice',
     'removed model falls back without selecting it',
+    'trust and model selection precede first send', 'submission completes while catalog is pending',
+    'catalog failure is separate and never resubmits or restores the message',
   ] },
   { id: 'trusted-stats-1440', width: 1440, height: 900, trust: 'allow', stats: true },
   { id: 'trusted-stats-320', width: 320, height: 844, trust: 'allow', stats: true },
