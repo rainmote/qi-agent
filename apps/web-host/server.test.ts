@@ -427,9 +427,10 @@ test("web host authenticates, catalogs, creates a real worker, and invokes RPC",
       result: Array<{ id: string; name: string; broken?: boolean }>;
     };
     assert.equal(agentPresetsResponse.status, 200, JSON.stringify(agentPresets));
-    assert.deepEqual(agentPresets.result.map((preset) => preset.id), ["standard", "creator", "production", "computer-use"]);
-    assert.equal(agentPresets.result[1]?.name, "创造模式");
-    assert.equal(agentPresets.result[3]?.name, "电脑操作");
+    assert.deepEqual(agentPresets.result.map((preset) => preset.id), ["standard", "ptc", "creator", "production", "computer-use"]);
+    assert.equal(agentPresets.result[1]?.name, "PTC 模式");
+    assert.equal(agentPresets.result[2]?.name, "创造模式");
+    assert.equal(agentPresets.result[4]?.name, "电脑操作");
     assert.equal(JSON.stringify(agentPresets).includes("config_path"), false);
     assert.equal(JSON.stringify(agentPresets).includes("directory"), false);
 

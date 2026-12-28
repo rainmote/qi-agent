@@ -143,3 +143,32 @@ test("reasoning-only assistant messages remain readable instead of disappearing"
   const detailed = renderToStaticMarkup(<Timeline projection={projection} scrollRef={createRef<HTMLDivElement>()} view="verbose" />);
   assert.match(detailed, /先核对文件，再决定下一步/);
 });
+
+test("groups PTC subcalls under their program and keeps unmatched history visible", () => {
+  const snapshot = fixtureSnapshot(0);
+  snapshot.events = [
+    event("p1", "tool/call", { name: "run_code", "call-id": "program", arguments: { description: "Read totals" } }),
+    event("p2", "tool/call", { name: "read", "call-id": "child", "parent-call-id": "program" }),
+    event("p3", "tool/call", { name: "ls", "call-id": "older", "parent-call-id": "missing" }),
+  ];
+  const html = renderToStaticMarkup(<Timeline projection={fromSnapshot(snapshot)} scrollRef={createRef()} view="detailed" />);
+  assert.match(html, /aria-label="程序内工具调用"><section data-tool-call="read"/);
+  assert.equal(html.split('data-tool-call="read"').length - 1, 1);
+  assert.match(html, /data-tool-call="ls"/);
+});
+
+test("PTC subcalls and their receipts stay with the same assistant step", () => {
+  const snapshot = fixtureSnapshot(0);
+  const scope = { session_id: "one", "run-id": "run", step: 2, "assistant-event-id": "second" };
+  const other = { ...scope, step: 1, "assistant-event-id": "first" };
+  snapshot.events = [
+    event("p1", "tool/call", { ...scope, name: "run_code", "call-id": "program" }),
+    event("p2", "tool/call", { ...scope, name: "read", "call-id": "child", "parent-call-id": "program" }),
+    event("p3", "tool/result", { ...scope, name: "read", "call-id": "child", status: "not-started" }),
+    event("p4", "tool/result", { ...other, name: "read", "call-id": "child", status: "success" }),
+    event("p5", "tool/call", { ...other, name: "find", "call-id": "orphan", "parent-call-id": "program" }),
+  ];
+  const html = renderToStaticMarkup(<Timeline projection={fromSnapshot(snapshot)} scrollRef={createRef()} view="detailed" />);
+  assert.match(html, /aria-label="程序内工具调用"><section data-tool-call="read"[^]*?未执行[^]*?<\/section><\/div>/);
+  assert.match(html, /data-tool-call="find"/);
+});

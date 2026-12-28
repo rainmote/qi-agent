@@ -278,6 +278,15 @@ A single long current turn can compact completed work and continue. If the exact
 instruction or pending work itself cannot fit, the request still stops with a
 structured budget error; it does not silently truncate either.
 
+## Programmatic tool calling
+
+The shipped `ptc` preset selects the [DeepSeek Harness per-call PTC contract](https://github.com/deepseek-ai/deepseek-harness/blob/2e39e70496aa02986ca6a820c5d497e816b69d7e/packages/core/tool-executor-ptc/README.md).
+Only `run_code({code, description, timeoutMs?})` is directly callable. Its TypeScript SDK describes the tools in the parent session. Each program executes in a fresh QuickJS/Wasm guest in a Node process with a 64 MiB guest heap. File, process and network access go through the registered tools. The SDK supports `await tools.name(args)`, catchable `ToolCallError`, and `inspect(...values)`. Inspecting an unchanged object shows its tool-rendered text and associated images. Inspecting selected properties or a copy shows the selected data.
+
+Root programs run serially. Independent reads submitted together may overlap (default 10). Other calls form exclusive barriers in submission order. Each subcall passes the native schema, trust, approval and execution checks. Nested events carry `parent-call-id`; model history contains the outer program result. Interruption keeps the completed effects and uses the existing durable outer-call recovery path.
+
+The elapsed deadline defaults to 120 seconds and accepts up to 600 seconds, including tool and approval waits. Each program has a total allowance of `floor(timeoutMs * 1024 / 60000)` tool attempts. Display output is capped at 16,384 UTF-16 code units; overflow reports truncation and allows subsequent tool calls to finish. A timeout, cancellation or terminating policy denial stops further dispatch. This preset uses the fresh per-call backend; it does not expose a persistent Node REPL or per-program sandbox escalation.
+
 ## Regression checks
 
 Read-only telemetry can be exported without starting a daemon or a schedule:

@@ -215,7 +215,7 @@ async function prepare() {
   await copyTracked(['src', 'plugins', 'presets', 'assets', 'protocol', 'scripts/lcu', 'bb.edn', 'LICENSE']);
   await cp(workspaceStage, join(runtime, 'workspace'), { recursive: true });
   await copyFile(join(repo, 'presets/standard/agent.edn'), join(runtime, 'agent.edn'));
-  const profiles = [join(runtime, 'agent.edn'), join(runtime, 'presets/standard/agent.edn'), join(runtime, 'presets/creator/agent.edn')];
+  const profiles = [join(runtime, 'agent.edn'), join(runtime, 'presets/standard/agent.edn'), join(runtime, 'presets/creator/agent.edn'), join(runtime, 'presets/ptc/agent.edn')];
   run(bb, [join(repo, 'scripts/desktop/profile.clj'), ...profiles]);
   await writeFile(join(runtime, 'package.json'), JSON.stringify({ name: 'qi-agent-desktop-runtime', version: pkg.version, type: 'module' }));
   await copyFile(bb, join(runtime, 'bin/bb'));
@@ -231,6 +231,8 @@ async function prepare() {
     platform: 'node', format: 'esm', target: 'node24', sourcemap: false });
   await build({ entryPoints: [join(desktop, 'host.ts')], outfile: join(runtime, 'apps/desktop/host.mjs'), bundle: true,
     external: ['../web-host/server.js'], platform: 'node', format: 'esm', target: 'node24', sourcemap: false });
+  await build({ entryPoints: [join(repo, 'src/qi/ptc/worker.cjs')], outfile: join(runtime, 'src/qi/ptc/worker.cjs'),
+    bundle: true, platform: 'node', format: 'cjs', target: 'node22' });
   await licenses(runtime);
   await assertSource();
   await manifest(runtime);

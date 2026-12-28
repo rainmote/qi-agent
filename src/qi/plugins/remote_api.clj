@@ -87,7 +87,7 @@
           messages ((:messages store))
           system-prompt (if-let [prompt (:system-prompt (kernel/service ctx :agent/session))]
                           (prompt) (latest-system-prompt events))
-          tools (kernel/tool-schemas ctx)
+          tools (kernel/model-tool-schemas ctx)
           state (when-let [state! (:state (kernel/service ctx :agent/session))] (state!))
           dispatched (when (and state (not= :idle (:phase state))) (:request-budget state))
           budget (or dispatched ((:budget! manager) {:system-prompt system-prompt :tools tools :messages messages}))

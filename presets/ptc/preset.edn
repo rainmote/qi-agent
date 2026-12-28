@@ -1,0 +1,3 @@
+{:name "PTC 模式"
+ :description "通过 TypeScript 程序批量调用标准工具，筛选、去重或汇总结果后再交给模型。"
+ :order 2}

@@ -606,3 +606,5 @@ body { -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale; 
 .job-actions pre { white-space: pre-wrap; overflow: auto; max-height: 240px; user-select: text; }
 .job-actions small { display: block; color: var(--text-3); }
 .subagent-result textarea { display: block; box-sizing: border-box; width: 100%; margin: 8px 0; resize: vertical; color: inherit; background: transparent; font: inherit; }
+
+.ptc-subcalls { margin-inline-start: 12px; border-inline-start: 1px solid var(--border-2); padding-inline-start: 6px; }

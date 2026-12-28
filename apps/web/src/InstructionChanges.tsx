@@ -2,7 +2,7 @@ import { uiText as t } from "./i18n";
 
 const categories = new Map(Object.entries({
   base: "基础指令", custom: "自定义指令", append: "追加指令", project: "项目上下文",
-  skills: "技能", tools: "工具列表", environment: "运行环境", detail: "回复详略",
+  skills: "技能", tools: "工具列表", ptc: "程序工具接口", environment: "运行环境", detail: "回复详略",
 }));
 
 function names(value: unknown): string[] {

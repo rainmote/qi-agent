@@ -17,17 +17,18 @@ export interface TimelineModel {
   fenced?: boolean;
 }
 
-export function toolCallId(event: DurableEvent): string {
-  const id = String(event.data["call-id"] || event.data.call_id || (event.data.message as { tool_call_id?: string })?.tool_call_id || "");
+export function toolCallId(event: DurableEvent, override?: string): string {
+  const id = override ?? String(event.data["call-id"] || event.data.call_id || (event.data.message as { tool_call_id?: string })?.tool_call_id || "");
   const run = event.data["run-id"] ?? event.data.run_id;
   return run && event.data.step != null ? JSON.stringify([run, event.data.step, id]) : id;
 }
 
 /** Native receipts may reuse call IDs across steps. Legacy logs only carry the ID. */
-export function toolResultKey(event: DurableEvent): string {
+export function toolResultKey(event: DurableEvent, parentId?: string): string {
   const data = event.data;
-  return data["assistant-event-id"] == null ? toolCallId(event) :
-    JSON.stringify([data.session_id, data["run-id"], data.step, data["assistant-event-id"], toolCallId(event)]);
+  const id = toolCallId(event, parentId);
+  return data["assistant-event-id"] == null ? id :
+    JSON.stringify([data.session_id, data["run-id"], data.step, data["assistant-event-id"], id]);
 }
 
 export function emptyTimeline(): TimelineModel {

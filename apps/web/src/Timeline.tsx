@@ -162,29 +162,47 @@ function ToolRows({ batch, results, active, expanded, onToolToggle, pluginSlots 
   expanded: ReadonlySet<string>; onToolToggle: (id: string, open: boolean) => void; pluginSlots: PluginSlot[];
 }) {
   const { failed, missing, running } = toolBatchStatus(batch, results, active);
+  const programs = new Map<string, DurableEvent[]>();
+  for (const call of batch.calls) {
+    if (call.data.name === "run_code") programs.set(toolResultKey(call), []);
+  }
+  const roots = batch.calls.filter(call => {
+    const parent = call.data["parent-call-id"];
+    const children = typeof parent === "string" ? programs.get(toolResultKey(call, parent)) : undefined;
+    if (!children || call.data.name === "run_code") return true;
+    children.push(call);
+    return false;
+  });
+  const renderCall = (call: DurableEvent) => {
+    const result = results.get(toolResultKey(call));
+    const detailId = `call:${call.id}`, detailOpen = expanded.has(detailId);
+    return <section key={call.id} data-tool-call={String(call.data.name || "tool")}>
+      <button type="button" className="tool-batch-row" aria-expanded={detailOpen}
+        onClick={() => onToolToggle(detailId, !detailOpen)}>
+      <span className="tool-batch-name"><Icon name={processCategory(String(call.data.name || "")).icon} />{t(processCategory(String(call.data.name || "")).label)}</span>
+      <span className="tool-target" title={operationTarget(call, 10_000)}>{operationTarget(call)}</span>
+      <span className={`tool-item-status ${toolFailed(result) ? "failed" : result && !toolUnknown(result) ? "completed" : ""}`}>
+        {toolUnknown(result) ? t("未确认") : result?.data.status === "not-started" ? t("未执行")
+          : result ? (toolFailed(result) ? t("失败") : t("完成")) : active ? t("等待") : t("未确认")}
+      </span>
+      {result?.data["duration-ms"] != null
+        ? <span className="tool-duration">{String(result.data["duration-ms"])} ms</span>
+        : <span className="tool-duration" />}
+      <Icon name="chevron" className={detailOpen ? "rotate" : ""} />
+      </button>
+      {result && toolFailed(result) && !detailOpen && <p className="tool-failure">{toolFailureSummary(result)}</p>}
+      {detailOpen && <ToolDetails call={call} result={result} pluginSlots={pluginSlots} />}
+    </section>;
+  };
   return <article data-ungrouped="true" data-tool={batch.calls.length === 1 ? String(batch.calls[0].data.name) : undefined}
     className={`tool-card tool-batch ${failed ? "is-error" : running ? "is-running" : missing ? "is-unconfirmed" : "is-success"}`}>
     <div className="tool-batch-items">
-      {batch.calls.map((call) => {
-        const result = results.get(toolResultKey(call));
-        const detailId = `call:${call.id}`, detailOpen = expanded.has(detailId);
-        return <section key={call.id} data-tool-call={String(call.data.name || "tool")}>
-          <button type="button" className="tool-batch-row" aria-expanded={detailOpen}
-            onClick={() => onToolToggle(detailId, !detailOpen)}>
-          <span className="tool-batch-name"><Icon name={processCategory(String(call.data.name || "")).icon} />{t(processCategory(String(call.data.name || "")).label)}</span>
-          <span className="tool-target" title={operationTarget(call, 10_000)}>{operationTarget(call)}</span>
-          <span className={`tool-item-status ${toolFailed(result) ? "failed" : result && !toolUnknown(result) ? "completed" : ""}`}>
-            {toolUnknown(result) ? t("未确认") : result?.data.status === "not-started" ? t("未执行")
-              : result ? (toolFailed(result) ? t("失败") : t("完成")) : active ? t("等待") : t("未确认")}
-          </span>
-          {result?.data["duration-ms"] != null
-            ? <span className="tool-duration">{String(result.data["duration-ms"])} ms</span>
-            : <span className="tool-duration" />}
-          <Icon name="chevron" className={detailOpen ? "rotate" : ""} />
-          </button>
-          {result && toolFailed(result) && !detailOpen && <p className="tool-failure">{toolFailureSummary(result)}</p>}
-          {detailOpen && <ToolDetails call={call} result={result} pluginSlots={pluginSlots} />}
-        </section>;
+      {roots.map(call => {
+        const children = programs.get(toolResultKey(call));
+        if (!children?.length) return renderCall(call);
+        return <div key={call.id}>{renderCall(call)}
+          <div className="ptc-subcalls" role="group" aria-label={t("程序内工具调用")}>{children.map(renderCall)}</div>
+        </div>;
       })}
     </div>
   </article>;
