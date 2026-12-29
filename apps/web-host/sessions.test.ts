@@ -86,6 +86,34 @@ test("a sidebar action cannot fork or archive an open session with the same ID i
   }
 });
 
+test("duplicate IDs reject unscoped recovery and resolve receipts by the requested workspace", async () => {
+  const value = await fixture();
+  const roots = [value.workspace, join(value.root, "second")];
+  const manager = new SessionManager(value.registry, value.root, {}, root => new FakeWorker({ session_id: "same" },
+    async method => method === "command.status" ? { root } : { session_id: "same" }));
+  try {
+    for (const root of roots) {
+      const directory = join(root, ".qi-agent", "sessions");
+      await mkdir(directory, { recursive: true });
+      await writeFile(join(directory, "same.jsonl"), JSON.stringify({ type: "session/start", data: { session_id: "same" } }) + "\n");
+    }
+    const b = await value.registry.add(roots[1]);
+    await manager.listAll();
+    await assert.rejects(manager.worker("same"), /ambiguous/i);
+    await assert.rejects(manager.commandStatus("same", "command-id"), /ambiguous/i);
+    await assert.rejects(manager.worker("same", b.id), /open session/);
+    const worker = await manager.worker("same", b.id, true);
+    await assert.rejects(manager.worker("same"), /ambiguous/i);
+    await assert.rejects(manager.worker("same", value.workspaceId, true), /workspace/);
+    assert.deepEqual(await manager.commandStatus("same", "command-id", value.workspaceId), { root: roots[0] });
+    worker.emit("exit");
+    assert.deepEqual(await manager.commandStatus("same", "command-id", b.id), { root: roots[1] });
+  } finally {
+    await manager.closeAll();
+    await rm(value.root, { recursive: true, force: true });
+  }
+});
+
 test("catalog keeps legacy .bb-agent sessions visible", async () => {
   const value = await fixture();
   const directory = join(value.workspace, ".bb-agent", "sessions");

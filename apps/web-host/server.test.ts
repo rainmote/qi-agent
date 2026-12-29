@@ -810,10 +810,11 @@ test("RPC errors retain uncertain outcomes and the caller's command identity", a
     const error = await response.json() as any;
     assert.equal(response.status,400);
     assert.deepEqual(error.error.data,{status:"uncertain",command_id:"browser-original-id"});
-    fixture.host.sessions.commandStatus = async (id,commandId) => {
-      assert.equal(id,"test");assert.equal(commandId,"browser-original-id");return {status:"pending"};
+    const workspace = fixture.host.workspaces.list()[0].id;
+    fixture.host.sessions.commandStatus = async (id,commandId,workspaceId) => {
+      assert.equal(id,"test");assert.equal(commandId,"browser-original-id");assert.equal(workspaceId,workspace);return {status:"pending"};
     };
-    const queried = await fetch(`${fixture.base}/api/sessions/test/operations/browser-original-id`,{
+    const queried = await fetch(`${fixture.base}/api/sessions/test/operations/browser-original-id?workspace=${workspace}`,{
       headers:{Authorization:"Bearer stream-test"},
     });
     assert.equal((await queried.json() as any).result.status,"pending");

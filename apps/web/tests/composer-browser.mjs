@@ -162,6 +162,8 @@ async function checkDuplicateId(page, controls, { base, workspaceId, sessions, s
   await page.getByText('会话已不可用', { exact: true }).waitFor();
   await settle(page);
   assert.deepEqual(opened, [workspaceId, other]);
+  const stream = await page.evaluate(() => window.sources.findLast(source => !source.closed).url);
+  assert.equal(new URL(stream, base).searchParams.get('workspace'), workspaceId, 'SSE must bind the selected workspace');
   assert.equal(new URL(page.url()).hash, `#workspace=${workspaceId}&session=A`);
   assert.equal(await second.locator('.active').count(), 0);
 }
@@ -175,7 +177,7 @@ async function checkRememberedModel(page, controls, { base, sessions, snapshot, 
   controls.modelCatalog = { current: north, providers: catalog };
   const workerSnapshot = id => ({ ...snapshot(id, 0), models: controls.modelCatalog });
   let rejectSwitch = false, rejectSnapshot = false;
-  const selections = [], submissions = [], order = [];
+  const selections = [], submissions = [], order = [], scopes = [];
   let creates = 0;
   await page.route('**/api/sessions/*/open*', route => {
     const session = sessions.find(entry => new URL(route.request().url()).pathname.endsWith('/' + entry.id + '/open'));
@@ -189,11 +191,11 @@ async function checkRememberedModel(page, controls, { base, sessions, snapshot, 
   await page.route('**/api/sessions/*/rpc*', async route => {
     const { method, params } = route.request().postDataJSON();
     if (new URL(route.request().url()).pathname === '/api/sessions/B/rpc' &&
-        ['trust.status', 'model.list', 'model.select', 'session.snapshot', 'turn.submit'].includes(method)) order.push(method);
-    if (method === 'turn.submit') {
-      assert.equal(new URL(route.request().url()).searchParams.get('workspace'), sessions[1].workspaceId);
-      submissions.push(controls.modelCatalog.current.id);
+        ['trust.status', 'model.list', 'model.select', 'session.snapshot', 'turn.submit'].includes(method)) {
+      order.push(method);
+      scopes.push(new URL(route.request().url()).searchParams.get('workspace'));
     }
+    if (method === 'turn.submit') submissions.push(controls.modelCatalog.current.id);
     if (method === 'session.snapshot') {
       if (rejectSnapshot) return route.fulfill({ status: 400, json: { ok: false, error: { message: 'Snapshot refused' } } });
       return route.fulfill({ json: { ok: true, result: workerSnapshot('B') } });
@@ -264,6 +266,7 @@ async function checkRememberedModel(page, controls, { base, sessions, snapshot, 
     await settle(page);
     assert.equal(held, true);
     assert.deepEqual(order, ['trust.status', 'model.list', 'model.select', 'session.snapshot', 'turn.submit']);
+    assert.deepEqual(scopes, order.map(() => sessions[1].workspaceId), 'Every first-send RPC must name its workspace');
     assert.equal(await page.locator('.new-session').isEnabled(), true);
     assert.equal(await page.locator('.composer textarea').inputValue(), '');
   } finally { release.resolve(); }

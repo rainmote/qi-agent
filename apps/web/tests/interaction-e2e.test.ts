@@ -144,51 +144,6 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
     const trustDialog = p.getByRole("dialog", { name: "是否信任这个项目？", exact: true });
     await p.goto(host.url);
 
-    await scenario("after disconnect a duplicate session ID writes only to the selected workspace", async () => {
-      const files: string[] = [];
-      const projects = [];
-      for (const name of ["duplicate-a", "duplicate-b"]) {
-        const path = join(root, name), directory = join(path, ".qi-agent", "sessions");
-        await mkdir(directory, { recursive: true });
-        const file = join(directory, "one.jsonl");
-        await writeFile(file, JSON.stringify({ type: "session/start", id: "s1", seq: 1,
-          at: "2026-12-28T00:00:00Z", data: { session_id: "same" } }) + "\n");
-        files.push(file);
-        const workspace = await host!.workspaces.add(path);
-        projects.push(workspace);
-        assert.deepEqual((await host!.sessions.list(workspace)).map(entry => entry.id), ["same"]);
-      }
-      const selected = projects[1];
-      const marker = "duplicate-workspace-durable-marker";
-      const { api } = await import("../src/api");
-      const storage = new Map<string, string>();
-      const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
-      const localFetch = globalThis.fetch;
-      try {
-        const opened = await host!.sessions.open("same", true, selected.id);
-        assert.equal(opened.summary.workspaceId, selected.id);
-        await opened.worker.close();
-        Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: {
-          getItem: (key: string) => storage.get(key) ?? null,
-          setItem: (key: string, value: string) => storage.set(key, value),
-          removeItem: (key: string) => storage.delete(key),
-        } });
-        globalThis.fetch = (path, init) => localFetch(new URL(String(path), origin), {
-          ...init, headers: { ...init?.headers, Authorization: `Bearer ${host!.token}` },
-        });
-        await api.rpc("same", "turn.submit", { message: marker }, selected.id);
-        const targets = async () => (await Promise.all(files.map(file => readFile(file, "utf8"))))
-          .flatMap((text, index) => text.includes(marker) ? [index] : []);
-        await until(async () => (await targets()).length > 0, "No durable message after disconnect");
-        assert.deepEqual(await targets(), [1], "The marker must be persisted only in project B");
-      } finally {
-        globalThis.fetch = localFetch;
-        if (original) Object.defineProperty(globalThis, "sessionStorage", original);
-        else Reflect.deleteProperty(globalThis, "sessionStorage");
-        for (const project of projects) await host!.workspaces.remove(project.id);
-      }
-    });
-
     await scenario("adding a project asks before any turn, cancel preserves the draft and failure never submits", async () => {
       await add(project);
       await trustDialog.waitFor();
@@ -431,6 +386,50 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       assert.ok(final.events.some(event => event.type === "tool/result" && JSON.stringify(event.data).includes("requires a trusted project")));
       await reopen(restricted); await p.locator(".composer-trust").waitFor();
       assert.equal(await trustDialog.count(), 0);
+    });
+
+    await scenario("after disconnect a duplicate session ID writes only to the selected workspace", async () => {
+      // Reuse the restricted fixture as B. No additional trust decision is needed.
+      const projects = [initial, join(root, "restricted")].map(path => host!.workspaces.list().find(row => row.path === path)!);
+      const files: string[] = [];
+      for (const workspace of projects) {
+        const directory = join(workspace.path, ".qi-agent", "sessions");
+        await mkdir(directory, { recursive: true });
+        const file = join(directory, "duplicate.jsonl");
+        await writeFile(file, JSON.stringify({ type: "session/start", id: "s1", seq: 1,
+          at: "2026-12-28T00:00:00Z", data: { session_id: "same" } }) + "\n");
+        files.push(file);
+        assert.equal((await host!.sessions.list(workspace)).filter(entry => entry.id === "same").length, 1);
+      }
+      const selected = projects[1], marker = "duplicate-workspace-durable-marker";
+      const route = `#workspace=${selected.id}&session=same`;
+      await p.goto(`${origin}/?duplicate=1${route}`);
+      await p.locator(".session-header-title button").waitFor();
+      await p.locator(".composer-trust").waitFor();
+      assert.equal(new URL(p.url()).hash, route);
+      const requests: Array<string | null> = [];
+      await p.route("**/api/sessions/same/rpc*", async intercepted => {
+        const request = intercepted.request();
+        if (request.postDataJSON().method === "turn.submit") {
+          requests.push(new URL(request.url()).searchParams.get("workspace"));
+          const worker = await host!.sessions.worker("same", selected.id);
+          await worker.close();
+        }
+        await intercepted.fallback();
+      });
+      const counts = async () => Promise.all(files.map(async file => (await readFile(file, "utf8"))
+        .split("\n").slice(0, -1).filter(line => {
+          const event = JSON.parse(line);
+          return event.type === "message" && event.data.message?.role === "user" && event.data.message.content === marker;
+        }).length));
+      await input.fill(marker); await input.press("Enter");
+      await until(async () => (await counts()).some(Boolean), "No durable user message after disconnect");
+      const durable = await counts();
+      console.log(JSON.stringify({ duplicateSession: "same", selected: selected.id, requests, durableUserMessages: { A: durable[0], B: durable[1] } }));
+      assert.deepEqual(durable, [0, 1], "The user message must be persisted exactly once in B and never in A");
+      assert.deepEqual(requests, [selected.id]);
+      await p.locator(".timeline").getByText("Offline continuation complete.", { exact: true }).waitFor();
+      assert.deepEqual(await counts(), [0, 1]);
     });
 
     await scenario("a finishing run cannot unlock a new submission while its stop request is still in flight", async () => {
