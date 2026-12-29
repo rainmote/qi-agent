@@ -148,6 +148,41 @@
     (doseq [entry expected]
       (is (= entry ((:find svc) (:session-id entry)))))))
 
+(deftest append-during-refresh-keeps-other-logs-current-and-converges
+  (fs/with-temp-dir [dir {}]
+    (let [live (fs/file dir "live.jsonl")
+          other (fs/file dir "other.jsonl")
+          trigger (event "04" "message" {:message {:role "user" :content "first"}})
+          appended (event "06" "message" {:message {:role "assistant" :content "second"}})
+          wrote? (atom false)
+          parse json/parse-string]
+      (spit (fs/file dir "stable.jsonl") (start "01" "stable"))
+      (spit other (start "02" "other"))
+      (spit live (start "03" "live"))
+      (with-catalog [svc dir]
+        (let [[original peer stable] ((:list svc))
+              renamed (assoc peer :name "renamed" :event-count 2 :updated-at "05")
+              settled (assoc original :event-count 3 :message-count 2 :updated-at "06")
+              peers #(filterv (fn [entry] (not= "live" (:session-id entry))) %)]
+          (is (= ["live" "other" "stable"] (mapv :session-id [original peer stable])))
+          (spit live trigger :append true)
+          (spit other (event "05" "session/name" {:name "renamed"}) :append true)
+          ;; Append exactly once inside the live read, independent of traversal order or retries.
+          (with-redefs [json/parse-string
+                        (fn [line & args]
+                          (when (and (= line (str/trim-newline trigger))
+                                     (compare-and-set! wrote? false true))
+                            (spit live appended :append true))
+                          (apply parse line args))]
+            (is (= [renamed stable]
+                   (try (peers ((:refresh! svc)))
+                        (catch Exception error (ex-message error))))))
+          (is @wrote?)
+          (is (= [renamed stable] (peers ((:list svc)))))
+          (is (= renamed ((:find svc) "other")))
+          (is (= stable ((:find svc) "stable")))
+          (check-refresh! svc dir [settled renamed stable]))))))
+
 (deftest refresh-matches-full-discovery-across-log-and-link-changes
   (fs/with-temp-dir [root {}]
     (let [dir (fs/create-dirs (fs/path root "logs"))
