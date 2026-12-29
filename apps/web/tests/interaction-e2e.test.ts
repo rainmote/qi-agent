@@ -388,6 +388,50 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       assert.equal(await trustDialog.count(), 0);
     });
 
+    await scenario("after disconnect a duplicate session ID writes only to the selected workspace", async () => {
+      // Reuse the restricted fixture as B. No additional trust decision is needed.
+      const projects = [initial, join(root, "restricted")].map(path => host!.workspaces.list().find(row => row.path === path)!);
+      const files: string[] = [];
+      for (const workspace of projects) {
+        const directory = join(workspace.path, ".qi-agent", "sessions");
+        await mkdir(directory, { recursive: true });
+        const file = join(directory, "duplicate.jsonl");
+        await writeFile(file, JSON.stringify({ type: "session/start", id: "s1", seq: 1,
+          at: "2026-12-28T00:00:00Z", data: { session_id: "same" } }) + "\n");
+        files.push(file);
+        assert.equal((await host!.sessions.list(workspace)).filter(entry => entry.id === "same").length, 1);
+      }
+      const selected = projects[1], marker = "duplicate-workspace-durable-marker";
+      const route = `#workspace=${selected.id}&session=same`;
+      await p.goto(`${origin}/?duplicate=1${route}`);
+      await p.locator(".session-header-title button").waitFor();
+      await p.locator(".composer-trust").waitFor();
+      assert.equal(new URL(p.url()).hash, route);
+      const requests: Array<string | null> = [];
+      await p.route("**/api/sessions/same/rpc*", async intercepted => {
+        const request = intercepted.request();
+        if (request.postDataJSON().method === "turn.submit") {
+          requests.push(new URL(request.url()).searchParams.get("workspace"));
+          const worker = await host!.sessions.worker("same", selected.id);
+          await worker.close();
+        }
+        await intercepted.fallback();
+      });
+      const counts = async () => Promise.all(files.map(async file => (await readFile(file, "utf8"))
+        .split("\n").slice(0, -1).filter(line => {
+          const event = JSON.parse(line);
+          return event.type === "message" && event.data.message?.role === "user" && event.data.message.content === marker;
+        }).length));
+      await input.fill(marker); await input.press("Enter");
+      await until(async () => (await counts()).some(Boolean), "No durable user message after disconnect");
+      const durable = await counts();
+      console.log(JSON.stringify({ duplicateSession: "same", selected: selected.id, requests, durableUserMessages: { A: durable[0], B: durable[1] } }));
+      assert.deepEqual(durable, [0, 1], "The user message must be persisted exactly once in B and never in A");
+      assert.deepEqual(requests, [selected.id]);
+      await p.locator(".timeline").getByText("Offline continuation complete.", { exact: true }).waitFor();
+      assert.deepEqual(await counts(), [0, 1]);
+    });
+
     await scenario("a finishing run cannot unlock a new submission while its stop request is still in flight", async () => {
       const raceProject = join(project, "finish-during-stop"); await mkdir(raceProject);
       await p.locator(".new-session").click(); await add(raceProject);
@@ -592,7 +636,11 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       await p.reload();
       await p.getByText("轮次操作", { exact: true }).last().click();
       p.once("dialog", dialog => void dialog.accept());
-      const response = p.waitForResponse(r => r.url().endsWith("/fork"));
+      const response = p.waitForResponse(r => {
+        const url = new URL(r.url());
+        return url.pathname === `/api/sessions/${encodeURIComponent(session.id)}/fork`
+          && url.searchParams.get("workspace") === session.workspaceId;
+      });
       await p.getByRole("button", { name: "从这里分支" }).last().click();
       const fork = await (await response).json();
       assert.equal(fork.ok, true, JSON.stringify(fork.error));
@@ -625,7 +673,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
         await second.goto(p.url());
         await second.locator(`[data-workspace-id="${session.workspaceId}"] .session-link`).first().click();
         for (const tab of [p, second]) {
-          await tab.route("**/rpc", async route => {
+          await tab.route("**/rpc*", async route => {
             const body = route.request().postDataJSON();
             if (!body.params?.resend) return route.fallback();
             assert.deepEqual(body.params.message, original.data.message);
@@ -644,7 +692,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
         await until(async () => responses.length === 2, "Both resend requests should settle");
         assert.equal(responses.filter(r => r.ok).length, 1, JSON.stringify(responses));
         assert.equal(await input.inputValue(), "draft stays separate");
-        const lost = await p.evaluate(id => !!sessionStorage.getItem("qi-agent.pending-operation:" + id), session.id) ? p : second;
+        const lost = await p.evaluate(key => !!sessionStorage.getItem(key), `qi-agent.pending-operation:${session.workspaceId}:${session.id}`) ? p : second;
         await lost.reload();
         await lost.locator(`[data-workspace-id="${session.workspaceId}"] .session-link`).first().click();
         const check = lost.getByRole("button", { name: "核对结果", exact: true });
@@ -696,7 +744,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       try {
         await open(second);
         for (const tab of tabs) {
-          await tab.route("**/rpc", async route => {
+          await tab.route("**/rpc*", async route => {
             const body = route.request().postDataJSON();
             if (!body.params?.resend) return route.fallback();
             assert.equal(body.params.message, "old question");
@@ -719,7 +767,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
         const editor = (tab: Page) => tab.locator(".composer-editor textarea");
         await editor(lost).fill("must remain blocked");
         assert.equal(await lost.locator(".send-button").first().isDisabled(), true);
-        const key = "qi-agent.pending-operation:" + session.id;
+        const key = `qi-agent.pending-operation:${session.workspaceId}:${session.id}`;
         assert.ok(await lost.evaluate(k => sessionStorage.getItem(k), key));
         await lost.goto("about:blank"); // No SSE client while the peer clears.
         assert.equal((await rpc<SessionSnapshot>(session.id, "session.snapshot")).events
@@ -823,7 +871,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       await child.locator("summary").click();
       await child.locator("textarea").fill("Find evidence");
       let sent = 0, messageId = "";
-      await p.route("**/rpc", async route => {
+      await p.route("**/rpc*", async route => {
         const body = route.request().postDataJSON();
         if (body.method !== "subagent.followup") return route.fallback();
         sent++; messageId = body.params.message_id;

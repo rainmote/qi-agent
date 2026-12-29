@@ -41,7 +41,7 @@ try {
   activePage = page;
   const states = { A: structuredClone(initial), B: { ...initial, enabled: false, state: 'disabled' } };
   const requests = []; let hold, holdStatus, drop = false;
-  await page.route('**/api/sessions/*/rpc', async route => {
+  await page.route('**/api/sessions/*/rpc*', async route => {
     const input = route.request().postDataJSON(), id = new URL(route.request().url()).pathname.split('/')[3];
     if (input.method !== 'runtime.status' && !(input.method === 'command.execute' && input.params.command.startsWith('/computer '))) return route.fallback();
     let result;
@@ -121,7 +121,7 @@ try {
   second.controls.runtimeStatus = { plugins: [], tools: [], commands: [], 'computer-use': structuredClone(initial) };
   const oldSnapshot = gate('A'), runtimeB = gate('B'), continuedA = gate('continued-A');
   let releasedA = false;
-  await next.route('**/api/sessions/*/rpc', async route => {
+  await next.route('**/api/sessions/*/rpc*', async route => {
     const input = route.request().postDataJSON(), id = new URL(route.request().url()).pathname.split('/')[3];
     if (id === 'A' && input.method === 'trust.status' && releasedA) continuedA.seen.resolve();
     if (id !== 'B' || input.method !== 'runtime.status') return route.fallback();

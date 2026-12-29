@@ -64,8 +64,8 @@ export async function checkRecovery({ page, controls, kind, check, dispatch, mod
     await page.getByText('重送已接纳 · 运行 accepted').waitFor();
     check('accepted run survives reload', !await button.count() && !controls.submissions.length);
     await page.evaluate(identity => {
-      sessionStorage.setItem('qi-agent.pending-operation:A', JSON.stringify({
-        sessionId: 'A', commandId: 'lost-operation', method: 'turn.submit',
+      sessionStorage.setItem('qi-agent.pending-operation:1234567890abcdef:A', JSON.stringify({
+        workspaceId: '1234567890abcdef', sessionId: 'A', commandId: 'lost-operation', method: 'turn.submit',
         params: { message: 'old draft', resend: identity },
       }));
     }, { session_id: 'A', generation: 'initial', queue_id: 'q', confirmed: true });
@@ -74,7 +74,7 @@ export async function checkRecovery({ page, controls, kind, check, dispatch, mod
     await input.fill('independent draft');
     const locked = await page.locator('.send-button').first().isDisabled();
     const clear = { type: 'session/clear', id: 'new-generation', seq: 12, data: {} };
-    await page.route('**/rpc', async route => {
+    await page.route('**/rpc*', async route => {
       const { params } = route.request().postDataJSON();
       if (!params?.resend_lookup) return route.fallback();
       await route.fulfill({ json: { ok: true, result: { session_id: 'A', events: [clear],
@@ -119,7 +119,7 @@ export async function checkRecovery({ page, controls, kind, check, dispatch, mod
     })) };
     controls.snapshotOverride = { ...controls.snapshotOverride, events: all.slice(5), history };
     const reads = [];
-    await page.route('**/rpc', async route => {
+    await page.route('**/rpc*', async route => {
       const { method, params } = route.request().postDataJSON();
       if (method !== 'session.events') return route.fallback();
       reads.push(params);

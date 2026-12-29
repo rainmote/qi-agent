@@ -29,7 +29,10 @@ export interface Bootstrap {
   activeWorkspaceId: string | null;
 }
 
+const workspaceQuery = (id?: string) => id ? `?workspace=${encodeURIComponent(id)}` : "";
+
 export interface PendingOperation {
+  workspaceId?: string;
   sessionId: string;
   commandId: string;
   method: string;
@@ -40,11 +43,22 @@ export interface OperationStatus {
   result?: unknown;
   error?: { message?: string };
 }
-const storageKey = (id: string) => `qi-agent.pending-operation:${id}`;
+const sessionKey = (id: string, workspaceId?: string) => workspaceId ? `${workspaceId}:${id}` : id;
+const storageKey = (id: string, workspaceId?: string) => `qi-agent.pending-operation:${sessionKey(id, workspaceId)}`;
 // Keep the original identity through page/host reloads. Persist before sending;
 // if storage is unavailable we reject before any effect can be dispatched.
-export function pendingOperation(id: string): PendingOperation | null {
-  return JSON.parse(sessionStorage.getItem(storageKey(id)) || "null") as PendingOperation | null;
+function storedOperation(id: string, workspaceId?: string): PendingOperation | null {
+  return JSON.parse(sessionStorage.getItem(storageKey(id, workspaceId)) || "null") as PendingOperation | null;
+}
+export function pendingOperation(id: string, workspaceId?: string): PendingOperation | null {
+  const operation = storedOperation(id, workspaceId);
+  if (operation && (operation.sessionId !== id || operation.workspaceId !== workspaceId)) throw unknownOutcome(operation);
+  if (operation || !workspaceId) return operation;
+  // A pre-upgrade journal may belong to another project. Only a positive
+  // receipt in the selected workspace may settle it. Never expose its payload.
+  const old = storedOperation(id);
+  if (!old || old.sessionId !== id || (old.workspaceId && old.workspaceId !== workspaceId)) return null;
+  return { sessionId: id, workspaceId, commandId: old.commandId, method: "legacy", params: {} };
 }
 export function uncertainOperation(error: unknown): boolean {
   return (error as { data?: { status?: string } } | null)?.data?.status === "uncertain";
@@ -57,8 +71,10 @@ function unknownOutcome(operation: PendingOperation): Error {
 function clearOperation(operation: PendingOperation) {
   // A late response/query owns only its captured identity. A newer operation
   // may already be journaled after the old receipt was reconciled elsewhere.
-  if (pendingOperation(operation.sessionId)?.commandId === operation.commandId) {
-    sessionStorage.removeItem(storageKey(operation.sessionId));
+  const workspace = operation.method === "legacy" ? undefined : operation.workspaceId;
+  const stored = storedOperation(operation.sessionId, workspace);
+  if (stored?.sessionId === operation.sessionId && stored.commandId === operation.commandId) {
+    sessionStorage.removeItem(storageKey(operation.sessionId, workspace));
   }
 }
 function checkChildReceipt(operation: PendingOperation, result: unknown) {
@@ -69,9 +85,9 @@ function checkChildReceipt(operation: PendingOperation, result: unknown) {
 }
 
 async function submitOperation<T>(operation: PendingOperation): Promise<T> {
-  sessionStorage.setItem(storageKey(operation.sessionId), JSON.stringify(operation));
+  sessionStorage.setItem(storageKey(operation.sessionId, operation.workspaceId), JSON.stringify(operation));
   try {
-    const result = await request<T>(`/api/sessions/${encodeURIComponent(operation.sessionId)}/rpc`, {
+    const result = await request<T>(`/api/sessions/${encodeURIComponent(operation.sessionId)}/rpc${workspaceQuery(operation.workspaceId)}`, {
       method: "POST", body: JSON.stringify(operation),
     });
     checkChildReceipt(operation, result);
@@ -97,9 +113,9 @@ interface RetiredResend {
   fence: string;
   run: string | null;
 }
-const auditKey = (session: string) => `qi-agent.retired-resends:${session}`;
-function retiredResends(session: string): RetiredResend[] {
-  const entries = JSON.parse(sessionStorage.getItem(auditKey(session)) || "[]") as RetiredResend[];
+const auditKey = (id: string, workspaceId?: string) => `qi-agent.retired-resends:${sessionKey(id, workspaceId)}`;
+function retiredResends(session: string, workspaceId?: string): RetiredResend[] {
+  const entries = JSON.parse(sessionStorage.getItem(auditKey(session, workspaceId)) || "[]") as RetiredResend[];
   return entries.filter(entry => entry.identity.session_id === session);
 }
 
@@ -108,14 +124,14 @@ interface AuditSnapshot extends SessionSnapshot {
 }
 
 async function reconcileResend(operation: PendingOperation, onlyRetire = false): Promise<OperationStatus> {
-  const id = operation.sessionId;
+  const { sessionId: id, workspaceId } = operation;
   const identity = operation.params.resend as ResendIdentity;
-  const snapshot = await request<AuditSnapshot>(`/api/sessions/${encodeURIComponent(id)}/rpc`, {
+  const snapshot = await request<AuditSnapshot>(`/api/sessions/${encodeURIComponent(id)}/rpc${workspaceQuery(workspaceId)}`, {
     method: "POST", body: JSON.stringify({ method: "session.snapshot", params: { limit: 1, resend_lookup: identity } }),
   });
   if (snapshot.session_id !== id || identity.session_id !== id || !identity.confirmed) return { status: "pending" };
-  if (pendingOperation(id)?.commandId !== operation.commandId)
-    return { status: retiredResends(id).some(item => item.commandId === operation.commandId) ? "retired" : "pending" };
+  if (pendingOperation(id, workspaceId)?.commandId !== operation.commandId)
+    return { status: retiredResends(id, workspaceId).some(item => item.commandId === operation.commandId) ? "retired" : "pending" };
   const audit = snapshot.resend_audit;
   if (audit && audit.generation !== identity.generation) return { status: "pending" };
   // With an older unpaged response require the original branch and its next
@@ -132,9 +148,9 @@ async function reconcileResend(operation: PendingOperation, onlyRetire = false):
     && ["session/clear", "session/fork"].includes(fence.type)) {
     // Persist audit identity first. Never copy the old message/attachments or
     // offer a retry. A historical admission is not a current-generation success.
-    const entries = retiredResends(id).filter(item => item.commandId !== operation.commandId);
+    const entries = retiredResends(id, workspaceId).filter(item => item.commandId !== operation.commandId);
     entries.push({ commandId: operation.commandId, identity, fence: fence.id, run });
-    sessionStorage.setItem(auditKey(id), JSON.stringify(entries));
+    sessionStorage.setItem(auditKey(id, workspaceId), JSON.stringify(entries));
     clearOperation(operation);
     return { status: "retired" };
   }
@@ -143,12 +159,13 @@ async function reconcileResend(operation: PendingOperation, onlyRetire = false):
   return { status: "completed" };
 }
 
-async function operationStatus(id: string): Promise<OperationStatus> {
-  const operation = pendingOperation(id);
+async function operationStatus(id: string, workspaceId?: string): Promise<OperationStatus> {
+  const operation = pendingOperation(id, workspaceId);
   if (!operation) throw new Error(t("没有需要核对的操作"));
   if (operation.params.resend) return reconcileResend(operation);
   const result = await request<OperationStatus>(
-    `/api/sessions/${encodeURIComponent(id)}/operations/${encodeURIComponent(operation.commandId)}`);
+    `/api/sessions/${encodeURIComponent(id)}/operations/${encodeURIComponent(operation.commandId)}${workspaceQuery(workspaceId)}`);
+  if (operation.method === "legacy" && result.status === "not_found") return { status: "pending" };
   if (result.status === "completed") checkChildReceipt(operation, result.result);
   if (result.status === "completed" || result.status === "failed") clearOperation(operation);
   return result;
@@ -205,15 +222,15 @@ export const api = {
     }),
   openSession: (id: string, workspaceId?: string) =>
     request<{ session: SessionSummary; snapshot: SessionSnapshot; eventCursor?: string }>(
-      `/api/sessions/${encodeURIComponent(id)}/open${workspaceId ? "?workspace=" + encodeURIComponent(workspaceId) : ""}`, { method: "POST", headers: { "x-qi-history": "1" }, body: "{}" }),
-  forkSession: (id: string, name?: string, at?: { session_id: string; generation: number; seq: number; id: string }) =>
+      `/api/sessions/${encodeURIComponent(id)}/open${workspaceQuery(workspaceId)}`, { method: "POST", headers: { "x-qi-history": "1" }, body: "{}" }),
+  forkSession: (id: string, name?: string, at?: { session_id: string; generation: number; seq: number; id: string }, workspaceId?: string) =>
     request<{ session: SessionSummary; snapshot: SessionSnapshot; eventCursor?: string }>(
-      `/api/sessions/${encodeURIComponent(id)}/fork`, {
+      `/api/sessions/${encodeURIComponent(id)}/fork${workspaceQuery(workspaceId)}`, {
         method: "POST", headers: { "x-qi-history": "1" },
         body: JSON.stringify({ name, at }),
       }),
-  archiveSession: (id: string) => request<{ archived: boolean }>(
-    `/api/sessions/${encodeURIComponent(id)}/archive`, { method: "POST", body: "{}" }),
+  archiveSession: (id: string, workspaceId?: string) => request<{ archived: boolean }>(
+    `/api/sessions/${encodeURIComponent(id)}/archive${workspaceQuery(workspaceId)}`, { method: "POST", body: "{}" }),
   listDirectories: (path?: string) => request<{
     path: string;
     parent: string | null;
@@ -223,13 +240,13 @@ export const api = {
   retiredResends,
   retireIfCleared: (operation: PendingOperation) => reconcileResend(operation, true),
   operationStatus,
-  retryOperation: async (id: string) => {
-    const operation = pendingOperation(id);
+  retryOperation: async (id: string, workspaceId?: string) => {
+    const operation = pendingOperation(id, workspaceId);
     if (!operation) throw new Error(t("没有需要核对的操作"));
-    if (operation.params.resend) throw unknownOutcome(operation);
-    const status = await operationStatus(id);
+    if (operation.params.resend || operation.method === "legacy") throw unknownOutcome(operation);
+    const status = await operationStatus(id, workspaceId);
     if (status.status === "not_found") {
-      const current = pendingOperation(id);
+      const current = pendingOperation(id, workspaceId);
       if (current?.commandId !== operation.commandId) throw unknownOutcome(current || operation);
       return submitOperation(operation);
     }
@@ -237,15 +254,15 @@ export const api = {
     if (status.status === "failed") throw new Error(status.error?.message || t("原操作失败"));
     throw unknownOutcome(operation);
   },
-  rpc: <T>(id: string, method: string, params: Record<string, unknown> = {}): Promise<T> => {
-    if (!mutation(method)) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc`, {
+  rpc: <T>(id: string, method: string, params: Record<string, unknown> = {}, workspaceId?: string): Promise<T> => {
+    if (!mutation(method)) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc${workspaceQuery(workspaceId)}`, {
       method: "POST", body: JSON.stringify({ method, params }),
     });
-    const pending = pendingOperation(id);
+    const pending = pendingOperation(id, workspaceId);
     // Interrupt remains available while the original outcome is uncertain.
     if (pending && !["turn.abort", "repl.interrupt", "interaction.resolve", "planning.cancel", "planning.exit", "terminal.stop", "terminal.cancel", "workspace.office-cancel"].includes(method)) return Promise.reject(unknownOutcome(pending));
-    const operation = { sessionId: id, method, params, commandId: `web-${crypto.randomUUID()}` };
-    if (pending) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc`, {
+    const operation = { sessionId: id, ...(workspaceId ? { workspaceId } : {}), method, params, commandId: `web-${crypto.randomUUID()}` };
+    if (pending) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc${workspaceQuery(workspaceId)}`, {
       method: "POST", body: JSON.stringify(operation),
     });
     return submitOperation<T>(operation);
@@ -259,9 +276,11 @@ export const api = {
   events: (id: string, onEvent: (event: HostEvent) => void,
     onStatus: (connected: boolean) => void,
     onSnapshot?: (snapshot: SessionSnapshot) => void,
-    onRecoveryWarning?: (message: string) => void, eventCursor?: string) => {
-    const source = new EventSource(`/api/sessions/${encodeURIComponent(id)}/events?history=1${
-      eventCursor ? `&after=${encodeURIComponent(eventCursor)}` : ""}`);
+    onRecoveryWarning?: (message: string) => void, eventCursor?: string, workspaceId?: string) => {
+    const query = new URLSearchParams({ history: "1" });
+    if (eventCursor) query.set("after", eventCursor);
+    if (workspaceId) query.set("workspace", workspaceId);
+    const source = new EventSource(`/api/sessions/${encodeURIComponent(id)}/events?${query}`);
     source.addEventListener("ready", () => onStatus(true));
     source.addEventListener("snapshot", (raw) => {
       const value = JSON.parse((raw as MessageEvent).data) as {

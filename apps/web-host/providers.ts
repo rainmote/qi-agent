@@ -3,7 +3,7 @@ import { open } from "node:fs/promises";
 import { isIP } from "node:net";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { chatGptBaseUrl, fetchChatGptModels, readChatGptLogin } from "./chatgpt-catalog.js";
+import { type ChatGptLogin, chatGptBaseUrl, fetchChatGptModels, readChatGptLogin } from "./chatgpt-catalog.js";
 import { ensurePrivateDirectory, writePrivateFileAtomically } from "./storage.js";
 
 export type ProviderProtocol = "openai-completions" | "openai-responses" | "anthropic-messages"
@@ -230,26 +230,17 @@ function normalizeProvider(input: ProviderSettings, existing?: ProviderSettings)
   };
 }
 
-interface LoginInspection {
-  authStatus: ProviderAuthStatus;
-  authSource?: "codex-auth-cache";
-}
-
-async function inspectChatGptLogin(authFile: string): Promise<LoginInspection> {
-  const { authStatus } = await readChatGptLogin(authFile);
-  return { authStatus, ...(authStatus === "configured" ? { authSource: "codex-auth-cache" as const } : {}) };
-}
-
-async function publicProvider(provider: ProviderSettings, authFile: string): Promise<PublicProviderSettings> {
+async function publicProvider(provider: ProviderSettings, authFile: string, login?: ChatGptLogin): Promise<PublicProviderSettings> {
   const { apiKey, ...safe } = provider;
   if (provider.protocol === "chatgpt-subscription") {
-    const inspection = await inspectChatGptLogin(authFile);
+    const { authStatus } = login ?? await readChatGptLogin(authFile);
     return {
       ...safe,
       apiKeyConfigured: false,
       authType: "chatgpt-subscription",
       authFile,
-      ...inspection,
+      authStatus,
+      ...(authStatus === "configured" ? { authSource: "codex-auth-cache" as const } : {}),
     };
   }
   const environmentConfigured = Boolean(provider.apiKeyEnv && process.env[provider.apiKeyEnv]);
@@ -271,6 +262,7 @@ export class ProviderRegistry {
   #mutations = Promise.resolve();
   #chatGptCatalogIdentity?: string;
   #chatGptCatalogError?: string;
+  #catalogRevision = 0;
 
   constructor(stateDirectory: string, options: { codexAuthFile?: string } = {}) {
     this.stateDirectory = stateDirectory;
@@ -303,32 +295,39 @@ export class ProviderRegistry {
   }
 
   async list(): Promise<PublicProviderSettings[]> {
+    const login = await readChatGptLogin(this.codexAuthFile);
     const providers = [...this.#providers.values()]
       .sort((a, b) => Number(Boolean(b.builtin)) - Number(Boolean(a.builtin))
         || (builtinOrder.get(a.id) ?? Number.MAX_SAFE_INTEGER) - (builtinOrder.get(b.id) ?? Number.MAX_SAFE_INTEGER)
         || a.name.localeCompare(b.name));
-    const login = await readChatGptLogin(this.codexAuthFile);
     return Promise.all(providers.map(provider => publicProvider(provider.id === "chatgpt"
       && login.identity !== this.#chatGptCatalogIdentity ? { ...provider, models: [] } : provider,
-    this.codexAuthFile).then(value => provider.id === "chatgpt" && this.#chatGptCatalogError
+    this.codexAuthFile, login).then(value => provider.id === "chatgpt" && this.#chatGptCatalogError
       ? { ...value, modelCatalogError: this.#chatGptCatalogError } : value)));
   }
 
-  async refreshChatGptModels(): Promise<PublicProviderSettings> {
+  async refreshChatGptModels(initial?: ChatGptLogin, signal?: AbortSignal): Promise<PublicProviderSettings> {
+    const revision = ++this.#catalogRevision;
+    const login = initial ?? await readChatGptLogin(this.codexAuthFile);
+    // Network discovery must not hold the settings writer. Recheck login and
+    // request ownership inside the writer, including on transport failures.
+    let catalog: Awaited<ReturnType<typeof fetchChatGptModels>> | undefined, failure: string | undefined;
+    try { catalog = await fetchChatGptModels(this.codexAuthFile, signal, login); }
+    catch (error) { failure = (error as Error).message; }
+    const currentProvider = async () => (await this.list()).find(provider => provider.id === "chatgpt")!;
     return this.mutate(async () => {
+      const current = await readChatGptLogin(this.codexAuthFile);
+      if (revision !== this.#catalogRevision || signal?.aborted) return currentProvider();
       const previous = this.#providers.get("chatgpt")!, previousIdentity = this.#chatGptCatalogIdentity;
       const previousError = this.#chatGptCatalogError;
-      const login = await readChatGptLogin(this.codexAuthFile);
-      let models = login.identity && login.identity === previousIdentity ? previous.models : [];
-      let identity = login.identity === previousIdentity ? previousIdentity : undefined;
-      try {
-        const catalog = await fetchChatGptModels(this.codexAuthFile);
-        models = catalog.models; identity = catalog.identity; this.#chatGptCatalogError = undefined;
-      } catch (error) {
-        this.#chatGptCatalogError = (error as Error).message;
-        const current = await readChatGptLogin(this.codexAuthFile);
-        if (!current.identity || current.identity !== previousIdentity) { models = []; identity = undefined; }
+      if (current.identity !== login.identity || current.accessToken !== login.accessToken) {
+        catalog = undefined;
+        failure = "ChatGPT 登录已变化，请重新刷新模型列表";
       }
+      const keep = current.identity && current.identity === previousIdentity;
+      const models = catalog?.models ?? (keep ? previous.models : []);
+      const identity = catalog?.identity ?? (keep ? previousIdentity : undefined);
+      this.#chatGptCatalogError = failure;
       this.#providers.set("chatgpt", { ...previous, models });
       this.#chatGptCatalogIdentity = identity;
       try { await this.save(); }
@@ -336,7 +335,7 @@ export class ProviderRegistry {
         this.#providers.set("chatgpt", previous); this.#chatGptCatalogIdentity = previousIdentity;
         this.#chatGptCatalogError = previousError; throw error;
       }
-      return (await this.list()).find(provider => provider.id === "chatgpt")!;
+      return currentProvider();
     });
   }
 

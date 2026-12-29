@@ -2,11 +2,11 @@ import { uiText as t } from "./i18n";
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
 import { ProjectTrustDialog } from "./Dialogs";
-import type { ProjectTrust } from "./types";
+import type { ProjectTrust, SessionSummary } from "./types";
 
 export type TrustIntent = "enter" | "send" | "manage";
 type TrustRequest = {
-  sessionId: string; intent: TrustIntent; trust: ProjectTrust | null; current: () => boolean;
+  sessionId: string; workspaceId: string; intent: TrustIntent; trust: ProjectTrust | null; current: () => boolean;
   loading: boolean; writing: boolean; error: string | null; readVersion: number;
   result: Promise<boolean>; resolve: (accepted: boolean) => void; reject: (error: unknown) => void;
 };
@@ -45,7 +45,7 @@ export function useProjectTrust() {
     active.loading = true; active.error = null;
     if (active.intent === "manage" || active.trust) publish(active);
     try {
-      const trust = checkedTrust(await api.rpc<ProjectTrust>(active.sessionId, "trust.status"));
+      const trust = checkedTrust(await api.rpc<ProjectTrust>(active.sessionId, "trust.status", {}, active.workspaceId));
       if (!current(active) || active.readVersion !== version) return;
       setStatus(trust); active.trust = trust; active.loading = false;
       if (active.intent !== "manage" && (!trust.configured || trust.decision === "allow" || trust["explicit?"])) {
@@ -63,12 +63,12 @@ export function useProjectTrust() {
     }
   };
 
-  const check = (sessionId: string, isCurrent: () => boolean, intent: TrustIntent = "send"): Promise<boolean> => {
-    if (pending.current?.sessionId === sessionId && current(pending.current)) return pending.current.result;
+  const check = ({ id: sessionId, workspaceId }: SessionSummary, isCurrent: () => boolean, intent: TrustIntent = "send"): Promise<boolean> => {
+    if (pending.current?.sessionId === sessionId && pending.current.workspaceId === workspaceId && current(pending.current)) return pending.current.result;
     pending.current?.resolve(false);
     let resolve!: (accepted: boolean) => void, reject!: (error: unknown) => void;
     const result = new Promise<boolean>((yes, no) => { resolve = yes; reject = no; });
-    const next: TrustRequest = { sessionId, intent, trust: null, current: isCurrent, loading: true, writing: false,
+    const next: TrustRequest = { sessionId, workspaceId, intent, trust: null, current: isCurrent, loading: true, writing: false,
       error: null, readVersion: 0, result, resolve, reject };
     pending.current = next;
     if (intent === "manage") publish(next);
@@ -85,16 +85,16 @@ export function useProjectTrust() {
     saving.current = active; active.writing = true; active.error = null; publish(active);
     try {
       // Unknown outcomes must be reconciled before any new mutation. Never replay with a fresh identity.
-      const operation = api.pendingOperation(active.sessionId);
+      const operation = api.pendingOperation(active.sessionId, active.workspaceId);
       let recoveredChoice = false;
       if (operation) {
-        const outcome = await api.operationStatus(active.sessionId);
+        const outcome = await api.operationStatus(active.sessionId, active.workspaceId);
         if (!["completed", "failed"].includes(outcome.status)) throw new Error(t("上次确认的结果尚不明确，请稍后重新核对。"));
         recoveredChoice = outcome.status === "completed" && operation.method === "command.execute"
           && operation.params.command === `/trust ${decision}`;
       }
       if (!current(active)) return;
-      let trust = checkedTrust(await api.rpc<ProjectTrust>(active.sessionId, "trust.status"));
+      let trust = checkedTrust(await api.rpc<ProjectTrust>(active.sessionId, "trust.status", {}, active.workspaceId));
       if (!current(active)) return;
       const recoveredStillApplies = trust.decision === decision && trust["explicit?"]
         && trust["matched-root"] === reviewed.root && trust.mutable !== false && trust.source === reviewed.source;
@@ -106,10 +106,10 @@ export function useProjectTrust() {
         throw new Error(t("当前配置固定了信任状态，无法在这里修改。"));
       }
       if (trust.mutable !== false && (trust.decision !== decision || !trust["explicit?"])) {
-        const result = await api.rpc<{ error?: string }>(active.sessionId, "command.execute", { command: `/trust ${decision}` });
+        const result = await api.rpc<{ error?: string }>(active.sessionId, "command.execute", { command: `/trust ${decision}` }, active.workspaceId);
         if (result.error) throw new Error(result.error);
         if (!current(active)) return;
-        trust = checkedTrust(await api.rpc<ProjectTrust>(active.sessionId, "trust.status"));
+        trust = checkedTrust(await api.rpc<ProjectTrust>(active.sessionId, "trust.status", {}, active.workspaceId));
       }
       if (!current(active)) return;
       if (trust.root !== reviewed.root || trust.decision !== decision) throw new Error(t("项目的信任状态未生效，请重试或取消。"));

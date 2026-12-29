@@ -7,6 +7,7 @@ import { dirname, extname, isAbsolute, join, normalize, resolve } from "node:pat
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "./sessions.js";
+import { readChatGptLogin, type ChatGptLogin } from "./chatgpt-catalog.js";
 import type { HostEvent } from "./types.js";
 import { ProviderRegistry, type ProviderSettings } from "./providers.js";
 import { WorkspaceRegistry } from "./workspaces.js";
@@ -318,9 +319,6 @@ export async function startWebHost(options: WebHostOptions = {}) {
   await workspaces.load(options.workspace || process.cwd());
   const providers = new ProviderRegistry(workspaces.stateDirectory, { codexAuthFile: options.codexAuthFile });
   await providers.load();
-  if ((await providers.list()).some(provider => provider.id === "chatgpt" && provider.authStatus === "configured")) {
-    await providers.refreshChatGptModels();
-  }
   if (Boolean(options.verificationDirectory) !== Boolean(options.verificationControllerSha)) throw new Error("Verification requires both a receipt directory and trusted controller SHA");
   const files = new WorkspaceFiles(workspaces, {
     ...(options.stateDirectory ? { attachmentDirectory: join(workspaces.stateDirectory, "attachments") } : {}),
@@ -377,6 +375,30 @@ export async function startWebHost(options: WebHostOptions = {}) {
 
   const reviewWatches = new ReviewWatches();
   let isClosing = false;
+  const refresh = async (login: ChatGptLogin, signal: AbortSignal) => {
+    await providers.refreshChatGptModels(login, signal);
+    signal.throwIfAborted();
+    const reload = await sessions.reloadProviderSettings();
+    // Reload may wait on a worker for seconds. Project the catalog against the
+    // login that is current at response time, even if no new refresh started.
+    const provider = (await providers.list()).find(entry => entry.id === "chatgpt")!;
+    signal.throwIfAborted();
+    return { ...provider, reload };
+  };
+  let pending: { login: ChatGptLogin; controller: AbortController; result: ReturnType<typeof refresh> } | undefined;
+  const refreshCatalog = async (background = false) => {
+    const login = await readChatGptLogin(providers.codexAuthFile);
+    if (isClosing || (background && login.authStatus !== "configured")) return;
+    if (pending && pending.login.identity === login.identity && pending.login.accessToken === login.accessToken) {
+      return pending.result;
+    }
+    pending?.controller.abort();
+    const controller = new AbortController();
+    const result = refresh(login, controller.signal);
+    pending = { login, controller, result };
+    try { return await result; }
+    finally { if (pending?.result === result) pending = undefined; }
+  };
   const server = createServer(async (request, response) => {
     try {
       if (isClosing) return errorResponse(response, new Error("Web Host is closing"), 503);
@@ -433,9 +455,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
         return json(response, 200, { ok: true, result: { ...saved, reload } });
       }
       if (url.pathname === "/api/providers/chatgpt/refresh" && request.method === "POST") {
-        const refreshed = await providers.refreshChatGptModels();
-        const reload = await sessions.reloadProviderSettings();
-        return json(response, 200, { ok: true, result: { ...refreshed, reload } });
+        return json(response, 200, { ok: true, result: await refreshCatalog() });
       }
       if (url.pathname === "/api/providers/reload" && request.method === "POST") {
         const input = await body(request);
@@ -603,21 +623,25 @@ export async function startWebHost(options: WebHostOptions = {}) {
       }
 
       const operationMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/operations\/([a-zA-Z0-9_-]{8,128})$/);
-      if (operationMatch && request.method === "GET") {
-        const result = await sessions.commandStatus(decodeURIComponent(operationMatch[1]), operationMatch[2]) as { status: string; result?: unknown };
-        if (result.status === "completed") turnFiles.reconcile(decodeURIComponent(operationMatch[1]), operationMatch[2], result.result);
-        else if (result.status === "failed") await turnFiles.rejectReconciled(decodeURIComponent(operationMatch[1]), operationMatch[2]);
-        return json(response, 200, { ok: true,
-          result });
-      }
-
       const sessionMatch = url.pathname.match(
         /^\/api\/sessions\/([^/]+)\/(open|fork|archive|snapshot|rpc|events)$/);
+      const workspaceId = url.searchParams.get("workspace") ?? undefined;
+      if ((sessionMatch || operationMatch) && (workspaceId === "" || url.searchParams.getAll("workspace").length > 1))
+        throw new Error("Invalid workspace");
+      if (operationMatch && request.method === "GET") {
+        const id = decodeURIComponent(operationMatch[1]), commandId = operationMatch[2];
+        const target = workspaceId ?? await sessions.resolveWorkspace(id);
+        const result = await sessions.commandStatus(id, commandId, target) as { status: string; result?: unknown };
+        if (result.status === "completed") turnFiles.admit(target, id, commandId, result.result);
+        else if (result.status === "failed") await turnFiles.reject(target, id, commandId);
+        return json(response, 200, { ok: true, result });
+      }
+
       if (sessionMatch) {
         const id = decodeURIComponent(sessionMatch[1]);
         const action = sessionMatch[2];
         if (action === "open" && request.method === "POST") {
-          const opened = await sessions.open(id, request.headers["x-qi-history"] === "1", url.searchParams.get("workspace") || undefined);
+          const opened = await sessions.open(id, request.headers["x-qi-history"] === "1", workspaceId);
           return json(response, 200, {
             ok: true,
             result: { session: opened.summary, snapshot: opened.snapshot, eventCursor: opened.eventCursor },
@@ -628,22 +652,24 @@ export async function startWebHost(options: WebHostOptions = {}) {
           if (Object.keys(input).some(key => key !== "at" && key !== "name"))
             throw new Error("Unsupported fork parameter");
           const forked = await sessions.fork(id,
-            typeof input.name === "string" ? input.name : undefined, request.headers["x-qi-history"] === "1", input.at);
+            typeof input.name === "string" ? input.name : undefined, request.headers["x-qi-history"] === "1", input.at, workspaceId);
           return json(response, 201, {
             ok: true,
             result: { session: forked.summary, snapshot: forked.snapshot, eventCursor: forked.eventCursor },
           });
         }
         if (action === "archive" && request.method === "POST") {
-          return json(response, 200, { ok: true, result: await sessions.archive(id) });
+          return json(response, 200, { ok: true, result: await sessions.archive(id, workspaceId) });
         }
         if (action === "snapshot" && request.method === "GET") {
-          const worker = await sessions.worker(id);
+          const worker = await sessions.worker(id, workspaceId, true);
           return json(response, 200, { ok: true, result: await worker.call("session.snapshot") });
         }
         if (action === "rpc" && request.method === "POST") {
           const input = await body(request);
           if (typeof input.method !== "string") throw new Error("RPC method is required");
+          if ((input.workspaceId !== undefined && input.workspaceId !== workspaceId)
+            || (input.sessionId !== undefined && input.sessionId !== id)) throw new Error("RPC session identity mismatch");
           if (input.method === "agent.message.send") throw new Error("Use subagent.followup for retained session children");
           if (input.method === "session.fork") {
             throw new Error("Session destinations are selected by the Web Host");
@@ -660,8 +686,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
             ? input.params as Record<string, unknown> : {};
           if (["turn.submit", "turn.steer", "turn.follow-up"].includes(input.method)
             && Buffer.byteLength(JSON.stringify(params.message ?? "")) > 256 * 1024) throw new Error("Message references and text exceed 256 KiB");
-          const scope = input.method === "session.events" ? url.searchParams.get("workspace") ?? undefined : undefined;
-          const worker = await sessions.worker(id, scope);
+          const worker = await sessions.worker(id, workspaceId, input.method !== "session.events");
           const workspace = workspaces.list().find(item => item.path === worker.workspaceRoot);
           if (workspace && mutation(input.method)) await candidates?.claim(workspace.id, id);
           let turnId: string | undefined;
@@ -672,7 +697,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
           }
           try {
             const result = await worker.call(input.method, params, 30_000, input.commandId as string | undefined);
-            if (scope) worker.authorize();
+            if (workspaceId) worker.authorize();
             if (turnId && workspace) turnFiles.admit(workspace.id, id, turnId, result);
             return json(response, 200, { ok: true, result });
           } catch (error) {
@@ -683,7 +708,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
           }
         }
         if (action === "events" && request.method === "GET") {
-          const worker = await sessions.worker(id);
+          const worker = await sessions.worker(id, workspaceId, true);
           await serveEvents(request, response, worker);
           return;
         }
@@ -701,10 +726,15 @@ export async function startWebHost(options: WebHostOptions = {}) {
   });
 
   const actualPort = await listenOnAvailablePort(server, host, port);
+  const initialCatalog = refreshCatalog(true).then(() => undefined, () => {
+    // Transport errors are already exposed through the redacted provider list.
+    if (!isClosing) console.warn("ChatGPT 模型目录未更新，请在设置中刷新。");
+  });
   let closing: Promise<void> | undefined;
   return {
     host,
     port: actualPort,
+    initialCatalog,
     token,
     url: `http://${host}:${actualPort}/?token=${encodeURIComponent(token)}`,
     workspaces,
@@ -713,6 +743,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
     candidates,
     close: () => closing ||= (async () => {
       isClosing = true;
+      pending?.controller.abort();
       // Already admitted requests may reconnect, but cannot replace the daemon
       // after its cleanup proof has been observed.
       sessions.daemonEnvironment.allowLaunch = false;
