@@ -280,3 +280,21 @@ test("child follow-up keeps its identity until the journal returns a matching me
     assert.deepEqual(sent, ["stable"]);
   } finally { restore(); }
 });
+
+
+test("same-ID lost submissions are journaled and reconciled in their own workspaces", async () => {
+  const restore = fixture(async (path, input) => {
+    if (input) throw new TypeError("response lost");
+    assert.equal(new URL(path, "http://localhost").searchParams.get("workspace"), "B");
+    return { status: "completed", result: { accepted: true } };
+  });
+  try {
+    for (const workspace of ["A", "B"]) {
+      await assert.rejects(api.rpc("same", "turn.submit", { message: workspace }, workspace), uncertainOperation);
+      assert.equal(api.pendingOperation("same", workspace)?.params.message, workspace);
+    }
+    await api.operationStatus("same", "B");
+    assert.equal(api.pendingOperation("same", "B"), null);
+    assert.equal(api.pendingOperation("same", "A")?.params.message, "A");
+  } finally { restore(); }
+});

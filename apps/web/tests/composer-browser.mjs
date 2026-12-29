@@ -186,11 +186,14 @@ async function checkRememberedModel(page, controls, { base, sessions, snapshot, 
     creates++;
     return route.fulfill({ json: { ok: true, result: { session: sessions[1], snapshot: workerSnapshot('B') } } });
   });
-  await page.route('**/api/sessions/*/rpc', async route => {
+  await page.route('**/api/sessions/*/rpc*', async route => {
     const { method, params } = route.request().postDataJSON();
     if (new URL(route.request().url()).pathname === '/api/sessions/B/rpc' &&
         ['trust.status', 'model.list', 'model.select', 'session.snapshot', 'turn.submit'].includes(method)) order.push(method);
-    if (method === 'turn.submit') submissions.push(controls.modelCatalog.current.id);
+    if (method === 'turn.submit') {
+      assert.equal(new URL(route.request().url()).searchParams.get('workspace'), sessions[1].workspaceId);
+      submissions.push(controls.modelCatalog.current.id);
+    }
     if (method === 'session.snapshot') {
       if (rejectSnapshot) return route.fulfill({ status: 400, json: { ok: false, error: { message: 'Snapshot refused' } } });
       return route.fulfill({ json: { ok: true, result: workerSnapshot('B') } });
@@ -421,7 +424,7 @@ try {
       if (row.mcp) {
         const calls = [];
         let servers = [];
-        await page.route('**/rpc', async route => {
+        await page.route('**/rpc*', async route => {
           const { method, params } = route.request().postDataJSON();
           if (!method.startsWith('mcp.')) return route.fallback();
           calls.push({ method, params });

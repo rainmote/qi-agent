@@ -7,7 +7,7 @@ export async function setupControls(page, controls) {
     id, label: 'Reviewer', provider: 'spawn', status: 'completed', 'run-id': id + '-run', continuable: id !== 'external',
   }));
   const calls = [];
-  await page.route('**/rpc', async route => {
+  await page.route('**/rpc*', async route => {
     const { method, params } = route.request().postDataJSON();
     if (!['job.list', 'job.output', 'job.stop', 'subagent.followup'].includes(method)) return route.fallback();
     calls.push({ method, params });

@@ -144,6 +144,51 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
     const trustDialog = p.getByRole("dialog", { name: "是否信任这个项目？", exact: true });
     await p.goto(host.url);
 
+    await scenario("after disconnect a duplicate session ID writes only to the selected workspace", async () => {
+      const files: string[] = [];
+      const projects = [];
+      for (const name of ["duplicate-a", "duplicate-b"]) {
+        const path = join(root, name), directory = join(path, ".qi-agent", "sessions");
+        await mkdir(directory, { recursive: true });
+        const file = join(directory, "one.jsonl");
+        await writeFile(file, JSON.stringify({ type: "session/start", id: "s1", seq: 1,
+          at: "2026-12-28T00:00:00Z", data: { session_id: "same" } }) + "\n");
+        files.push(file);
+        const workspace = await host!.workspaces.add(path);
+        projects.push(workspace);
+        assert.deepEqual((await host!.sessions.list(workspace)).map(entry => entry.id), ["same"]);
+      }
+      const selected = projects[1];
+      const marker = "duplicate-workspace-durable-marker";
+      const { api } = await import("../src/api");
+      const storage = new Map<string, string>();
+      const original = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+      const localFetch = globalThis.fetch;
+      try {
+        const opened = await host!.sessions.open("same", true, selected.id);
+        assert.equal(opened.summary.workspaceId, selected.id);
+        await opened.worker.close();
+        Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: {
+          getItem: (key: string) => storage.get(key) ?? null,
+          setItem: (key: string, value: string) => storage.set(key, value),
+          removeItem: (key: string) => storage.delete(key),
+        } });
+        globalThis.fetch = (path, init) => localFetch(new URL(String(path), origin), {
+          ...init, headers: { ...init?.headers, Authorization: `Bearer ${host!.token}` },
+        });
+        await api.rpc("same", "turn.submit", { message: marker }, selected.id);
+        const targets = async () => (await Promise.all(files.map(file => readFile(file, "utf8"))))
+          .flatMap((text, index) => text.includes(marker) ? [index] : []);
+        await until(async () => (await targets()).length > 0, "No durable message after disconnect");
+        assert.deepEqual(await targets(), [1], "The marker must be persisted only in project B");
+      } finally {
+        globalThis.fetch = localFetch;
+        if (original) Object.defineProperty(globalThis, "sessionStorage", original);
+        else Reflect.deleteProperty(globalThis, "sessionStorage");
+        for (const project of projects) await host!.workspaces.remove(project.id);
+      }
+    });
+
     await scenario("adding a project asks before any turn, cancel preserves the draft and failure never submits", async () => {
       await add(project);
       await trustDialog.waitFor();
@@ -629,7 +674,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
         await second.goto(p.url());
         await second.locator(`[data-workspace-id="${session.workspaceId}"] .session-link`).first().click();
         for (const tab of [p, second]) {
-          await tab.route("**/rpc", async route => {
+          await tab.route("**/rpc*", async route => {
             const body = route.request().postDataJSON();
             if (!body.params?.resend) return route.fallback();
             assert.deepEqual(body.params.message, original.data.message);
@@ -648,7 +693,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
         await until(async () => responses.length === 2, "Both resend requests should settle");
         assert.equal(responses.filter(r => r.ok).length, 1, JSON.stringify(responses));
         assert.equal(await input.inputValue(), "draft stays separate");
-        const lost = await p.evaluate(id => !!sessionStorage.getItem("qi-agent.pending-operation:" + id), session.id) ? p : second;
+        const lost = await p.evaluate(key => !!sessionStorage.getItem(key), `qi-agent.pending-operation:${session.workspaceId}:${session.id}`) ? p : second;
         await lost.reload();
         await lost.locator(`[data-workspace-id="${session.workspaceId}"] .session-link`).first().click();
         const check = lost.getByRole("button", { name: "核对结果", exact: true });
@@ -700,7 +745,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       try {
         await open(second);
         for (const tab of tabs) {
-          await tab.route("**/rpc", async route => {
+          await tab.route("**/rpc*", async route => {
             const body = route.request().postDataJSON();
             if (!body.params?.resend) return route.fallback();
             assert.equal(body.params.message, "old question");
@@ -723,7 +768,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
         const editor = (tab: Page) => tab.locator(".composer-editor textarea");
         await editor(lost).fill("must remain blocked");
         assert.equal(await lost.locator(".send-button").first().isDisabled(), true);
-        const key = "qi-agent.pending-operation:" + session.id;
+        const key = `qi-agent.pending-operation:${session.workspaceId}:${session.id}`;
         assert.ok(await lost.evaluate(k => sessionStorage.getItem(k), key));
         await lost.goto("about:blank"); // No SSE client while the peer clears.
         assert.equal((await rpc<SessionSnapshot>(session.id, "session.snapshot")).events
@@ -827,7 +872,7 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       await child.locator("summary").click();
       await child.locator("textarea").fill("Find evidence");
       let sent = 0, messageId = "";
-      await p.route("**/rpc", async route => {
+      await p.route("**/rpc*", async route => {
         const body = route.request().postDataJSON();
         if (body.method !== "subagent.followup") return route.fallback();
         sent++; messageId = body.params.message_id;

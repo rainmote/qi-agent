@@ -33,7 +33,7 @@ async function setup(state=allowed){
  const {page,controls}=await fixture(2,{locale:'zh-CN',timezoneId:'UTC',deviceScaleFactor:1,reducedMotion:'reduce'});page.setDefaultTimeout(6_000);
  controls.trustStates={A:{...state},B:{...allowed,root:'/mock/project-b','matched-root':'/mock/project-b'}};
  const h={reads:[],writes:[],readGates:[],writeGates:[],failRead:false,failWrite:false,dropWrite:false};
- await page.route('**/api/sessions/*/rpc',async route=>{
+ await page.route('**/api/sessions/*/rpc*',async route=>{
   const call=route.request().postDataJSON(),id=new URL(route.request().url()).pathname.split('/')[3];
   const read=call.method==='trust.status',write=call.method==='command.execute'&&/^\/trust (allow|deny)$/.test(call.params.command);
   if(!read&&!write){await route.fallback();return;}
@@ -164,9 +164,9 @@ try{
   await page.goBack();await page.locator('.session-header-title button').filter({hasText:'会话B'}).waitFor();await page.goForward();await page.locator('.session-header-title button').filter({hasText:'会话A'}).waitFor();await openManager(page);
   controls.operationStatus='completed';const newer=gate('A');h.writeGates.push(newer);await manager(page).getByRole('button',{name:'信任项目',exact:true}).click();await newer.seen.promise;
   const newId=h.writes[1].commandId;h.dropWrite=newId;old.release.resolve();await old.done.promise;await settle(page);
-  assert.equal(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('qi-agent.pending-operation:A'))?.commandId),newId,'late original HTTP response must not erase newer journal in the real browser');
+  assert.equal(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('qi-agent.pending-operation:1234567890abcdef:A'))?.commandId),newId,'late original HTTP response must not erase newer journal in the real browser');
   newer.release.resolve();await newer.done.promise;await manager(page).getByRole('alert').filter({hasText:'操作结果尚未确认'}).waitFor();
-  assert.equal(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('qi-agent.pending-operation:A'))?.commandId),newId);
+  assert.equal(await page.evaluate(()=>JSON.parse(sessionStorage.getItem('qi-agent.pending-operation:1234567890abcdef:A'))?.commandId),newId);
   await manager(page).getByRole('button',{name:'信任项目',exact:true}).click();await manager(page).waitFor({state:'hidden'});assert.equal(h.writes.length,2);noDispatch(controls);await page.close();console.log(JSON.stringify({trustLateJournal:'passed'}));
  }
  if(!reviewCase||reviewCase==='retry-focus'){
