@@ -3,6 +3,7 @@ import { useWebPreferences } from "./web-preferences";
 
 type LinkContext = { workspaceId: string; open: (path: string) => void; contentUrl: (workspace: string, path: string) => string };
 const WorkspaceLinks = createContext<LinkContext | null>(null);
+export function useWorkspaceId() { return useContext(WorkspaceLinks)?.workspaceId; }
 export function WorkspaceLinkProvider({ value, children }: { value: LinkContext | null; children: ReactNode }) {
   return <WorkspaceLinks.Provider value={value}>{children}</WorkspaceLinks.Provider>;
 }

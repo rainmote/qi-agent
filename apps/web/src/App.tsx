@@ -220,8 +220,8 @@ export function App() {
   const [presets, setPresets] = useState<AgentPresetSummary[]>([]);
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<SessionSummary | null>(null);
-  const activeSessionId = useRef<string | null>(null);
-  activeSessionId.current = activeSession?.id || null;
+  const activeIdentity = useRef<SessionIdentity | null>(null);
+  activeIdentity.current = activeSession;
   const [draftSession, setDraftSession] = useState<SessionSummary | null>(null);
   const [reviewLocation, setLocation] = useState<{ row: string }>();
   const [projection, setProjection] = useState<Projection | null>(null);
@@ -381,7 +381,7 @@ export function App() {
   useEffect(() => { setAttachments([]); setUploading(false); setWorkbench(null); }, [workspaceId, activeSession?.id]);
   useEffect(() => {
     let active = true; setPluginSlots([]);
-    if (activeSession) void api.rpc<{ slots: PluginSlot[] }>(activeSession.id, "plugins.ui-slots")
+    if (activeSession) void api.rpc<{ slots: PluginSlot[] }>(activeSession.id, "plugins.ui-slots", {}, activeSession.workspaceId)
       .then(result => { if (active && Array.isArray(result.slots)) setPluginSlots(result.slots); }).catch(() => undefined);
     return () => { active = false; };
   }, [workspaceId, activeSession?.id, workbench]);
@@ -416,8 +416,9 @@ export function App() {
   }, []);
 
   const showError = useCallback((error: unknown) => {
-    if (uncertainOperation(error) && activeSessionId.current) {
-      setPendingOperation(api.pendingOperation(activeSessionId.current));
+    const session = activeIdentity.current;
+    if (uncertainOperation(error) && session) {
+      setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
       setOperationMissing(false);
     }
     flashNotice(error instanceof Error ? error.message : t("操作失败"), 5_000);
@@ -440,10 +441,11 @@ export function App() {
     return () => query.removeEventListener("change", apply);
   }, [theme]);
 
-  const loadRuntime = useCallback(async (id: string) => {
+  const loadRuntime = useCallback(async (session: SessionIdentity) => {
+    const { id, workspaceId } = session;
     // A delayed command continuation for another session must not invalidate
     // the active session's newer read by advancing its request generation.
-    if (activeSessionId.current !== id) return;
+    if (!sameSession(activeIdentity.current, session)) return;
     const request = ++runtimeRequest.current;
     const children = ++childRequest.current;
     const current = viewScope.current.capture();
@@ -459,12 +461,12 @@ export function App() {
       ],
     };
     const [runtimeStatus, subagentStatus, policyStatus, context] = await Promise.all([
-      api.rpc<RuntimeStatus>(id, "runtime.status"),
-      api.rpc<SubagentStatus>(id, "subagent.status"),
-      api.rpc<PolicyStatus>(id, "policy.status").catch(() => fallbackPolicy),
-      api.rpc<ContextStatus | null>(id, "context.status").catch(() => null),
+      api.rpc<RuntimeStatus>(id, "runtime.status", {}, workspaceId),
+      api.rpc<SubagentStatus>(id, "subagent.status", {}, workspaceId),
+      api.rpc<PolicyStatus>(id, "policy.status", {}, workspaceId).catch(() => fallbackPolicy),
+      api.rpc<ContextStatus | null>(id, "context.status", {}, workspaceId).catch(() => null),
     ]);
-    if (!current() || activeSessionId.current !== id || request !== runtimeRequest.current) return;
+    if (!current() || !sameSession(activeIdentity.current, session) || request !== runtimeRequest.current) return;
     setRuntime(runtimeStatus);
     if (context) setContextStatus(current => current || context);
     if (children === childRequest.current) setSubagents(subagentStatus);
@@ -501,7 +503,7 @@ export function App() {
       ++childRequest.current;
       setSubagents(null);
       setLocation(undefined);
-      void loadRuntime(snapshot.session_id).catch(showError);
+      if (activeIdentity.current) void loadRuntime(activeIdentity.current).catch(showError);
     }
     setProjection(current => fromSnapshot(snapshot, switchingWorkspace ? null : current));
     setModels(snapshot.models);
@@ -518,18 +520,18 @@ export function App() {
     setLocation(undefined);
     setFailedCatalog(null);
     openingCursor.current = eventCursor;
-    setPendingOperation(api.pendingOperation(session.id));
+    setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
     setOperationMissing(false);
     viewScope.current.advance();
     setViewRevision((revision) => revision + 1);
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
     setRuntime(null); setSubagents(null);
     // An unedited recovery belongs only to its source conversation.
-    if (workspaceId !== session.workspaceId || (activeSessionId.current !== session.id && restoredText.current !== null)) {
+    if (workspaceId !== session.workspaceId || (!sameSession(activeIdentity.current, session) && restoredText.current !== null)) {
       setComposer("");
       restoredText.current = null;
     }
-    activeSessionId.current = session.id;
+    activeIdentity.current = session;
     setActiveSession(session);
     setDraftSession(null);
     setWorkspaceId(session.workspaceId);
@@ -552,7 +554,7 @@ export function App() {
     });
     writeNavigation(session.workspaceId, session.id, navigation);
     const current = viewScope.current.capture();
-    void loadRuntime(session.id).catch((error) => { if (current()) showError(error); });
+    void loadRuntime(session).catch((error) => { if (current()) showError(error); });
   }, [acceptSnapshot, loadRuntime, showError, catalogScope, workspaceId]);
 
   const openReview = async (item: ReviewItem) => {
@@ -630,7 +632,7 @@ export function App() {
     setConnected(false);
     let disposed = false;
     const view = viewScope.current.capture();
-    const currentSession = () => !disposed && view() && activeSessionId.current === activeSession.id;
+    const currentSession = () => !disposed && view() && sameSession(activeIdentity.current, activeSession);
     const close = api.events(activeSession.id, (event: HostEvent) => {
       if (!currentSession()) return;
       setProjection((current) => current ? applyHostEvent(current, event) : current);
@@ -651,22 +653,22 @@ export function App() {
       }
       if (event.event?.startsWith("subagent/")) {
         const request = ++childRequest.current;
-        void api.rpc<SubagentStatus>(activeSession.id, "subagent.status")
+        void api.rpc<SubagentStatus>(activeSession.id, "subagent.status", {}, activeSession.workspaceId)
           .then((status) => { if (currentSession() && request === childRequest.current) setSubagents(status); }).catch(() => undefined);
       }
       if (event.event === "agent/state" && event.data?.phase === "idle") {
-        void loadRuntime(activeSession.id).catch(() => undefined);
+        void loadRuntime(activeSession).catch(() => undefined);
       }
       if (event.durable && ["message", "context/snapshot", "session/compaction", "session/clear"]
         .includes(event.event || "")) {
-        void api.rpc<ContextStatus>(activeSession.id, "context.status")
+        void api.rpc<ContextStatus>(activeSession.id, "context.status", {}, activeSession.workspaceId)
           .then((status) => { if (currentSession()) setContextStatus(status); }).catch(() => undefined);
       }
     }, (status) => { if (currentSession()) setConnected(status); }, (snapshot) => {
       if (currentSession() && snapshot.session_id === activeSession.id) acceptSnapshot(snapshot);
-    }, (message) => { if (currentSession()) flashNotice(message, 12_000); }, openingCursor.current);
+    }, (message) => { if (currentSession()) flashNotice(message, 12_000); }, openingCursor.current, activeSession.workspaceId);
     return () => { disposed = true; close(); };
-  }, [activeSession?.id, viewRevision, acceptSnapshot, flashNotice, loadRuntime]);
+  }, [activeSession?.workspaceId, activeSession?.id, viewRevision, acceptSnapshot, flashNotice, loadRuntime]);
 
   useEffect(() => {
     if (conversationView === "trajectory") timeline.current?.scrollTo({ top: 0 });
@@ -703,7 +705,7 @@ export function App() {
     if (!sameWorkspace) { setRuntime(null); setPolicy(null); }
     setSessionMenu(null);
     setPendingPreset(defaultPresetId(presets) || "standard");
-    activeSessionId.current = null;
+    activeIdentity.current = null;
     setPendingOperation(null); setOperationMissing(false);
     setActiveSession(null); setDraftSession(null); setProjection(null); setConnected(false); setSubagents(null); setContextStatus(null);
     setWorkspaceId(targetWorkspace);
@@ -769,17 +771,18 @@ export function App() {
     const current = viewScope.current.capture();
     try {
       const page = await api.rpc<import("./history").HistoryPage>(activeSession.id, "session.events",
-        { before: history.before, generation: history.generation, limit: 200 });
+        { before: history.before, generation: history.generation, limit: 200 }, activeSession.workspaceId);
       if (current()) setProjection(value => value && prependHistory(value, page));
     } catch (error) { if (current()) showError(error); }
   };
 
-  const refreshSnapshot = async (id = activeSession?.id) => {
-    if (!id) return;
+  const refreshSnapshot = async (session: SessionIdentity) => {
+    if (!sameSession(activeIdentity.current, session)) return;
+    const { id, workspaceId } = session;
     const current = viewScope.current.capture();
     const prior = latestDraft.current.projection;
-    const snapshot = await api.rpc<SessionSnapshot>(id, "session.snapshot", { limit: 200 });
-    if (!current() || activeSessionId.current !== id || snapshot.session_id !== id) return;
+    const snapshot = await api.rpc<SessionSnapshot>(id, "session.snapshot", { limit: 200 }, workspaceId);
+    if (!current() || !sameSession(activeIdentity.current, session) || snapshot.session_id !== id) return;
     if (staleSnapshot(snapshot, latestDraft.current.projection)) return;
     setProjection(live => {
       // A review RPC can finish after newer SSE notifications. Preserve just
@@ -814,20 +817,20 @@ export function App() {
     const operation = pendingOperation;
     const identity = operation?.params.resend as { generation?: string } | undefined;
     if (!operation || !identity || !origin || identity.generation === origin
-      || operation.sessionId !== projection?.sessionId || activeSession?.id !== operation.sessionId) return;
+      || operation.sessionId !== projection?.sessionId || activeSession?.id !== operation.sessionId || activeSession.workspaceId !== operation.workspaceId) return;
     let current = true;
     // A live clear, reload or reconnect triggers a read only. Until the server
     // proves the old generation ended, the uncertain operation stays locked.
     void api.retireIfCleared(operation).then(result => {
       if (current && result.status === "retired") {
-        setPendingOperation(api.pendingOperation(operation.sessionId));
+        setPendingOperation(api.pendingOperation(operation.sessionId, operation.workspaceId));
         setOperationMissing(false);
       }
     }).catch(() => { /* Offline: retain the manual check and retry the read on reconnect. */ });
     return () => { current = false; };
-  }, [activeSession?.id, projection?.sessionId, pendingOperation, origin, connected]);
-  const retired = useMemo(() => activeSession ? api.retiredResends(activeSession.id) : [],
-    [activeSession?.id, pendingOperation]);
+  }, [activeSession?.workspaceId, activeSession?.id, projection?.sessionId, pendingOperation, origin, connected]);
+  const retired = useMemo(() => activeSession ? api.retiredResends(activeSession.id, activeSession.workspaceId) : [],
+    [activeSession?.workspaceId, activeSession?.id, pendingOperation]);
   const restoreBlocked = busy || uploading || stopping || !!pendingOperation;
   const restoring = useRef(false);
   const latestDraft = useRef({ composer, attachments, projection, restoreBlocked });
@@ -868,6 +871,7 @@ export function App() {
     let session = activeSession || draftSession;
     let messageSubmitted = false;
     try {
+      if (session && session.workspaceId !== workspaceId) throw new Error(t("会话已不可用"));
       // Freeze selected source text before journaling a mutation, so retries use identical content.
       const expanded = /@(file|session):"/.test(message) ? await api.resolveReferences(workspaceId, message) : message;
       if (!current()) return;
@@ -889,24 +893,24 @@ export function App() {
         setPolicy(created.snapshot.policy || null);
       }
       // Check the worker's effective store/profile, before commands or model work.
-      if (!await trust.check(session.id, current) || !current()) return;
+      if (!await trust.check(session, current) || !current()) return;
       if (!activeSession) {
         // A previous send may have switched the draft worker before a later operation failed.
-        const draftCatalog = await api.rpc<SessionSnapshot["models"]>(session.id, "model.list");
+        const draftCatalog = await api.rpc<SessionSnapshot["models"]>(session.id, "model.list", {}, session.workspaceId);
         if (!current()) return;
         const selected = availableChoice(draftCatalog?.providers || [], requestedModel);
         if (selected && selected.id !== draftCatalog?.current?.id) {
-          await api.rpc(session.id, "model.select", { provider: selected.id });
+          await api.rpc(session.id, "model.select", { provider: selected.id }, session.workspaceId);
           if (!current()) return;
         }
         if (pendingThinking && selected?.["thinking-levels"]?.includes(pendingThinking)
           && pendingThinking !== selected["thinking-level"]) {
-          await api.rpc(session.id, "model.thinking.select", { level: pendingThinking });
+          await api.rpc(session.id, "model.thinking.select", { level: pendingThinking }, session.workspaceId);
           if (!current()) return;
         }
-        if (pendingPolicy) await api.rpc(session.id, "policy.select", { mode: pendingPolicy });
+        if (pendingPolicy) await api.rpc(session.id, "policy.select", { mode: pendingPolicy }, session.workspaceId);
         if (!current()) return;
-        const snapshot = await api.rpc<SessionSnapshot>(session.id, "session.snapshot", { limit: 200 });
+        const snapshot = await api.rpc<SessionSnapshot>(session.id, "session.snapshot", { limit: 200 }, session.workspaceId);
         if (!current()) return;
         if (snapshot.session_id !== session.id) throw new Error(t("会话已不可用"));
         acceptOpen(session, snapshot);
@@ -920,7 +924,7 @@ export function App() {
       messageSubmitted = true;
       if (message.startsWith("/")) {
         const result = await api.rpc<CommandResult>(session.id,
-          "command.execute", { command: message });
+          "command.execute", { command: message }, session.workspaceId);
         if (!current()) return;
         if (result.error) throw new Error(result.error);
         if (result.ui === "model-selector" && result.output && typeof result.output === "object") {
@@ -936,27 +940,27 @@ export function App() {
         } else if (result.output != null) {
           flashNotice(commandOutputNotice(result.output));
         }
-        await refreshSnapshot(session.id);
-        if (message.startsWith("/computer")) await loadRuntime(session.id);
-        const trustStatus = await api.rpc<import("./types").ProjectTrust>(session.id, "trust.status");
+        await refreshSnapshot(session);
+        if (message.startsWith("/computer")) await loadRuntime(session);
+        const trustStatus = await api.rpc<import("./types").ProjectTrust>(session.id, "trust.status", {}, session.workspaceId);
         if (current()) trust.setStatus(trustStatus);
       } else if (delivery === "steer") {
-        await api.rpc(session.id, "turn.steer", { message: content });
+        await api.rpc(session.id, "turn.steer", { message: content }, session.workspaceId);
         if (current()) flashNotice(t("已接收，下一模型请求前生效"));
       } else if (running) {
-        await api.rpc(session.id, "turn.follow-up", { message: content });
+        await api.rpc(session.id, "turn.follow-up", { message: content }, session.workspaceId);
       } else {
-        await api.rpc(session.id, "turn.submit", { message: content });
+        await api.rpc(session.id, "turn.submit", { message: content }, session.workspaceId);
       }
     } catch (error) { if (current()) {
       if (!messageSubmitted || !uncertainOperation(error)) { setComposer(message); setAttachments(selectedAttachments); }
       if (uncertainOperation(error) && session) {
-        setPendingOperation(api.pendingOperation(session.id));
+        setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
         setOperationMissing(false);
       }
       showError(error);
     } }
-    finally { if (current()) { setBusy(false); if (session) setPendingOperation(api.pendingOperation(session.id)); } }
+    finally { if (current()) { setBusy(false); if (session) setPendingOperation(api.pendingOperation(session.id, session.workspaceId)); } }
   };
 
   const resendQueued = async (event: DurableEvent) => {
@@ -975,29 +979,29 @@ export function App() {
       const verified = latest && resendSource(latest, event);
       if (!current() || !verified || verified.receipt || latest?.state.phase !== "idle" || latest.interactions.length
         || verified.identity.generation !== source.identity.generation) return;
-      await api.rpc(id, "turn.submit", { message: event.data.message, resend: source.identity });
-      if (current()) await refreshSnapshot(id);
+      await api.rpc(id, "turn.submit", { message: event.data.message, resend: source.identity }, activeSession.workspaceId);
+      if (current()) await refreshSnapshot(activeSession);
     } catch (error) {
       if (current()) showError(error);
     } finally {
       restoring.current = false;
-      if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(id)); }
+      if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(id, activeSession.workspaceId)); }
     }
   };
 
   const continueGeneration = async (runId: string) => {
     if (!activeSession || !projection || continuableRun(projection) !== runId || busy || uploading
       || stopping || pendingOperation || continuationInFlight.current) return;
-    const sessionId = activeSession.id, key = `${sessionId}:${runId}`;
+    const sessionId = activeSession.id, key = `${activeSession.workspaceId}:${sessionId}:${runId}`;
     if (continuedRuns.current.has(key)) return;
     const current = captureOperation();
     continuationInFlight.current = true;
     setBusy(true);
     try {
-      if (!await trust.check(sessionId, current) || !current()) return;
+      if (!await trust.check(activeSession, current) || !current()) return;
       // Existing mutation journal and daemon admission retain request identity.
       // The worker fences this exact failure and does not append this UI label as user input.
-      await api.rpc(sessionId, "turn.submit", { message: t("继续生成"), options: { "continuation-of": runId } });
+      await api.rpc(sessionId, "turn.submit", { message: t("继续生成"), options: { "continuation-of": runId } }, activeSession.workspaceId);
       continuedRuns.current.add(key);
       if (current()) flashNotice(t("已请求继续生成"));
     } catch (error) {
@@ -1007,7 +1011,7 @@ export function App() {
       }
     } finally {
       continuationInFlight.current = false;
-      if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(sessionId)); }
+      if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(sessionId, activeSession.workspaceId)); }
     }
   };
 
@@ -1019,16 +1023,16 @@ export function App() {
     try {
       let confirmedResult: unknown;
       if (retry) {
-        confirmedResult = await api.retryOperation(operation.sessionId);
+        confirmedResult = await api.retryOperation(operation.sessionId, operation.workspaceId);
         if (!current()) return;
         setPendingOperation(null); setOperationMissing(false);
         flashNotice(t("已核对并完成提交"));
       } else {
-        const result = await api.operationStatus(operation.sessionId);
+        const result = await api.operationStatus(operation.sessionId, operation.workspaceId);
         if (!current()) return;
         setOperationMissing(!operation.params.resend && result.status === "not_found");
         if (result.status === "retired") {
-          setPendingOperation(api.pendingOperation(operation.sessionId));
+          setPendingOperation(api.pendingOperation(operation.sessionId, operation.workspaceId));
           flashNotice(t("旧重送已归档，不会重试。可发送新消息。"));
         } else if (result.status === "completed" || result.status === "failed") {
           setPendingOperation(null);
@@ -1048,13 +1052,13 @@ export function App() {
       }
       if (operation.method === "model.select" && isModelEntry(confirmedResult)) {
         rememberModel(confirmedResult);
-        const catalog = await api.rpc<SessionSnapshot["models"]>(operation.sessionId, "model.list");
+        const catalog = await api.rpc<SessionSnapshot["models"]>(operation.sessionId, "model.list", {}, operation.workspaceId);
         if (!current()) return;
         setModels(catalog);
         setPendingModel(catalog?.current?.id || null);
         setPendingThinking(catalog?.current?.["thinking-level"] || null);
       }
-      await refreshSnapshot(operation.sessionId);
+      if (activeSession) await refreshSnapshot(activeSession);
     } catch (error) { if (current()) showError(error); }
     finally { if (current()) setBusy(false); }
   };
@@ -1063,12 +1067,12 @@ export function App() {
     const current = captureOperation();
     const interaction = projection?.interactions[0];
     if (!interaction || !activeSession || resolving || stopInFlight.current) return;
-    const key = `${activeSession.id}:${interaction.id}`;
+    const key = `${activeSession.workspaceId}:${activeSession.id}:${interaction.id}`;
     if (approvalInFlight.current === key) return;
     approvalInFlight.current = key;
     setResolving(true); setApprovalError(null);
     try {
-      await api.rpc(activeSession.id, "interaction.resolve", { id: interaction.id, decision });
+      await api.rpc(activeSession.id, "interaction.resolve", { id: interaction.id, decision }, activeSession.workspaceId);
       if (!current()) return;
       setProjection((current) => current ? { ...current,
         interactions: current.interactions.filter((entry) => entry.id !== interaction.id) } : current);
@@ -1087,16 +1091,16 @@ export function App() {
     const id = activeSession.id;
     stopInFlight.current = true; setStopping(true); setStopRequestPending(true); setStopError(null);
     try {
-      await api.rpc(id, "turn.abort");
+      await api.rpc(id, "turn.abort", {}, activeSession.workspaceId);
       if (!current()) return;
       setStopRequestPending(false);
       // Keep the active phase until the runtime actually confirms it is idle.
-      await refreshSnapshot(id);
+      await refreshSnapshot(activeSession);
     } catch (error) {
       if (current()) {
         stopInFlight.current = false; setStopping(false); setStopRequestPending(false);
         if (uncertainOperation(error)) {
-          setPendingOperation(api.pendingOperation(id)); setOperationMissing(false);
+          setPendingOperation(api.pendingOperation(id, activeSession.workspaceId)); setOperationMissing(false);
         }
         setStopError(error instanceof Error ? error.message : t("停止失败，请重试。"));
         showError(error);
@@ -1155,10 +1159,10 @@ export function App() {
     }
     setBusy(true);
     try {
-      const selected = await api.rpc<ModelEntry>(session.id, "model.select", { provider: id });
+      const selected = await api.rpc<ModelEntry>(session.id, "model.select", { provider: id }, session.workspaceId);
       if (!current()) return;
       confirmModel(selected);
-      void api.rpc<ContextStatus>(session.id, "context.status")
+      void api.rpc<ContextStatus>(session.id, "context.status", {}, session.workspaceId)
         .then(status => { if (current()) setContextStatus(status); }).catch(() => undefined);
     } catch (error) { if (current()) showError(error); }
     finally { if (current()) setBusy(false); }
@@ -1179,7 +1183,7 @@ export function App() {
     } : current);
     try {
       const selected = await api.rpc<ModelEntry>(activeSession.id,
-        "model.thinking.select", { level });
+        "model.thinking.select", { level }, activeSession.workspaceId);
       if (!current()) return;
       setModels((current) => current ? { ...current, current: selected,
         providers: current.providers.map((entry) => entry.id === selected.id ? selected : entry) } : current);
@@ -1192,12 +1196,13 @@ export function App() {
     const selectionCurrent = policyScope.current.advance();
     const current = () => viewCurrent() && selectionCurrent();
     setPendingPolicy(mode);
-    if (!activeSession && !draftSession) {
+    const session = activeSession || draftSession;
+    if (!session) {
       setPolicy((current) => current ? { ...current, mode } : current);
       return;
     }
     try {
-      await api.rpc((activeSession || draftSession)!.id, "policy.select", { mode });
+      await api.rpc(session.id, "policy.select", { mode }, session.workspaceId);
       if (current()) setPolicy((current) => current ? { ...current, mode } : current);
     } catch (error) { if (current()) { setPendingPolicy(null); showError(error); } }
   };
@@ -1227,8 +1232,8 @@ export function App() {
       if (created.session.workspaceId !== workspace.id || created.snapshot.session_id !== created.session.id) throw new Error(t("会话已不可用"));
       setDraftSession(created.session);
       showDraftModels(created.snapshot.models); setPolicy(created.snapshot.policy || null);
-      await trust.check(created.session.id, current, "enter");
-      if (current()) setPendingOperation(api.pendingOperation(created.session.id));
+      await trust.check(created.session, current, "enter");
+      if (current()) setPendingOperation(api.pendingOperation(created.session.id, created.session.workspaceId));
     } catch (error) { if (current()) showError(error); }
     finally { if (current()) setBusy(false); }
   };
@@ -1248,7 +1253,7 @@ export function App() {
     // a later send still checks the effective worker state before dispatch.
     if (activeSession && trust.status?.configured && trust.status.decision === "deny" && !trust.status["explicit?"]) {
       const current = captureOperation();
-      void trust.check(activeSession.id, current, "enter").catch(error => { if (current()) showError(error); });
+      void trust.check(activeSession, current, "enter").catch(error => { if (current()) showError(error); });
     }
   }, [activeSession?.id, viewRevision]);
   const manageTrust = async (fromSettings = false) => {
@@ -1256,11 +1261,11 @@ export function App() {
     if (!session || busy) return;
     const current = captureOperation();
     if (fromSettings) setSettingsOpen(false);
-    try { await trust.check(session.id, current, "manage"); }
+    try { await trust.check(session, current, "manage"); }
     catch (error) { if (current()) showError(error); }
     finally {
       if (current()) {
-        setPendingOperation(api.pendingOperation(session.id)); setOperationMissing(false);
+        setPendingOperation(api.pendingOperation(session.id, session.workspaceId)); setOperationMissing(false);
         if (fromSettings) { setSettingsInitialFocus("[data-trust-trigger]"); setSettingsOpen(true); }
       }
     }
@@ -1332,29 +1337,29 @@ export function App() {
   const workbenchRpc = useCallback((method: string, params: Record<string, unknown> = {}) => {
     const sessionId = activeSession?.id, current = viewScope.current.capture();
     if (!sessionId) return Promise.reject(new Error(t("请先开始一个会话")));
-    const operation = api.rpc(sessionId, method, params);
-    if (current()) setPendingOperation(api.pendingOperation(sessionId));
+    const operation = api.rpc(sessionId, method, params, activeSession.workspaceId);
+    if (current()) setPendingOperation(api.pendingOperation(sessionId, activeSession.workspaceId));
     return operation.catch(error => {
-      if (method !== "workspace.runtime-status" && current() && activeSessionId.current === sessionId) showError(error);
+      if (method !== "workspace.runtime-status" && current() && sameSession(activeIdentity.current, activeSession)) showError(error);
       throw error;
-    }).finally(() => { if (current() && activeSessionId.current === sessionId) setPendingOperation(api.pendingOperation(sessionId)); });
-  }, [activeSession?.id, showError]);
+    }).finally(() => { if (current() && sameSession(activeIdentity.current, activeSession)) setPendingOperation(api.pendingOperation(sessionId, activeSession.workspaceId)); });
+  }, [activeSession?.workspaceId, activeSession?.id, showError]);
 
   const sessionControls = {
     rpc: workbenchRpc,
     readOnly: !connected || !policy || policy.mode === "deny" || !!pendingOperation,
-    refresh: () => { if (activeSession) void loadRuntime(activeSession.id).catch(showError); },
+    refresh: () => { if (activeSession) void loadRuntime(activeSession).catch(showError); },
   };
 
   const cancelPendingOffice = async () => {
     const operation = pendingOperation, current = viewScope.current.capture();
     if (officeCancellationBusy || operation?.method !== "workspace.office-preview" || typeof operation.params.request_id !== "string") return;
     setOfficeCancellationBusy(true);
-    const owns = () => current() && activeSessionId.current === operation.sessionId
-      && api.pendingOperation(operation.sessionId)?.commandId === operation.commandId;
+    const owns = () => current() && activeIdentity.current?.id === operation.sessionId && activeIdentity.current.workspaceId === operation.workspaceId
+      && api.pendingOperation(operation.sessionId, operation.workspaceId)?.commandId === operation.commandId;
     window.dispatchEvent(new CustomEvent(officeCancellationEvent, { detail: { request_id: operation.params.request_id } }));
     try {
-      const result = await api.rpc<{ cancelled?: boolean }>(operation.sessionId, "workspace.office-cancel", { request_id: operation.params.request_id });
+      const result = await api.rpc<{ cancelled?: boolean }>(operation.sessionId, "workspace.office-cancel", { request_id: operation.params.request_id }, operation.workspaceId);
       if (owns()) flashNotice(result.cancelled === true
         ? t("取消已登记；保留原操作编号，请继续核对原输出。") : t("取消未登记，请核对原操作结果。"), 8000);
     } catch (error) { if (owns()) showError(error); }
@@ -1397,7 +1402,7 @@ export function App() {
 
   const approvalNode = projection?.interactions[0] && <ApprovalPanel interaction={projection.interactions[0]} count={projection.interactions.length}
     resolving={resolving} onResolve={resolveApproval} onStop={() => void stopRun()} stopping={stopping} stopError={stopError}
-    error={approvalError?.key === `${activeSession?.id}:${projection.interactions[0].id}` ? approvalError.message : null} />;
+    error={approvalError?.key === `${activeSession?.workspaceId}:${activeSession?.id}:${projection.interactions[0].id}` ? approvalError.message : null} />;
 
   const composerNode = <div className="composer-shell">
     {workspaceId && <ComposerReferences workspaceId={workspaceId} value={composer} onChange={setComposer}
@@ -1645,9 +1650,9 @@ export function App() {
               void forkSession(activeSession, { session_id: activeSession.id, generation, seq: event.seq, id: event.id });
             }} branchDisabled={busy || !!pendingOperation}
             onResend={resendQueued} resendDisabled={restoreBlocked || phase !== "idle" || !!projection.interactions.length || trust.status?.decision !== "allow"}
-            onReview={() => void refreshSnapshot(activeSession.id).catch(showError)}
+            onReview={() => void refreshSnapshot(activeSession).catch(showError)}
             onRestore={restoreQueued} restoreDisabled={restoreBlocked}
-            onContinue={continuedRuns.current.has(`${activeSession.id}:${continuableRun(projection)}`) ? undefined : id => void continueGeneration(id)}
+            onContinue={continuedRuns.current.has(`${activeSession.workspaceId}:${activeSession.id}:${continuableRun(projection)}`) ? undefined : id => void continueGeneration(id)}
             continueDisabled={busy || uploading || stopping || !!pendingOperation} />}
           {conversationView === "trajectory" && <Trajectory onHistory={projection?.history?.more ? loadHistory : undefined} key={sessionKey} events={projection?.events || []} />}
         </div>
@@ -1710,8 +1715,8 @@ export function App() {
         onResponseDetail={async value => {
           const id = activeSession?.id; if (!id) throw new Error(t("请先开始一个会话"));
           const current = captureOperation();
-          await api.rpc(id, "session.preferences.set", { response_detail: value });
-          if (current()) await refreshSnapshot(id);
+          await api.rpc(id, "session.preferences.set", { response_detail: value }, activeSession.workspaceId);
+          if (current()) await refreshSnapshot(activeSession);
         }}
         onClose={() => setWorkbench(null)} onReference={reference => { setComposer(value => `${value}${value ? " " : ""}${reference} `); workbenchReturnFocus.current = composerInput.current; setWorkbench(null); }} />
         : <><header className="workbench-heading"><strong>{workbench === "terminal" ? t("终端") : workbench === "automation" ? t("自动化") : workbench === "plugins" ? t("插件") : t("计划与协作")}</strong>
@@ -1721,7 +1726,7 @@ export function App() {
             rpc={workbenchRpc} />}
           {activeSession && workbench === "plugins" && <PluginPanel key={sessionKey} readOnly={policy?.mode === "deny"}
             rpc={workbenchRpc} />}
-          {activeSession && workbench === "orchestration" && <OrchestrationPanel sessionId={activeSession.id} onError={showError} />}</>}
+          {activeSession && workbench === "orchestration" && <OrchestrationPanel key={sessionKey} workspaceId={activeSession.workspaceId} sessionId={activeSession.id} onError={showError} />}</>}
       </div>
       {approvalNode && <div className="workbench-approval">{approvalNode}</div>}
       <span tabIndex={workbenchModal ? 0 : -1} data-focus-boundary="end" className="workbench-focus-boundary"
@@ -1739,16 +1744,16 @@ export function App() {
         void selectPolicy("allow");
       }} />}
     {settingsOpen && <SettingsDialog workspaces={bootstrap?.workspaces || []} runtime={runtime}
-      onRefreshRuntime={activeSession ? () => loadRuntime(activeSession.id) : undefined}
+      onRefreshRuntime={activeSession ? () => loadRuntime(activeSession) : undefined}
       onComputerCommand={activeSession && !busy && projection?.state.phase === "idle" && !pendingOperation ? async command => {
         const source = activeSession, current = captureOperation();
         setBusy(true);
         try {
-          const result = await api.rpc<{ error?: string }>(source.id, "command.execute", { command: `/computer ${command}` });
+          const result = await api.rpc<{ error?: string }>(source.id, "command.execute", { command: `/computer ${command}` }, source.workspaceId);
           if (result.error) throw new Error(result.error);
-          if (current()) await loadRuntime(source.id);
+          if (current()) await loadRuntime(source);
         } catch (error) { if (current()) showError(error); throw error; }
-        finally { if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(source.id)); } }
+        finally { if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(source.id, source.workspaceId)); } }
       } : undefined}
       initialFocus={settingsInitialFocus}
       trust={trust.status} onManageTrust={(activeSession || draftSession) && !busy ? () => void manageTrust(true) : undefined}
@@ -1766,7 +1771,7 @@ export function App() {
         const modelCurrent = modelScope.current.capture();
         const source = activeSession || draftSession;
         if (!source) return;
-        const next = await api.rpc<{ current: ModelEntry | null; providers: ModelEntry[] }>(source.id, "model.list");
+        const next = await api.rpc<{ current: ModelEntry | null; providers: ModelEntry[] }>(source.id, "model.list", {}, source.workspaceId);
         if (!current() || !modelCurrent()) return;
         setModels(next);
         const selected = next.providers.find(entry => entry.id === pendingModel) || next.current;

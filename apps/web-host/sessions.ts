@@ -310,6 +310,17 @@ export class SessionManager {
     }
   }
 
+  // Legacy clients can omit the project. Neither catalog order nor the most
+  // recently connected worker proves ownership of a duplicate ID.
+  async resolveWorkspace(id: string): Promise<string> {
+    const workspaces = this.workspaces.list();
+    if (workspaces.length === 1) return workspaces[0].id;
+    const matches = (await this.listAll()).filter(row => row.id === id);
+    if (!matches.length) throw new Error("Session was not found in an allowlisted workspace");
+    if (matches.length > 1) throw new Error("Ambiguous session ID, specify a workspace");
+    return matches[0].workspaceId;
+  }
+
   private async scopedSession(id: string, workspaceId: string) {
     const valid = this.lease(workspaceId);
     const matches = (await this.list(this.workspaces.get(workspaceId))).filter(row => row.id === id);
@@ -320,7 +331,8 @@ export class SessionManager {
 
   async open(id: string, paged = false, workspaceId?: string): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
     return this.withSessionOperation(id, async () => {
-      if (workspaceId) {
+      if (workspaceId === undefined && this.workspaces.list().length > 1) workspaceId = await this.resolveWorkspace(id);
+      if (workspaceId !== undefined) {
         const valid = this.lease(workspaceId);
         const target = await this.scopedSession(id, workspaceId);
         const existing = this.#open.get(id)?.summary;
@@ -363,13 +375,15 @@ export class SessionManager {
     this.#daemonWorkspace = workspace;
     try {
       this.prepare(worker, workspace, valid);
-      await worker.start(paged);
+      const ready = await worker.start(paged) as WorkerMessage;
       valid();
+      if (ready.session_id && ready.session_id !== id) throw new Error("Session transcript identity changed");
       const snapshot = await this.snapshot(worker, paged);
       // Startup plugins may append metadata while recovering an older
       // session (for example, an automatic title). Return that current
       // metadata instead of the catalog snapshot captured before startup.
       const refreshed = await this.catalog.describe(summary.path, summary.workspaceId);
+      if (refreshed && refreshed.id !== id) throw new Error("Session transcript identity changed");
       const open = {
         summary: {
           ...(refreshed || summary),
@@ -442,6 +456,10 @@ export class SessionManager {
 
   async worker(id: string, workspaceId?: string, allowScopedOpen = false): Promise<AgentWorker> {
     return this.withSessionOperation(id, async () => {
+      if (workspaceId === undefined && this.workspaces.list().length > 1) {
+        workspaceId = await this.resolveWorkspace(id);
+        allowScopedOpen = true;
+      }
       const existing = this.#open.get(id);
       if (!existing && workspaceId && allowScopedOpen) {
         const target = await this.scopedSession(id, workspaceId);
@@ -456,16 +474,18 @@ export class SessionManager {
     });
   }
 
-  async commandStatus(id: string, commandId: string): Promise<unknown> {
-    const summary = this.#open.get(id)?.summary || await this.find(id);
-    if (!summary) throw new Error("Session was not found in an allowlisted workspace");
+  async commandStatus(id: string, commandId: string, workspaceId?: string): Promise<unknown> {
+    const summary = await this.scopedSession(id, workspaceId ?? await this.resolveWorkspace(id));
     const workspace = this.workspaces.get(summary.workspaceId);
     const valid = this.lease(workspace.id);
     const control = this.workerFactory(workspace.path, summary.path, this.repositoryRoot,
       this.daemonEnvironment, summary.presetId) as AgentWorker;
     control.authorize = valid;
-    try { return await control.callDaemon("command.status", { command_id: commandId }); }
-    finally { await control.close(); }
+    try {
+      const result = await control.callDaemon("command.status", { command_id: commandId });
+      valid();
+      return result;
+    } finally { await control.close(); }
   }
 
   async archive(id: string, workspaceId?: string): Promise<{ archived: boolean }> {
@@ -476,6 +496,8 @@ export class SessionManager {
     await Promise.all([this.loadProfiles(), this.loadArchiveTargets()]);
     const open = this.#open.get(id);
     const known = this.#archiveTargets.get(id) || open?.summary;
+    if (workspaceId === undefined && this.workspaces.list().length > 1 && !this.#archiveTargets.has(id))
+      workspaceId = await this.resolveWorkspace(id);
     if (workspaceId && ((known && known.workspaceId !== workspaceId) || (open && open.summary.workspaceId !== workspaceId)))
       throw new Error("Session is no longer available in this workspace");
     const summary = known || (workspaceId ? await this.scopedSession(id, workspaceId) : await this.find(id));

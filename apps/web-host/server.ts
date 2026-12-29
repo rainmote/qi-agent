@@ -623,21 +623,23 @@ export async function startWebHost(options: WebHostOptions = {}) {
       }
 
       const operationMatch = url.pathname.match(/^\/api\/sessions\/([^/]+)\/operations\/([a-zA-Z0-9_-]{8,128})$/);
-      if (operationMatch && request.method === "GET") {
-        const result = await sessions.commandStatus(decodeURIComponent(operationMatch[1]), operationMatch[2]) as { status: string; result?: unknown };
-        if (result.status === "completed") turnFiles.reconcile(decodeURIComponent(operationMatch[1]), operationMatch[2], result.result);
-        else if (result.status === "failed") await turnFiles.rejectReconciled(decodeURIComponent(operationMatch[1]), operationMatch[2]);
-        return json(response, 200, { ok: true,
-          result });
-      }
-
       const sessionMatch = url.pathname.match(
         /^\/api\/sessions\/([^/]+)\/(open|fork|archive|snapshot|rpc|events)$/);
+      const workspaceId = url.searchParams.get("workspace") ?? undefined;
+      if ((sessionMatch || operationMatch) && (workspaceId === "" || url.searchParams.getAll("workspace").length > 1))
+        throw new Error("Invalid workspace");
+      if (operationMatch && request.method === "GET") {
+        const id = decodeURIComponent(operationMatch[1]), commandId = operationMatch[2];
+        const target = workspaceId ?? await sessions.resolveWorkspace(id);
+        const result = await sessions.commandStatus(id, commandId, target) as { status: string; result?: unknown };
+        if (result.status === "completed") turnFiles.admit(target, id, commandId, result.result);
+        else if (result.status === "failed") await turnFiles.reject(target, id, commandId);
+        return json(response, 200, { ok: true, result });
+      }
+
       if (sessionMatch) {
         const id = decodeURIComponent(sessionMatch[1]);
         const action = sessionMatch[2];
-        const workspaceId = url.searchParams.get("workspace") ?? undefined;
-        if (workspaceId === "") throw new Error("Invalid workspace");
         if (action === "open" && request.method === "POST") {
           const opened = await sessions.open(id, request.headers["x-qi-history"] === "1", workspaceId);
           return json(response, 200, {
@@ -660,12 +662,14 @@ export async function startWebHost(options: WebHostOptions = {}) {
           return json(response, 200, { ok: true, result: await sessions.archive(id, workspaceId) });
         }
         if (action === "snapshot" && request.method === "GET") {
-          const worker = await sessions.worker(id);
+          const worker = await sessions.worker(id, workspaceId, true);
           return json(response, 200, { ok: true, result: await worker.call("session.snapshot") });
         }
         if (action === "rpc" && request.method === "POST") {
           const input = await body(request);
           if (typeof input.method !== "string") throw new Error("RPC method is required");
+          if ((input.workspaceId !== undefined && input.workspaceId !== workspaceId)
+            || (input.sessionId !== undefined && input.sessionId !== id)) throw new Error("RPC session identity mismatch");
           if (input.method === "agent.message.send") throw new Error("Use subagent.followup for retained session children");
           if (input.method === "session.fork") {
             throw new Error("Session destinations are selected by the Web Host");
@@ -704,7 +708,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
           }
         }
         if (action === "events" && request.method === "GET") {
-          const worker = await sessions.worker(id);
+          const worker = await sessions.worker(id, workspaceId, true);
           await serveEvents(request, response, worker);
           return;
         }
