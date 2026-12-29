@@ -4,7 +4,8 @@
             [cheshire.core :as json]
             [clojure.java.io :as io]
             [clojure.string :as str])
-  (:import [java.nio.file FileSystems FileVisitOption Files LinkOption Path]))
+  (:import [java.nio ByteBuffer]
+           [java.nio.file FileSystems FileVisitOption Files LinkOption Path]))
 
 (def ^:private no-follow (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
 
@@ -27,9 +28,23 @@
       "message" (update entry :message-count inc)
       entry)))
 
+(defn- snapshot-reader [channel]
+  ;; Bound each pass to the open file's length, even if the writer never
+  ;; pauses. The enclosing with-open owns the channel.
+  (let [end (.size channel)]
+    (io/reader
+     (proxy [java.io.InputStream] []
+       (close [] nil)
+       (available [] 0)
+       (read [buffer offset length]
+         (let [remaining (- end (.position channel))]
+           (if (pos? remaining)
+             (.read channel (ByteBuffer/wrap buffer offset (min length remaining)))
+             -1)))))))
+
 (defn- describe [^Path path]
-  (with-open [stream (Files/newInputStream path no-follow)
-              reader (io/reader stream)]
+  (with-open [channel (Files/newByteChannel path no-follow)
+              reader (snapshot-reader channel)]
     (let [entry (transduce (keep parse-line) (completing add-event)
                            {:start-id nil :session-id nil :parent-session-id nil
                             :name nil :label nil :event-count 0 :message-count 0
@@ -52,15 +67,31 @@
   (let [attrs (Files/readAttributes path stamp-attributes no-follow)]
     (when (get attrs "isRegularFile") attrs)))
 
+(defn- grew? [before after]
+  (and (get before "fileKey")
+       (= (get before "fileKey") (get after "fileKey"))
+       (> (get after "size") (get before "size"))))
+
+(defn- read-record [path initial]
+  ;; Retry only the growing log. If its writer stays ahead of us, the last
+  ;; pass is an append-only prefix, never a cache hit for the later stamp.
+  (loop [before initial retries 2]
+    (let [entry (describe path)
+          after (file-stamp path)]
+      (cond
+        (= before after) {:stamp before :entry entry}
+        (not (grew? before after))
+        (throw (ex-info "Session log changed during catalog scan"
+                        {:path (str path) :retryable true}))
+        (pos? retries) (recur after (dec retries))
+        :else {:entry (with-meta entry {:unstable true})}))))
+
 (defn- index-file [previous ^Path path]
   (when-let [stamp (file-stamp path)]
     (let [cached (get previous path)]
       (if (and (get stamp "fileKey") (= stamp (:stamp cached)))
         cached
-        (let [entry (describe path)]
-          (when-not (= stamp (file-stamp path))
-            (throw (ex-info "Session log changed during catalog scan" {:path (str path)})))
-          {:stamp stamp :entry entry})))))
+        (read-record path stamp)))))
 
 (defn- linked-parent? [^Path root]
   ;; Files/walk does not check ancestors of its starting point. Keep absolute
