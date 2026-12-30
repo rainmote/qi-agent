@@ -11,7 +11,7 @@ use std::{
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, BufWriter, Write},
     os::unix::{net::UnixStream, process::CommandExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::OnceLock,
     thread,
@@ -277,14 +277,10 @@ pub fn create_and_attach(
     )
 }
 
-fn attach_or_create_impl(
-    requested_agent: Option<&str>,
+fn connect_checked(
     repository_root: Option<&Path>,
     config_path: Option<&Path>,
-    preset_id: Option<&str>,
-    repl_backend: Option<&str>,
-    reuse_existing: bool,
-) -> Result<AttachedAgent> {
+) -> Result<(DaemonConnection, Value, Option<PathBuf>)> {
     let requested_config = config_path.map(canonical).transpose()?;
     let mut connection = connect_or_launch(repository_root, config_path)?;
     let hello = connection.call("daemon.hello", json!({}))?;
@@ -296,6 +292,30 @@ fn attach_or_create_impl(
             "the running qi-agent daemon uses a different --config; restart it when current background tasks are safe to stop or select a registered --preset"
         )
     }
+    Ok((connection, hello, requested_config))
+}
+
+pub fn stop_agent(
+    agent_id: &str,
+    repository_root: Option<&Path>,
+    config_path: Option<&Path>,
+) -> Result<Value> {
+    let (mut connection, _, _) = connect_checked(repository_root, config_path)?;
+    // Only the daemon can authorize a stop. Attaching first would hydrate
+    // an inactive root, and take_control would displace a live controller.
+    connection.agent_id = Some(agent_id.to_owned());
+    connection.call("agent.stop", json!({}))
+}
+
+fn attach_or_create_impl(
+    requested_agent: Option<&str>,
+    repository_root: Option<&Path>,
+    config_path: Option<&Path>,
+    preset_id: Option<&str>,
+    repl_backend: Option<&str>,
+    reuse_existing: bool,
+) -> Result<AttachedAgent> {
+    let (mut connection, hello, requested_config) = connect_checked(repository_root, config_path)?;
     if preset_id.is_some()
         && !hello
             .get("capabilities")
@@ -326,7 +346,11 @@ fn attach_or_create_impl(
     let agent_id = if let Some(agent_id) = requested_agent {
         agent_id.to_owned()
     } else {
-        let agents = connection.call("agent.list", json!({}))?;
+        let agents = if reuse_existing {
+            connection.call("agent.list", json!({}))?
+        } else {
+            Value::Null
+        };
         let existing = find_reusable_agent(
             &agents,
             &workspace,
@@ -347,6 +371,7 @@ fn attach_or_create_impl(
                 json!({
                     "workspace": workspace,
                     "name": workspace.file_name(),
+                    "include_snapshot": false,
                     "preset_id": preset_id,
                     "repl_backend": repl_backend,
                 }),
@@ -359,34 +384,20 @@ fn attach_or_create_impl(
         }
     };
     connection.agent_id = Some(agent_id.clone());
-    let attach_result = match connection.call("agent.attach", json!({"agent_id": agent_id})) {
-        Ok(value) => value,
-        Err(error) if requested_agent.is_none() => {
-            let created = connection.call(
-                "agent.create",
-                json!({
-                    "workspace": workspace,
-                    "name": workspace.file_name(),
-                    "preset_id": preset_id,
-                    "repl_backend": repl_backend,
-                }),
-            )?;
-            let fresh = created
-                .pointer("/agent/agent_id")
-                .and_then(Value::as_str)
-                .context("daemon did not return a new agent_id")?
-                .to_owned();
-            connection.agent_id = Some(fresh.clone());
-            connection
-                .call("agent.attach", json!({"agent_id": fresh}))
-                .with_context(|| format!("could not attach existing or new agent: {error}"))?
-        }
-        Err(error) => return Err(error),
+    // Creation may already be durable even if the attach response is lost.
+    // Report the original ID instead of creating another session.
+    let recovery = || {
+        format!("could not attach to agent {agent_id:?}. Retry with qi-agent attach and this ID")
     };
+    let attach_result = connection
+        .call("agent.attach", json!({"agent_id": agent_id}))
+        .with_context(recovery)?;
     let snapshot = attach_result
         .get("snapshot")
+        .filter(|snapshot| snapshot.is_object())
         .cloned()
-        .context("attach response did not contain a snapshot")?;
+        .context("attach response did not contain a snapshot")
+        .with_context(recovery)?;
     Ok(AttachedAgent {
         connection,
         snapshot,
