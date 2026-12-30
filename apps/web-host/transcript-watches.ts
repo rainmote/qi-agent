@@ -17,9 +17,11 @@ async function supported(directory: string): Promise<boolean> {
 }
 
 export class TranscriptWatches {
-  readonly dirty = new Set<string>();
+  // A reader may acknowledge only the exact change it rechecked. A later
+  // notification for the same path must survive that reader's completion.
+  readonly dirty = new Map<string, number>();
   readonly #files = new Map<string, FSWatcher>();
-  version = 0;
+  #version = 0;
   closed = false;
   complete = false;
   constructor(readonly directoryStamp: string) {}
@@ -37,8 +39,7 @@ export class TranscriptWatches {
           const file = watch(path, { persistent: false }, event => {
             if (this.closed) return;
             if (event !== "change") { this.close(); return; }
-            this.version++;
-            this.dirty.add(path);
+            this.dirty.set(path, ++this.#version);
           });
           this.#files.set(path, file);
           watching++;
@@ -69,7 +70,6 @@ export class TranscriptWatches {
     if (this.closed) return;
     this.closed = true;
     this.complete = false;
-    this.version++;
     watching -= this.#files.size;
     for (const file of this.#files.values()) file.close();
     this.#files.clear();
