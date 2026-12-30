@@ -1,5 +1,17 @@
 // Reviewed UI case catalog. IDs and assertion names are part of acceptance.
 export const composerSpecs = [
+  { id: 'progressive-routing', width: 1360, height: 840, assertions: [
+    'metadata and selected catalog first', 'skeleton never opens a provisional draft', 'existing session works before presets',
+    'search updates across slow and failed projects', 'independent retry preserves draft', 'history ignores superseded catalogs',
+    'no implicit submission or session creation',
+  ] },
+  { id: 'progressive-retry-mobile', width: 390, height: 844, assertions: [
+    'persistent bootstrap failure', 'current catalog and open retry independently', 'preset failure does not block existing sessions',
+    'draft waits for a valid mode', 'no replay on retry', 'no horizontal overflow',
+  ] },
+  { id: 'progressive-ten-projects', width: 1280, height: 810, assertions: [
+    'ten scoped lists requested', 'input receives text before slow catalog', 'failed catalog isolated', 'no implicit writes',
+  ] },
   { id: 'composer-retry-recovery', width: 1250, height: 810, assertions: [
     'reload checks before replay', 'retry preserves command and attachment IDs', 'rejection unlocks and restores the original draft',
     'other sessions stay empty', 'lost retry remains locked until reconciled',

@@ -61,6 +61,204 @@ async function measure(page) {
   });
 }
 
+// Simulate only the metadata/list boundary owned by the progressive Host. All
+// opens and mutations still use the common production browser fixture.
+async function progressiveFixture(page, controls, { workspaceId, sessions }, count = 4) {
+  const ids = Array.from({ length: count }, (_, i) => i ? i.toString(16).padStart(16, 'a') : workspaceId);
+  const workspaces = ids.map((id, i) => ({ id, path: '/mock/' + i, name: '项目' + i }));
+  controls.sessions = ids.map((id, index) => ({ ...sessions[0], workspaceId: id,
+    id: String.fromCharCode(65 + index), name: '会话' + String.fromCharCode(65 + index), label: '集成搜索' }));
+  controls.preferenceEvents = Object.fromEntries(controls.sessions.map(session => [session.id, []]));
+  const state = { ids, metadata: [], lists: [], opens: [], creates: 0, presets: 0, errors: new Set(), gates: new Map() };
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname === '/api/sessions' && request.method() === 'POST') state.creates++;
+    if (url.pathname.endsWith('/open')) state.opens.push(url.searchParams.get('workspace'));
+  });
+  const fail = route => route.fulfill({ status: 503, json: { ok: false, error: { message: 'fixture offline' } } });
+  await page.route(/\/api\/bootstrap(?:\?.*)?$/, async route => {
+    state.metadata.push([route.request().method(), new URL(route.request().url()).search]);
+    if (state.errors.has('metadata')) return fail(route);
+    return route.fulfill({ json: { ok: true, result: { workspaces, activeWorkspaceId: workspaceId,
+      catalogs: ids.map(workspaceId => ({ workspaceId, sessions: [] })) } } });
+  });
+  await page.route(/\/api\/sessions\?workspace=/, async route => {
+    const id = new URL(route.request().url()).searchParams.get('workspace');
+    state.lists.push(id);
+    if (state.gates.has(id)) await state.gates.get(id).promise;
+    if (state.errors.has(id)) return fail(route);
+    return route.fallback();
+  });
+  await page.route('**/api/presets', async route => {
+    state.presets++;
+    if (state.gates.has('presets')) await state.gates.get('presets').promise;
+    return state.errors.has('presets') ? fail(route) : route.fallback();
+  });
+  await page.route('**/api/sessions/*/open*', route => state.errors.has('open') ? fail(route) : route.fallback());
+  return state;
+}
+
+async function checkProgressiveRouting(page, controls, module) {
+  const state = await progressiveFixture(page, controls, module);
+  const { base, deferred, settle } = module;
+  const [first, selected, late, failed] = state.ids;
+  const group = id => page.locator(`[data-workspace-id="${id}"]`);
+  const heading = name => page.locator('.session-header-title button').filter({ hasText: name });
+  const input = page.locator('.session-view textarea');
+  const url = `${base}/#workspace=${selected}&session=B`;
+  for (const id of [selected, late, 'presets']) state.gates.set(id, deferred());
+  state.errors.add(failed);
+  try {
+    await page.goto(url);
+    await settle(page);
+    assert.deepEqual(state.metadata, [['GET', '?progressive=1']], 'request metadata only');
+    await page.locator('.startup-skeleton').waitFor();
+    assert.equal(state.lists[0], selected, 'deep link must have first priority');
+    assert.equal(await page.locator('textarea:enabled, .draft-session-row').count(), 0);
+    assert.equal(page.url(), url);
+    state.gates.get(selected).resolve();
+    await heading('会话B').waitFor();
+    await input.fill('保留草稿');
+    assert.deepEqual(state.opens, [selected]);
+    assert.equal(state.presets, 1);
+    await page.locator('.workspace-heading [aria-label="搜索会话"]').click();
+    await page.locator('.session-search').fill('集成搜索');
+    await group(first).locator('.session-link').waitFor();
+    await group(late).locator('.catalog-skeleton').waitFor();
+    const retry = group(failed).getByRole('button', { name: '重试', exact: true });
+    await retry.waitFor();
+    assert.equal(await page.locator('.session-link').count(), 2);
+    state.errors.delete(failed);
+    await retry.click();
+    await group(failed).locator('.session-link').waitFor();
+    assert.equal(await input.inputValue(), '保留草稿');
+    assert.equal(state.lists.length, 5);
+    assert.equal(state.lists.filter(id => id === failed).length, 2);
+    await group(first).locator('.session-link').click();
+    await heading('会话A').waitFor();
+    await page.goBack();
+    await heading('会话B').waitFor();
+    await page.goForward();
+    await heading('会话A').waitFor();
+    await page.evaluate(id => { location.hash = `workspace=${id}&session=C`; }, late);
+    await page.locator('.startup-skeleton').waitFor();
+    await page.goBack();
+    await heading('会话A').waitFor();
+    state.gates.get(late).resolve();
+    await group(late).locator('.session-link').waitFor();
+    await settle(page);
+    assert.equal(await page.locator('.session-link').count(), 4);
+    assert.ok(await heading('会话A').isVisible());
+    assert.ok(!state.opens.includes(late), 'late list cannot navigate after Back');
+    await page.goForward();
+    await heading('会话C').waitFor();
+    assert.equal(state.opens.at(-1), late);
+    assert.equal(state.creates, 0);
+    assert.deepEqual(controls.submissions, []);
+  } finally { for (const gate of state.gates.values()) gate.resolve(); }
+}
+
+async function checkProgressiveRetry(page, controls, module) {
+  const state = await progressiveFixture(page, controls, module, 2);
+  const selected = state.ids[1];
+  for (const id of ['metadata', selected, 'open', 'presets']) state.errors.add(id);
+  const url = `${module.base}/#workspace=${selected}&session=B`;
+  const retry = step => page.locator(`main [data-retry="${step}"] button`);
+  await page.goto(url);
+  await module.settle(page);
+  assert.deepEqual(state.metadata, [['GET', '?progressive=1']]);
+  await retry('metadata').waitFor();
+  await page.waitForTimeout(5300); // outlive the transient operation error toast
+  assert.ok(await retry('metadata').isVisible());
+  state.errors.delete('metadata');
+  await retry('metadata').click();
+  await retry('catalog').waitFor();
+  assert.equal(page.url(), url);
+  assert.equal(await page.locator('textarea:enabled').count(), 0);
+  state.errors.delete(selected);
+  await retry('catalog').click();
+  await retry('open').waitFor();
+  state.errors.delete('open');
+  await retry('open').click();
+  await page.locator('.session-view textarea').fill('已有会话');
+  assert.ok(await page.getByRole('button', { name: '发送消息', exact: true }).isEnabled());
+  assert.ok(await retry('presets').isVisible());
+  await page.getByRole('button', { name: '打开导航' }).click();
+  await page.locator('.new-session').click();
+  const draft = page.locator('.new-session-view textarea');
+  await draft.fill('不要提前创建');
+  await draft.press('Enter');
+  assert.ok(await page.getByRole('button', { name: '发送消息', exact: true }).isDisabled());
+  state.errors.delete('presets');
+  await retry('presets').click();
+  await page.locator('.preset-trigger:enabled').waitFor();
+  assert.equal(await draft.inputValue(), '不要提前创建');
+  assert.ok(await page.getByRole('button', { name: '发送消息', exact: true }).isEnabled());
+  assert.equal(state.metadata.length, 2);
+  assert.equal(state.lists.filter(id => id === selected).length, 2);
+  assert.equal(state.lists.filter(id => id !== selected).length, 1);
+  assert.deepEqual(state.opens, [selected, selected]);
+  assert.equal(state.presets, 2);
+  assert.equal(state.creates, 0);
+  assert.deepEqual(controls.submissions, []);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+}
+
+async function checkStartupTiming(page, controls, module, row) {
+  const state = await progressiveFixture(page, controls, module, 10);
+  const [slow, failed, selected] = state.ids;
+  const samples = Number(process.env.QI_AGENT_STARTUP_SAMPLES || 1);
+  assert(Number.isInteger(samples) && samples > 0);
+  const raw = [];
+  await page.addInitScript(() => document.addEventListener('input', event => {
+    if (event.isTrusted && event.target.matches('.session-view textarea:enabled')) window.firstInput = performance.now();
+  }, { capture: true, once: true }));
+  const run = async (degraded, index) => {
+    state.lists.length = 0;
+    state.errors.clear(); state.gates.clear();
+    if (degraded) {
+      state.errors.add(failed);
+      const delay = module.deferred();
+      state.gates.set(slow, delay);
+      const request = page.waitForRequest(req => new URL(req.url()).pathname === '/api/sessions' && new URL(req.url()).searchParams.get('workspace') === slow);
+      void request.then(() => setTimeout(delay.resolve, 3000), () => delay.resolve());
+    }
+    await page.goto(`${module.base}/?load=${index}-${Number(degraded)}#workspace=${selected}&session=C`, { waitUntil: 'domcontentloaded' });
+    const input = page.locator('.session-view textarea');
+    await module.settle(page);
+    assert.deepEqual(state.metadata.at(-1), ['GET', '?progressive=1']);
+    await input.fill('ready');
+    const ready = await page.evaluate(() => window.firstInput);
+    assert(Number.isFinite(ready));
+    assert.equal(await input.inputValue(), 'ready');
+    assert.equal(state.lists[0], selected);
+    const group = id => page.locator(`[data-workspace-id="${id}"]`);
+    if (degraded) {
+      assert.ok(ready < 3000 && !await group(slow).locator('.session-link').count());
+      await group(failed).getByRole('button', { name: '重试', exact: true }).waitFor();
+    }
+    await group(slow).locator('.session-link').waitFor();
+    await page.waitForFunction(n => document.querySelectorAll('.session-link').length === n, degraded ? 9 : 10);
+    assert.deepEqual([...state.lists].sort(), [...state.ids].sort());
+    assert.equal(await input.inputValue(), 'ready');
+    assert.equal(state.creates, 0);
+    assert.deepEqual(controls.submissions, []);
+    return ready;
+  };
+  for (let index = 0; index < samples; index++) {
+    const pair = {};
+    for (const degraded of index % 2 ? [true, false] : [false, true]) pair[degraded ? 'degraded' : 'control'] = await run(degraded, index);
+    raw.push({ ...pair, extra: pair.degraded - pair.control });
+  }
+  const percentiles = key => {
+    const sorted = raw.map(pair => pair[key]).sort((a, b) => a - b);
+    const at = p => sorted[Math.ceil(p * sorted.length) - 1];
+    return { p50: at(0.5), p95: at(0.95) };
+  };
+  row.inputMilliseconds = { raw, control: percentiles('control'), degraded: percentiles('degraded'), extra: percentiles('extra') };
+  if (samples >= 20) assert.ok(row.inputMilliseconds.extra.p95 < 200, 'paired p95 input overhead must stay below 200 ms');
+}
+
 async function checkRetryRecovery(page, controls, { base, workspaceId, open, settle }) {
   const input = page.locator('.session-view .composer textarea');
   const button = name => page.getByRole('button', { name, exact: true });
@@ -376,8 +574,11 @@ try {
         localStorage.setItem('qi-agent.transcript-view', 'compact');
         localStorage.setItem('qi-agent.theme', theme || 'dark');
       }, row.theme);
-      if (row.id === 'composer-retry-recovery' || row.id === 'remember-provider-model' || row.id.startsWith('sidebar-projects-')) {
-        if (row.id === 'composer-retry-recovery') await checkRetryRecovery(page, controls, module);
+      if (row.id.startsWith('progressive-') || row.id === 'composer-retry-recovery' || row.id === 'remember-provider-model' || row.id.startsWith('sidebar-projects-')) {
+        if (row.id === 'progressive-routing') await checkProgressiveRouting(page, controls, module);
+        else if (row.id === 'progressive-retry-mobile') await checkProgressiveRetry(page, controls, module);
+        else if (row.id === 'progressive-ten-projects') await checkStartupTiming(page, controls, module, row);
+        else if (row.id === 'composer-retry-recovery') await checkRetryRecovery(page, controls, module);
         else if (row.id === 'remember-provider-model') await checkRememberedModel(page, controls, module);
         else {
           await checkSidebarProjects(page, controls, module, row.width);
@@ -568,8 +769,8 @@ try {
   }
   report.errors.push(...errors);
   assert(!interrupted, 'Run interrupted');
-  assert.equal(report.cases.length, 20);
-  assert(report.cases.every(row => row.status === 'PASS'), 'All 20 scenarios must pass');
+  assert.equal(report.cases.length, 23);
+  assert(report.cases.every(row => row.status === 'PASS'), 'All 23 scenarios must pass');
   assert.deepEqual(report.errors, []);
   report.status = 'PASS';
 } catch (error) { report.status = 'FAIL'; report.error = String(error.stack || error); }
