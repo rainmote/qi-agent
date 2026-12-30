@@ -76,6 +76,7 @@ function stopChild(signal = 'SIGTERM') {
   catch (error) { if (error.code !== 'ESRCH') (report.cleanup.errors ||= []).push(String(error)); }
 }
 const interrupt = () => {
+  process.exitCode = 1;
   interrupted = true; stopChild();
   void currentBrowser?.kill().catch(error => (report.cleanup.errors ||= []).push(String(error)));
 };
@@ -290,12 +291,16 @@ try {
     report.cleanup.server = 'closed';
   } catch (error) { report.status = 'FAIL'; report.failureKind ??= 'cleanup'; report.cleanup.server = String(error); }
   finishPhase();
-  report.interrupted = interrupted;
-  if (interrupted) { report.status = 'FAIL'; report.failureKind = 'interrupted'; }
   if (report.cleanup.errors?.length) { report.status = 'FAIL'; report.failureKind ??= 'cleanup'; }
   if (report.status === 'RUNNING') report.status = 'PASS';
-  report.finishedAt = new Date().toISOString();
-  await save();
+  // A signal can arrive while either the final write or rename is pending.
+  // The latch only changes once. Persist that change before removing handlers.
+  do {
+    report.interrupted = interrupted;
+    if (interrupted) { report.status = 'FAIL'; report.failureKind = 'interrupted'; }
+    report.finishedAt = new Date().toISOString();
+    await save();
+  } while (report.interrupted !== interrupted);
   process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt);
   console.log(JSON.stringify({ status: report.status, evidence: output, failureKind: report.failureKind,
     groups: report.groups.map(({ engine, suite, status, counts, failureKind, durationMs }) => ({ engine, suite, status, counts, failureKind, durationMs })) }));

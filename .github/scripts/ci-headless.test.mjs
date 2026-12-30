@@ -23,7 +23,17 @@ test('headless controller checkpoints phases and distinguishes failed and absent
     import { Server } from 'node:http';
     const rename = fs.rename, close = Server.prototype.close;
     fs.rename = async (from, to) => {
-      const phase = JSON.parse(await fs.readFile(from)).phases.at(-1);
+      const snapshot = JSON.parse(await fs.readFile(from));
+      const phase = snapshot.phases.at(-1);
+      if (process.env.MODE === 'final-interrupt' && snapshot.status === 'PASS') {
+        const delivered = new Promise((done, reject) => {
+          const timer = setTimeout(() => reject(Error('SIGTERM not delivered')), 2000);
+          process.once('SIGTERM', () => { clearTimeout(timer); done(); });
+        });
+        process.kill(process.pid, 'SIGTERM');
+        await delivered;
+        console.log('SIGTERM delivered before final rename');
+      }
       if (!phase.finishedAt && (phase.name.endsWith('/cleanup') || phase.name === 'close')) {
         await fs.appendFile('phases', phase.name + '\\n');
         if (process.env.MODE === 'save-failure') throw Error('checkpoint failure');
@@ -81,7 +91,7 @@ test('headless controller checkpoints phases and distinguishes failed and absent
   const git = (...args) => execFileSync('git', args, { cwd: root, env });
   git('init', '-q'); git('add', '.');
   git('-c', 'user.name=fixture', '-c', 'user.email=test@invalid.local', 'commit', '-qm', 'fixture');
-  for (const [mode, kind] of Object.entries({ ok: undefined, launch: 'infrastructure', missing: 'missing_receipt',
+  for (const [mode, kind] of Object.entries({ ok: undefined, 'final-interrupt': 'interrupted', launch: 'infrastructure', missing: 'missing_receipt',
     malformed: 'invalid_receipt', incomplete: 'invalid_receipt', assertion: 'assertion', timeout: 'timeout',
     'child-timeout': 'timeout', process: 'process', interrupt: 'interrupted', 'suite-close': 'cleanup', 'page-close': 'cleanup',
     'child-interrupt': 'interrupted', 'connect-timeout': 'timeout', 'browser-page-error': 'browser',
@@ -96,7 +106,12 @@ test('headless controller checkpoints phases and distinguishes failed and absent
     const report = JSON.parse(readFileSync(join(folder, 'result.json')));
     const [group] = report.groups;
     assert.equal(report.status, kind ? 'FAIL' : 'PASS');
-    assert.equal(group.failureKind, kind, mode);
+    if (mode === 'final-interrupt') {
+      assert.match(child.stdout, /SIGTERM delivered before final rename/);
+      assert.equal(group.status, 'PASS', 'the suite completed before the signal');
+      assert.equal(report.interrupted, true);
+      assert.equal(JSON.parse(child.stdout.trim().split('\n').at(-1)).status, 'FAIL');
+    } else assert.equal(group.failureKind, kind, mode);
     assert.equal(report.failureKind, kind, mode);
     assert.ok(report.phases?.length, 'expected phase timings in the aggregate receipt');
     assert.ok(report.phases.every(phase => phase.durationMs >= 0 && phase.finishedAt));
