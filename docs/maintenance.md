@@ -143,7 +143,7 @@ QI_MAINTENANCE_OUTPUT=/absolute/new-evidence-directory npm run test:maintenance:
 源码，并在回执中保存 `oracle_sha` 和逐文件 SHA-256。可显式指定另一个完整提交；
 缺失对象或文件立即失败，不回退到 HEAD。需要完整 Git 历史或明确保留参考提交的对象。
 当前源码还使用同一不可变镜像、独立新容器执行 production-browser 和 daemon-web-e2e，
-覆盖当前 React/Playwright 依赖槽；回执逐项绑定 source SHA 和 image，缺失、失败、超时或截断均阻止镜像导出。
+覆盖当前 React/Playwright 依赖槽。`daemon-web-e2e` 沿用 `npm run test:web-e2e`，在当前源码的普通生产构建上串行验证交互和受管 Git 审阅三项，详见[独立 UI 回归](ui-tests.md)。回执逐项绑定 source SHA 和 image，缺失、失败、超时或截断均阻止镜像导出。
 参考实现与控制器、当前应用源码分别记录，避免后续生命周期事件等无关变化被整文件带入
 历史基线，破坏原有测试。当前源码仍独立运行完整测试；离线 oracle 通过不能代替其验收。
 
@@ -169,9 +169,21 @@ node maintenance/run.mjs review-record --state /absolute/private/maintenance-sta
 
 `lesson --incident incident.json` 接收 pattern_key、incident_id、occurred_at 和 evidence。按 Asia/Singapore 的独立事故日期去重；达到三日只产生 proposal_ready，不自动修改规则。定时服务默认关闭，在取得试运行证据、选定时间后由用户启用。
 
+## 托管 macOS 容量故障
+
+只有已获授权的运维人员可以从独立、可信、已审查的脚本副本运行下面的命令。使用已有的 `GH_TOKEN`，不从待测分支加载代码。工作流不调用此命令，也不提供写权限。默认仅查询元数据，不读取日志。
+
+```sh
+node .github/scripts/retry-capacity.mjs --run RUN_ID --job JOB_ID --sha EXACT_MAIN_SHA
+```
+
+命令只接受 `rainmote/qi-agent` 当前 main SHA 最新的 `ci.yml` 首次 push 运行。要求任务矩阵完整，目标 `macos-15` 任务没有 runner 和步骤，GitHub Actions 对应 check-run 同时明确报告多次未接管与 ARM64 容量受限。其余任务必须成功，仅允许 main 原定跳过的三个传输任务以及依赖目标的 `UI Gate` 在检查依赖结果时失败。缺证据、断言失败、超时、普通取消、PR、并发变化或已有第二次 attempt 都拒绝。
+
+仅在明确获准重跑时追加 `--apply`。在同一台受信任运维机上保持单写入者，避免同时操作 GitHub 界面。脚本独占创建 `~/.local/state/qi-agent/ci-capacity/RUN_ID.jsonl`，复查后只提交一次完整运行重跑请求，以便同一 attempt 覆盖全部必需任务。跨主机操作和最终读取到请求送达间的竞态不受本地锁保护。若出现已有记录、响应丢失或中断，保留记录并核对平台 attempt，禁止盲目重放。`REQUESTED` 仅表示请求已获接收，原始取消记录保留，后续仍须按正常门禁验收。
+
 ## 发布闸门
 
-main 每次 CI 使用独立 concurrency group，避免运行中或 pending 的较早提交被新提交替换；PR 继续取消过时运行。发布解析 tag 后锁定 source SHA，只接受该 SHA 在本仓库 CI workflow 下的最新 main run 和精确 run_attempt，五项必需 job 均需成功。API 错误、缺页、截断和并发重跑按 UNKNOWN 阻断。
+main 每次 CI 使用独立 concurrency group，避免运行中或 pending 的较早提交被新提交替换；PR 继续取消过时运行。发布解析 tag 后锁定 source SHA，只接受该 SHA 在本仓库 CI workflow 下的最新 main run 和精确 run_attempt，八项必需 job 均需成功。API 错误、缺页、截断和并发重跑按 UNKNOWN 阻断。
 
 package checkout 固定 SHA；publish 再核对标签、CI、四个平台完整产物、原始 SHA256 和 source manifest，并验证来源 SHA 对应的 GitHub attestation。GitHub tag 在最终检查与发布 API 之间仍存在时间窗口，应配置远端 tag 不可变规则；本地脚本不代替仓库权限配置。
 
