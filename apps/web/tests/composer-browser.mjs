@@ -296,7 +296,7 @@ async function checkContextOrder(page, { base, gate, settle, open, workspaceId }
   } finally { old.release.resolve(); detached.release.resolve(); }
 }
 
-async function checkRetryRecovery(page, controls, { base, workspaceId, open, settle }) {
+async function checkRetryRecovery(page, controls, { base, workspaceId, open, settle, gate }) {
   const input = page.locator('.session-view .composer textarea');
   const button = name => page.getByRole('button', { name, exact: true });
   const check = button('核对结果'), retry = button('使用原编号重试');
@@ -348,6 +348,45 @@ async function checkRetryRecovery(page, controls, { base, workspaceId, open, set
   await check.waitFor({ state: 'hidden' });
   assert.equal(await input.inputValue(), '再次丢失');
   assert.equal(controls.submissions.length, 4);
+
+  controls.dropSubmit = true;
+  controls.operationStatus = 'not_found';
+  await input.fill('只归还给会话B');
+  await page.getByLabel('选择附件').setInputFiles({ name: 'late.txt', mimeType: 'text/plain', buffer: Buffer.from('late') });
+  await button('移除 late.txt').waitFor();
+  await button('发送消息').click(); await check.click();
+  const held = gate('rejected');
+  await page.route('**/api/sessions/B/rpc*', async route => {
+    const command = route.request().postDataJSON();
+    if (command.method !== 'turn.submit') return route.fallback();
+    controls.submissions.push(command);
+    held.seen.resolve(); await held.release.promise;
+    await route.fulfill({ status: 400, json: { ok: false, error: { message: 'late rejection' } } });
+    held.done.resolve();
+  });
+  try {
+    await retry.click(); await held.seen.promise;
+    await open(page, 'A');
+    held.release.resolve(); await held.done.promise; await settle(page);
+    assert.equal(await input.inputValue(), '');
+    assert.equal(await page.locator('.attachment-list').count(), 0);
+    await open(page, 'B'); await settle(page);
+    assert.equal(await input.inputValue(), '只归还给会话B', 'late rejection restores only in the originating session');
+    assert.ok(await button('移除 late.txt').isEnabled());
+    assert.equal(await check.count(), 0);
+    assert.deepEqual(controls.submissions[5], controls.submissions[4]);
+    assert.equal(controls.uploads.length, 2);
+  } finally { held.release.resolve(); }
+
+  await open(page, 'A');
+  controls.dropSubmit = true; controls.operationStatus = 'failed';
+  await input.fill('前一条'); await button('发送消息').click(); await check.waitFor();
+  await input.fill('新草稿'); await check.click(); await check.waitFor({ state: 'hidden' });
+  assert.equal(await input.inputValue(), '新草稿');
+  page.once('dialog', dialog => dialog.accept());
+  await button('恢复到草稿').click();
+  assert.equal(await input.inputValue(), '前一条');
+  assert.equal(controls.submissions.length, 7);
 }
 
 async function checkSidebarProjects(page, controls, { base, workspaceId, sessions }, width) {

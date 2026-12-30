@@ -18,7 +18,8 @@ export const composerSpecs = [
   ] },
   { id: 'composer-retry-recovery', width: 1250, height: 810, assertions: [
     'reload checks before replay', 'retry preserves command and attachment IDs', 'rejection unlocks and restores the original draft',
-    'other sessions stay empty', 'lost retry remains locked until reconciled',
+    'other sessions stay empty', 'lost retry remains locked until reconciled', 'late rejection stays with the source session',
+    'an unrelated draft is never silently overwritten',
   ] },
   { id: 'mcp-import-selection', width: 1250, height: 760, trust: 'allow', mcp: true },
   ...[1440, 390].map(width => ({ id: `sidebar-projects-${width}`, width, height: 844, assertions: [
