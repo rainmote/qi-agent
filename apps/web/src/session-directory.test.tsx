@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { api, type Bootstrap } from "./api";
+import { draftPresetId } from "./use-web-startup";
 import { nextCatalogRequests, readNavigation, registerSession, sameSession, sessionDirectory, updateCatalog, visibleGroups } from "./session-directory";
+
+test("resetting a draft while discovery completes cannot blank the available default", () => {
+  const presets = ["other", "standard"].map(id => ({ id, name: id, trust: "system" as const }));
+  assert.equal(draftPresetId([], ""), "");
+  assert.equal(draftPresetId(presets, ""), "standard");
+  assert.equal(draftPresetId(presets, "other"), "other");
+  assert.equal(draftPresetId(presets.slice(0, 1), "standard"), "other");
+});
 
 const metadata: Bootstrap = {
   workspaces: ["a", "b", "c", "d", "e"].map(id => ({ id, name: id, path: "/" + id, addedAt: "" })),

@@ -98,6 +98,46 @@ async function progressiveFixture(page, controls, { workspaceId, sessions }, cou
   return state;
 }
 
+async function checkDraftMode(page, controls, { base, workspaceId, deferred, settle }) {
+  const draft = page.locator('.new-session-view textarea');
+  const trigger = page.locator('.preset-trigger:enabled');
+  const send = page.getByRole('button', { name: '发送消息', exact: true });
+  const preset = { id: 'standard', name: 'Standard', trust: 'system' };
+  const requests = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/sessions' && request.method() === 'POST') requests.push(request);
+  });
+  for (const order of ['draft-first', 'preset-first', 'together']) {
+    const gate = deferred();
+    const presets = page.waitForResponse(r => new URL(r.url()).pathname === '/api/presets');
+    await page.route('**/api/presets', async route => {
+      if (order === 'draft-first') await gate.promise;
+      await route.fulfill({ json: { ok: true, result: [preset] } });
+    }, { times: 1 });
+    await page.route('**/api/bootstrap*', async route => {
+      if (order === 'preset-first') await gate.promise;
+      await route.fallback();
+    }, { times: 1 });
+    const text = 'draft ' + order;
+    try {
+      await page.goto(`${base}/?order=${order}#workspace=${workspaceId}`, { waitUntil: 'domcontentloaded' });
+      if (order === 'draft-first') {
+        await draft.fill(text);
+        assert.ok(await send.isDisabled());
+      } else if (order === 'preset-first') { await (await presets).finished(); await settle(page); }
+    } finally { gate.resolve(); }
+    assert.deepEqual((await (await presets).json()).result, [preset]);
+    await trigger.waitFor();
+    if (order !== 'draft-first') await draft.fill(text);
+    await settle(page);
+    assert.equal(await trigger.getAttribute('data-preset-id'), 'standard', order);
+    assert.equal(await draft.inputValue(), text);
+    assert.ok(await send.isEnabled(), order);
+  }
+  assert.deepEqual(requests, []);
+  assert.deepEqual(controls.submissions, []);
+}
+
 async function checkProgressiveRouting(page, controls, module) {
   const state = await progressiveFixture(page, controls, module);
   const { base, deferred, settle } = module;
@@ -731,6 +771,7 @@ try {
       if (row.id === 'provider-reload-workspaces' || row.id === 'runtime-context-order' || row.id.startsWith('progressive-') || row.id === 'composer-retry-recovery' || row.id === 'remember-provider-model' || row.id.startsWith('sidebar-projects-')) {
         if (row.id === 'provider-reload-workspaces') await checkProviderReload(page, controls, module);
         else if (row.id === 'runtime-context-order') await checkContextOrder(page, module);
+        else if (row.id === 'progressive-draft-mode') await checkDraftMode(page, controls, module);
         else if (row.id === 'progressive-routing') await checkProgressiveRouting(page, controls, module);
         else if (row.id === 'progressive-retry-mobile') await checkProgressiveRetry(page, controls, module);
         else if (row.id === 'progressive-ten-projects') await checkStartupTiming(page, controls, module, row);
@@ -925,8 +966,8 @@ try {
   }
   report.errors.push(...errors);
   assert(!interrupted, 'Run interrupted');
-  assert.equal(report.cases.length, 25);
-  assert(report.cases.every(row => row.status === 'PASS'), 'All 25 scenarios must pass');
+  assert.equal(report.cases.length, 26);
+  assert(report.cases.every(row => row.status === 'PASS'), 'All 26 scenarios must pass');
   assert.deepEqual(report.errors, []);
   report.status = 'PASS';
 } catch (error) { report.status = 'FAIL'; report.error = String(error.stack || error); }

@@ -9,6 +9,10 @@ export const composerSpecs = [
     'new context arrives while previous read is delayed', 'old response cannot replace newer context',
     'stale view remains detached after reopening', 'one scoped stream remains active',
   ] },
+  { id: 'progressive-draft-mode', width: 1250, height: 820, assertions: [
+    'draft mode works with either request order', 'discovered mode survives a concurrent draft reset',
+    'draft input and send stay usable without creating a session',
+  ] },
   { id: 'progressive-routing', width: 1360, height: 840, assertions: [
     'metadata and selected catalog first', 'skeleton never opens a provisional draft', 'existing session works before presets',
     'search updates across slow and failed projects', 'independent retry preserves draft', 'history ignores superseded catalogs',
