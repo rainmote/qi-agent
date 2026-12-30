@@ -16,7 +16,7 @@ const record = (type: string, seq: number, data: unknown) => JSON.stringify({
 }) + "\n";
 const start = (session_id: string) => record("session/start", 1, { session_id });
 
-async function twins(t: TestContext) {
+async function twins(t: TestContext, setup?: (sibling: string, projects: string[]) => Promise<void>) {
   const root = await realpath(await mkdtemp("/tmp/qi-route-"));
   const preset = join(root, "presets", "offline"), config = join(preset, "agent.edn");
   const projects = [join(root, "alpha"), join(root, "beta")];
@@ -41,6 +41,7 @@ async function twins(t: TestContext) {
     await writeFile(path, start("same"));
   }
   await writeFile(sibling, start("diff"));
+  await setup?.(sibling, projects);
   const host = server = await startWebHost({ port: 0, workspace: projects[0], stateDirectory: join(root, "web"),
     codexAuthFile: join(root, "no-subscription.json") });
   const a = host.workspaces.list()[0].id, b = (await host.workspaces.add(projects[1])).id;
@@ -78,6 +79,100 @@ async function twins(t: TestContext) {
   assert.equal((await route("operations/shared-command")).status, 400);
   return { host, paths, sibling, a, b, route, request, rename };
 }
+
+test("growing sibling with an overwritten interior fork ID blocks hot open, receipt and durable rename", { timeout: 45000 }, async t => {
+  const event = (seq: number, type: string, data: unknown) => JSON.stringify({
+    seq, id: `s${seq}`, parent_id: `s${seq - 1}`, at: "2026-12-28T01:00:00Z", type, data,
+  }) + "\n";
+  const message = (seq: number, content: string) => event(seq, "message", { message: { role: "user", content } });
+  const fork = (id: string) => start("base") + message(2, "A".repeat(2048))
+    + event(3, "session/fork", { parent_session_id: "base", session_id: id }) + message(4, "B".repeat(2048));
+  const { a, paths, sibling, host, route, request, rename } = await twins(t, path => writeFile(path, fork("diff")));
+  const ids = async () => (await request(`sessions?workspace=${a}`)).body.result.map((r: { id: string }) => r.id).sort();
+  assert.deepEqual(await ids(), ["diff", "same"]);
+  const before = await readFile(sibling, "utf8"), inode = (await stat(sibling)).ino;
+  await writeFile(sibling, fork("same") + message(5, "new message"));
+  const after = await readFile(sibling, "utf8");
+  assert.equal((await stat(sibling)).ino, inode);
+  assert.equal(after.slice(0, 1024), before.slice(0, 1024));
+  assert.equal(after.slice(before.length - 1024, before.length), before.slice(-1024));
+  assert.equal(JSON.parse(after.split("\n")[2]).data.session_id, "same");
+  const hot = await route("open", a, {}), scan = await ids(), receipt = await route("operations/shared-command", a);
+  const change = await rename(a, "BAD-INTERIOR", "bad-interior");
+  host.sessions.catalog.invalidate(sibling);
+  assert.deepEqual(await ids(), ["same", "same"]);
+  const retry = await rename(a, "BAD-AFTER-INVALIDATION", "bad-after-invalidation");
+  const durable = (await readFile(paths[0], "utf8")).includes("BAD-");
+  const statuses = [hot, receipt, change, retry].map(r => r.status);
+  console.log(JSON.stringify({ interior: [before.length, after.length], scan, statuses, durable }));
+  assert.deepEqual({ scan, statuses, durable }, { scan: ["same", "same"], statuses: [400, 400, 400, 400], durable: false });
+  for (const r of [hot, receipt, change, retry]) assert.match(r.body.error.message, /ambiguous/i);
+});
+
+for (const count of [1, 6]) test(`2000 transcripts remain usable during 25ms appends to ${count} siblings`, { timeout: 60000 }, async t => {
+  const { host, a, paths, sibling, route, rename } = await twins(t, async (other, projects) => {
+    for (const project of projects) {
+      await mkdir(join(project, "apps/tui-rs/src"), { recursive: true });
+      await writeFile(join(project, "README.md"), "Offline review fixture");
+      await writeFile(join(project, "apps/tui-rs/src/example.rs"), "// ToolGroup");
+    }
+    for (let i = 2; i < 2000; i += 40) {
+      await Promise.all(Array.from({ length: Math.min(40, 2000 - i) }, (_, j) =>
+        writeFile(join(dirname(other), `a${i + j}.jsonl`), start(`unique${i + j}`))));
+    }
+  });
+  const busyFiles = Array.from({ length: count }, (_, i) => i ? join(dirname(sibling), `a${i + 1}.jsonl`) : sibling);
+  const writes = busyFiles.map(() => 0);
+  const results: Array<{ action: string; status: number; ms: number; appends: number; reads: number;
+    bytes: number; reason?: string; accepted?: boolean }> = [];
+  let running = true, seq = 1;
+  const writer = (async () => {
+    while (running) {
+      const i = seq++ % count;
+      await appendFile(busyFiles[i], record("message", ++writes[i] + 1, { message: { role: "assistant", content: `other progress ${seq}` } }));
+      await delay(25);
+    }
+  })();
+  const query = async (action: string, request: () => ReturnType<typeof route>) => {
+    const before = host.sessions.catalog.statistics, started = performance.now(), n = seq;
+    const { status, body } = await request();
+    const after = host.sessions.catalog.statistics;
+    results.push({ action, status, ms: performance.now() - started, appends: seq - n, reads: after.directoryReads - before.directoryReads,
+      bytes: after.bytesRead - before.bytesRead, reason: body.error?.message, accepted: body.result?.accepted });
+    return body.result;
+  };
+  const submit = async (mark: string) => {
+    const result = await query(mark, () => route("rpc", a, { sessionId: "same", workspaceId: a, method: "turn.submit",
+      params: { message: mark }, commandId: mark }));
+    if (result) {
+      assert.equal(result.accepted, true);
+      for (let i = 0; i < 60 && !(await readFile(paths[0], "utf8")).includes(mark); i++) await delay(50);
+    }
+  };
+  try {
+    await delay(count * 25 + 10);
+    await query("open", () => route("open", a, {}));
+    const receipt = await query("receipt", () => route("operations/shared-command", a));
+    if (receipt) assert.equal(receipt.status, "completed");
+    await submit("BUSY-SUBMIT");
+    for (let i = 0; i < 5; i++) {
+      await delay(26);
+      await query(`rename-${i}`, () => rename(a, `busy-${i}`, `busy-rename-${i}`));
+    }
+  } finally { running = false; await writer; }
+  await delay(350);
+  await submit("QUIET-SUBMIT");
+  await delay(350);
+  const durable = await Promise.all(paths.map(async path => {
+    const messages = (await readFile(path, "utf8")).trim().split("\n").map(line => JSON.parse(line))
+      .filter(e => e.type === "message" && e.data.message?.role === "user").map(e => e.data.message.content);
+    return messages.filter(s => s === "BUSY-SUBMIT" || s === "QUIET-SUBMIT");
+  }));
+  console.log(JSON.stringify({ busyWriters: count, writes, results, durable }));
+  assert.ok(writes.every(n => n > 0));
+  assert.deepEqual(results.map(r => r.status), Array(9).fill(200));
+  assert.deepEqual(durable, [["BUSY-SUBMIT", "QUIET-SUBMIT"], []]);
+});
 
 test("in-place sibling rewrite blocks hot reads, durable rename, receipts and the newer @session excerpt", { timeout: 45000 }, async t => {
   const { paths, sibling, a, route, request, rename } = await twins(t);
