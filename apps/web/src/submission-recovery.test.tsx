@@ -1,13 +1,30 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { api, uncertainOperation } from "./api";
+import { failedSubmissionDraft } from "./use-submission-recovery";
 
 const workspace = "1234567890abcdef";
 const payload = { message: [{ type: "text", text: "draft" }, {
   type: "attachment", workspaceId: workspace, id: "fixture-upload-1", name: "draft.txt", mime: "text/plain", size: 4,
 }] };
 
-for (const outcome of ["failed", "pending", "uncertain", "disconnect", "status-offline", "already-failed"]) {
+test("only recover the original user's message and same-project files in the source session", () => {
+  const file = payload.message[1];
+  const session = { workspaceId: workspace, id: "same" };
+  const operation = { workspaceId: workspace, sessionId: "same", commandId: "first", method: "turn.submit",
+    params: { message: [...payload.message, { ...file, workspaceId: "aaaaaaaaaaaaaaaa" }, { ...file, id: "!" }] } };
+  for (const method of ["turn.submit", "turn.follow-up", "turn.steer"]) {
+    assert.deepEqual(failedSubmissionDraft({ ...operation, method }, session), { text: "draft", files: [file] });
+  }
+  assert.deepEqual(failedSubmissionDraft({ ...operation, draftText: "@file" }, session), { text: "@file", files: [file] });
+  assert.equal(failedSubmissionDraft(operation, { ...session, id: "other" }), null);
+  assert.equal(failedSubmissionDraft(operation, { ...session, workspaceId: "aaaaaaaaaaaaaaaa" }), null);
+  assert.equal(failedSubmissionDraft({ ...operation, method: "legacy" }, session), null);
+  assert.equal(failedSubmissionDraft({ ...operation, params: { ...payload, resend: {} } }, session), null);
+  assert.equal(failedSubmissionDraft({ ...operation, params: { ...payload, options: { "continuation-of": "run" } } }, session), null);
+});
+
+for (const outcome of ["failed", "pending", "uncertain", "disconnect", "status-offline", "already-failed", "navigated"]) {
   test(`manual retry preserves the captured submission and settles only conclusive failures (${outcome})`, async t => {
     const storage = new Map<string, string>();
     const previous = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
@@ -31,15 +48,18 @@ for (const outcome of ["failed", "pending", "uncertain", "disconnect", "status-o
       if (bodies.length === 1 || outcome === "disconnect") throw new TypeError("lost response");
       return Response.json({ ok: false, error: { message: outcome, data: { status: outcome } } }, { status: 400 });
     });
-    await assert.rejects(api.rpc("same", "turn.submit", payload, workspace), uncertainOperation);
+    await assert.rejects(api.rpc("same", "turn.submit", payload, workspace, "editor only"), uncertainOperation);
     const first = api.pendingOperation("same", workspace)!;
+    assert.equal(first.draftText, "editor only");
+    assert.equal(JSON.parse(bodies[0]).draftText, undefined);
     assert.equal((await api.operationStatus("same", workspace)).status, "not_found");
     assert.equal(bodies.length, 1);
     const conclusive = outcome === "failed" || outcome === "already-failed";
-    await assert.rejects(api.retryOperation("same", workspace));
+    if (outcome === "navigated") await assert.rejects(api.reconcileOperation(first, true, () => checks < 2), uncertainOperation);
+    else await assert.rejects(api.retryOperation("same", workspace));
     assert.equal(checks, 2);
-    assert.equal(bodies.length, ["already-failed", "status-offline"].includes(outcome) ? 1 : 2);
-    if (bodies.length === 2) assert.equal(bodies[1], bodies[0]);
+    const recheckedOnly = ["already-failed", "status-offline", "navigated"].includes(outcome);
+    assert.deepEqual(bodies, recheckedOnly ? [bodies[0]] : [bodies[0], bodies[0]]);
     assert.deepEqual(api.pendingOperation("same", workspace), conclusive ? null : first);
     assert.equal(api.pendingOperation("same", "aaaaaaaaaaaaaaaa"), null);
   });
