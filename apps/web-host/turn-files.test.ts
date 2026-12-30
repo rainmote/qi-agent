@@ -28,6 +28,39 @@ test("identical command IDs in different sessions have independent snapshots and
   await tracker.close();
 });
 
+test("a rejected concurrent retry cannot release an outstanding turn or remove its snapshot", async () => {
+  let snapshots = 0, discarded = 0, pins = 0, completed = 0;
+  const files = {
+    beginTurn: async (_workspace: string, _turn: string, _session: string, created: (undo: () => Promise<void>) => void) => {
+      snapshots++;
+      created(async () => { discarded++; });
+      return true;
+    },
+    finishTurn: async () => { completed++; }, recordSessionTurn: async () => {},
+  } as unknown as WorkspaceFiles;
+  const tracker = new TurnFiles(files);
+  const worker = Object.assign(new EventEmitter(), {
+    subscribeClient: () => { pins++; return () => { pins--; }; },
+  }) as unknown as AgentWorker;
+  const attempt = (check: () => Promise<void>) => tracker.begin(worker, "workspace", "session", "original", check);
+  const reject = async () => { throw new Error("Ambiguous session ID"); };
+  let release!: () => void;
+  const wait = new Promise<void>(resolve => { release = resolve; });
+  const first = attempt(() => wait);
+  await assert.rejects(attempt(reject), /ambiguous/i);
+  assert.deepEqual([snapshots, discarded, pins], [1, 0, 1]);
+  release();
+  await first;
+  await assert.rejects(attempt(reject), /ambiguous/i);
+  assert.deepEqual([snapshots, discarded, pins], [1, 0, 1]);
+  tracker.admit("workspace", "session", "original", { request_id: "accepted" });
+  await assert.rejects(attempt(reject), /ambiguous/i);
+  worker.emit("event", { event: "remote/run-result", data: { request_id: "accepted", ok: true } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual([snapshots, discarded, pins, completed], [1, 0, 0, 1]);
+  await tracker.close();
+});
+
 test("turn snapshots preserve actual execution outcomes without asserting acceptance", async () => {
   for (const status of ["completed", "failed", "cancelled", "uncertain"] as const) {
     const options: any[] = [];

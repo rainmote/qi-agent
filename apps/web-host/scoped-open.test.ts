@@ -210,6 +210,59 @@ for (const change of ["overwrite", "append", "watch error", "watch close", "watc
   });
 }
 
+test("a sibling that changes during target lookup invalidates the in-flight result", async () => {
+  const f = await fixture(), target = join(f.directory, "target.jsonl"), sibling = join(f.directory, "sibling.jsonl");
+  try {
+    await writeFile(target, start("target"));
+    await writeFile(sibling, start("second"));
+    await f.open();
+    const catalog = f.manager.catalog, describe = catalog.describe.bind(catalog);
+    catalog.describe = async (path, workspace) => {
+      const row = await describe(path, workspace);
+      if (path === target) {
+        catalog.describe = describe;
+        await writeFile(sibling, start("target"));
+      }
+      return row;
+    };
+    await assert.rejects(f.manager.worker("target", f.workspace.id), /ambiguous/i);
+  } finally { await f.cleanup(); }
+});
+
+test("revocation and shutdown release watch sets and stop late scans from reinstalling them", async () => {
+  const f = await fixture(), original = native.watch, active = new Set<FSWatcher>();
+  try {
+    native.watch = ((...args: Parameters<typeof original>) => {
+      const watcher = original(...args);
+      active.add(watcher);
+      watcher.once("close", () => active.delete(watcher));
+      return watcher;
+    }) as typeof original;
+    syncBuiltinESMExports();
+    await writeFile(join(f.directory, "a.jsonl"), start("target"));
+    await writeFile(join(f.directory, "b.jsonl"), start("second"));
+    await f.open();
+    const catalog = f.manager.catalog, describe = catalog.describe.bind(catalog);
+    catalog.describe = async (path, workspace) => {
+      catalog.describe = describe;
+      await f.manager.workspaces.remove(workspace);
+      return describe(path, workspace);
+    };
+    await assert.rejects(f.manager.list(f.workspace), /revoked/);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(active.size, 0);
+    await f.manager.workspaces.add(f.project);
+    await f.open();
+    await f.manager.closeAll();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(active.size, 0);
+  } finally {
+    native.watch = original;
+    syncBuiltinESMExports();
+    await f.cleanup();
+  }
+});
+
 test("an open worker cannot be reused after same-ID inode replacement or a linked session directory", async () => {
   const f = await fixture();
   const path = join(f.directory, "one.jsonl"), outside = join(f.root, "other");

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync } from "node:fs";
-import { appendFile, copyFile, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { appendFile, copyFile, mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
@@ -130,6 +130,39 @@ test("duplicate discovered during beginTurn blocks actual dispatch and discards 
   assert.deepEqual(listeners(), before);
   assert.equal(worker.idle, true);
 });
+
+for (const change of ["sibling rewrite", "inode replacement", "revoke and re-add"]) {
+  test(`preflight rejects ${change} after creating a snapshot without a list refresh`, { timeout: 45000 }, async t => {
+    const { host, paths, sibling, a, route } = await twins(t);
+    const original = host.files.beginTurn.bind(host.files);
+    const workspace = host.workspaces.get(a);
+    const commandId = "post-snapshot-check", message = "REJECT-BEFORE-TURN";
+    const before = join(host.files.snapshotDirectory, `${a}-${snapshotTurnId("same", commandId)}.before.json`);
+    let changed = false;
+    host.files.beginTurn = async (...args) => {
+      const created = await original(...args);
+      assert.equal(existsSync(before), true);
+      if (change === "sibling rewrite") await writeFile(sibling, start("same"));
+      else if (change === "inode replacement") {
+        await rename(paths[0], `${paths[0]}.old`);
+        await writeFile(paths[0], start("same"));
+      } else {
+        await host.workspaces.remove(a);
+        await host.workspaces.add(workspace.path);
+      }
+      changed = true;
+      return created;
+    };
+    const response = await route("rpc", a, { method: "turn.submit", params: { message }, commandId });
+    assert.equal(changed, true);
+    assert.equal(response.status, 400);
+    assert.match(response.body.error.message, /ambiguous|identity|revoked|allowlisted/i);
+    assert.equal(existsSync(before), false);
+    for (const path of [...paths, `${paths[0]}.old`]) {
+      if (existsSync(path)) assert.equal((await readFile(path, "utf8")).includes(message), false);
+    }
+  });
+}
 
 test("removing A cannot redirect a legacy receipt, provider retry or durable rename to B", { timeout: 45000 }, async t => {
   const { host, paths, a, b, route, request, rename } = await twins(t);
