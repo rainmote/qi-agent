@@ -27,7 +27,9 @@ import { WorkspaceLinkProvider } from "./WorkspaceLinks";
 import { resendSource } from "./resend";
 import { draftDisabledReason, recoverDraft } from "./draft-recovery";
 import type { DurableEvent } from "./types";
-import { applyHostEvent, fromSnapshot, prependHistory, staleSnapshot, type Projection } from "./projection";
+import { useSessionEvents } from "./use-session-events";
+import { useSessionRuntime } from "./use-session-runtime";
+import { fromSnapshot, prependHistory, staleSnapshot, type Projection } from "./projection";
 import { Timeline } from "./Timeline";
 import { useSubmissionRecovery } from "./use-submission-recovery";
 import { continuableRun } from "./run-continuation";
@@ -45,7 +47,7 @@ import { AutomationPanel } from "./AutomationPanel";
 import { OrchestrationPanel } from "./OrchestrationPanel";
 import { PluginPanel } from "./PluginPanel";
 import type { PluginSlot } from "./PluginSlots";
-import type { AgentPresetSummary, ContextStatus, HostEvent, ModelEntry, PolicyStatus, RuntimeStatus, SessionSnapshot, SessionSummary, SubagentStatus, Workspace } from "./types";
+import type { AgentPresetSummary, ModelEntry, PolicyStatus, RuntimeStatus, SessionSnapshot, SessionSummary, Workspace } from "./types";
 
 type Theme = "dark" | "light" | "system";
 type ConversationView = "chat" | "trajectory";
@@ -189,23 +191,17 @@ export function App() {
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<SessionSummary | null>(null);
   const activeIdentity = useRef<SessionIdentity | null>(null);
-  activeIdentity.current = activeSession;
   const [draftSession, setDraftSession] = useState<SessionSummary | null>(null);
   const [reviewLocation, setLocation] = useState<{ row: string }>();
   const [projection, setProjection] = useState<Projection | null>(null);
-  const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
-  const [subagents, setSubagents] = useState<SubagentStatus | null>(null);
   const [models, setModels] = useState<SessionSnapshot["models"]>(null);
-  const [policy, setPolicy] = useState<PolicyStatus | null>(null);
-  const [contextStatus, setContextStatus] = useState<ContextStatus | null>(null);
-  const [connected, setConnected] = useState(false);
   const [viewRevision, setViewRevision] = useState(0);
   const viewScope = useRef(new RequestScope());
-  const runtimeRequest = useRef(0);
-  const childRequest = useRef(0);
+  const sessionRuntime = useSessionRuntime(activeIdentity, viewScope.current);
+  const { runtime, setRuntime, subagents, clearChildren, contextStatus, applyContext, contextScope,
+    policy, setPolicy, pendingPolicy, setPendingPolicy, policyScope, loadContext, loadRuntime } = sessionRuntime;
   const navigationScope = useRef(new RequestScope());
   const modelScope = useRef(new RequestScope());
-  const policyScope = useRef(new RequestScope());
   const captureOperation = () => {
     const view = viewScope.current.capture();
     const navigation = navigationScope.current.capture();
@@ -232,7 +228,6 @@ export function App() {
   const [commandIndex, setCommandIndex] = useState(0);
   const [pendingModel, setPendingModel] = useState<string | null>(null);
   const [pendingThinking, setPendingThinking] = useState<string | null>(null);
-  const [pendingPolicy, setPendingPolicy] = useState<PolicyStatus["mode"] | null>(null);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
     (localStorage.getItem("qi-agent.sidebar") || localStorage.getItem("dao.sidebar")) === "collapsed");
   const [mobileSidebar, setMobileSidebar] = useState(false);
@@ -384,38 +379,6 @@ export function App() {
     return () => query.removeEventListener("change", apply);
   }, [theme]);
 
-  const loadRuntime = useCallback(async (session: SessionIdentity) => {
-    const { id, workspaceId } = session;
-    // A delayed command continuation for another session must not invalidate
-    // the active session's newer read by advancing its request generation.
-    if (!sameSession(activeIdentity.current, session)) return;
-    const request = ++runtimeRequest.current;
-    const children = ++childRequest.current;
-    const current = viewScope.current.capture();
-    const policyCurrent = policyScope.current.capture();
-    const fallbackPolicy: PolicyStatus = {
-      // Workers that predate policy.status still use agent.edn's shipped
-      // :allow default. Keep their composer truthful while they age out.
-      mode: "allow",
-      modes: [
-        { id: "deny", label: "Read Only" },
-        { id: "ask", label: "Workspace Write" },
-        { id: "allow", label: "Full Access" },
-      ],
-    };
-    const [runtimeStatus, subagentStatus, policyStatus, context] = await Promise.all([
-      api.rpc<RuntimeStatus>(id, "runtime.status", {}, workspaceId),
-      api.rpc<SubagentStatus>(id, "subagent.status", {}, workspaceId),
-      api.rpc<PolicyStatus>(id, "policy.status", {}, workspaceId).catch(() => fallbackPolicy),
-      api.rpc<ContextStatus | null>(id, "context.status", {}, workspaceId).catch(() => null),
-    ]);
-    if (!current() || !sameSession(activeIdentity.current, session) || request !== runtimeRequest.current) return;
-    setRuntime(runtimeStatus);
-    if (context) setContextStatus(current => current || context);
-    if (children === childRequest.current) setSubagents(subagentStatus);
-    if (policyCurrent()) setPolicy(policyStatus);
-  }, []);
-
   const showDraftModels = useCallback((catalog: SessionSnapshot["models"], choice = readModelChoice(), effort: string | null = null) => {
     const preferred = availableChoice(catalog?.providers || [], choice);
     const selected = preferred || catalog?.current;
@@ -443,20 +406,19 @@ export function App() {
     if (staleSnapshot(snapshot, prior)) return;
     if (prior?.sessionId === snapshot.session_id && snapshot.history && prior.history &&
         snapshot.history.generation !== prior.history.generation) {
-      ++childRequest.current;
-      setSubagents(null);
+      clearChildren();
       setLocation(undefined);
       if (activeIdentity.current) void loadRuntime(activeIdentity.current).catch(showError);
     }
     setProjection(current => fromSnapshot(snapshot, switchingWorkspace ? null : current));
     setModels(snapshot.models);
     setPolicy(snapshot.policy || null);
-    setContextStatus(snapshot.context || null);
+    applyContext(snapshot.context || null);
     setPendingModel(snapshot.models?.current?.id || null);
     setPendingThinking(snapshot.models?.current?.["thinking-level"] || null);
     setPendingPolicy(snapshot.policy?.mode || null);
     trust.setStatus(snapshot.trust || null);
-  }, [loadRuntime, showError]);
+  }, [loadRuntime, showError, applyContext, clearChildren]);
 
   const applyOpen = useCallback((session: SessionSummary, snapshot: SessionSnapshot, eventCursor?: string, navigation: NavigationMode = "push") => {
     trust.reset(); stopInFlight.current = false; setStopping(false); setStopRequestPending(false); setStopError(null);
@@ -466,7 +428,7 @@ export function App() {
     viewScope.current.advance();
     setViewRevision((revision) => revision + 1);
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
-    setRuntime(null); setSubagents(null);
+    setRuntime(null); clearChildren();
     // An unedited recovery belongs only to its source conversation.
     if (workspaceId !== session.workspaceId || (!sameSession(activeIdentity.current, session) && restoredText.current !== null)) {
       setComposer("");
@@ -485,7 +447,7 @@ export function App() {
     writeNavigation(session.workspaceId, session.id, navigation);
     const current = viewScope.current.capture();
     void loadRuntime(session).catch((error) => { if (current()) showError(error); });
-  }, [acceptSnapshot, loadRuntime, showError, confirmSession, workspaceId]);
+  }, [acceptSnapshot, loadRuntime, showError, confirmSession, workspaceId, clearChildren]);
 
   const openReview = async (item: ReviewItem) => {
     if (workspaceId !== item.workspaceId) return;
@@ -509,43 +471,10 @@ export function App() {
     finally { if (current()) setBusy(false); }
   };
 
-  useEffect(() => {
-    if (!activeSession) { setConnected(false); return; }
-    setConnected(false);
-    let disposed = false;
-    const view = viewScope.current.capture();
-    const currentSession = () => !disposed && view() && sameSession(activeIdentity.current, activeSession);
-    const close = api.events(activeSession.id, (event: HostEvent) => {
-      if (!currentSession()) return;
-      setProjection((current) => current ? applyHostEvent(current, event) : current);
-      if (event.durable && event.event === "session/name" && typeof event.data?.name === "string") {
-        const name = String(event.data.name);
-        setActiveSession(current => current && sameSession(current, activeSession) ? { ...current, name } : current);
-        confirmSession({ ...activeSession, name });
-      }
-      if (event.durable && event.event === "session/clear") {
-        ++childRequest.current;
-        setSubagents(null);
-        setLocation(undefined);
-      }
-      if (event.event?.startsWith("subagent/")) {
-        const request = ++childRequest.current;
-        void api.rpc<SubagentStatus>(activeSession.id, "subagent.status", {}, activeSession.workspaceId)
-          .then((status) => { if (currentSession() && request === childRequest.current) setSubagents(status); }).catch(() => undefined);
-      }
-      if (event.event === "agent/state" && event.data?.phase === "idle") {
-        void loadRuntime(activeSession).catch(() => undefined);
-      }
-      if (event.durable && ["message", "context/snapshot", "session/compaction", "session/clear"]
-        .includes(event.event || "")) {
-        void api.rpc<ContextStatus>(activeSession.id, "context.status", {}, activeSession.workspaceId)
-          .then((status) => { if (currentSession()) setContextStatus(status); }).catch(() => undefined);
-      }
-    }, (status) => { if (currentSession()) setConnected(status); }, (snapshot) => {
-      if (currentSession() && snapshot.session_id === activeSession.id) acceptSnapshot(snapshot);
-    }, (message) => { if (currentSession()) flashNotice(message, 12_000); }, openingCursor.current, activeSession.workspaceId);
-    return () => { disposed = true; close(); };
-  }, [activeSession?.workspaceId, activeSession?.id, viewRevision, acceptSnapshot, flashNotice, loadRuntime, confirmSession]);
+  const connected = useSessionEvents({ session: activeSession, active: activeIdentity, view: viewScope.current,
+    revision: viewRevision, cursor: openingCursor.current, runtime: sessionRuntime, setProjection, acceptSnapshot,
+    onRename: session => { setActiveSession(session); confirmSession(session); },
+    onClear: () => setLocation(undefined), flashNotice });
 
   useEffect(() => {
     if (conversationView === "trajectory") timeline.current?.scrollTo({ top: 0 });
@@ -565,12 +494,12 @@ export function App() {
     setPendingPreset(defaultPresetId(presets) || "");
     activeIdentity.current = null;
     setPendingOperation(null);
-    setActiveSession(null); setDraftSession(null); setProjection(null); setConnected(false); setSubagents(null); setContextStatus(null);
+    setActiveSession(null); setDraftSession(null); setProjection(null); clearChildren(); applyContext(null);
     setWorkspaceId(targetWorkspace);
     writeNavigation(targetWorkspace, null, navigation);
     setComposer(""); setAttachments([]); setWorkbench(null); setCommandIndex(0); setDetailsOpen(false); setMobileSidebar(false); setConversationView("chat");
     const modelCurrent = modelScope.current.capture();
-    const policyCurrent = policyScope.current.capture();
+    const policyCurrent = policyScope.capture();
     const source = sameWorkspace ? activeSession
       : bootstrap?.catalogs.find(catalog => catalog.workspaceId === targetWorkspace)?.sessions[0];
     if (source) {
@@ -624,6 +553,7 @@ export function App() {
     const { id, workspaceId } = session;
     const current = viewScope.current.capture();
     const prior = latestDraft.current.projection;
+    const contextCurrent = contextScope.capture();
     const snapshot = await api.rpc<SessionSnapshot>(id, "session.snapshot", { limit: 200 }, workspaceId);
     if (!current() || !sameSession(activeIdentity.current, session) || snapshot.session_id !== id) return;
     if (staleSnapshot(snapshot, latestDraft.current.projection)) return;
@@ -646,7 +576,7 @@ export function App() {
       }
       return next;
     });
-    setContextStatus(snapshot.context || null);
+    if (contextCurrent()) applyContext(snapshot.context || null);
     trust.setStatus(snapshot.trust || null);
   };
 
@@ -978,8 +908,7 @@ export function App() {
       const selected = await api.rpc<ModelEntry>(session.id, "model.select", { provider: id }, session.workspaceId);
       if (!current()) return;
       confirmModel(selected);
-      void api.rpc<ContextStatus>(session.id, "context.status", {}, session.workspaceId)
-        .then(status => { if (current()) setContextStatus(status); }).catch(() => undefined);
+      void loadContext(session).catch(() => undefined);
     } catch (error) { if (current()) showError(error); }
     finally { if (current()) setBusy(false); }
   };
@@ -1009,7 +938,7 @@ export function App() {
 
   const selectPolicy = async (mode: PolicyStatus["mode"]) => {
     const viewCurrent = captureOperation();
-    const selectionCurrent = policyScope.current.advance();
+    const selectionCurrent = policyScope.advance();
     const current = () => viewCurrent() && selectionCurrent();
     setPendingPolicy(mode);
     const session = activeSession || draftSession;
