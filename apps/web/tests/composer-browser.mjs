@@ -61,6 +61,60 @@ async function measure(page) {
   });
 }
 
+async function checkRetryRecovery(page, controls, { base, workspaceId, open, settle }) {
+  const input = page.locator('.session-view .composer textarea');
+  const button = name => page.getByRole('button', { name, exact: true });
+  const check = button('核对结果'), retry = button('使用原编号重试');
+  const original = '请核对附件里的内容';
+  controls.dropSubmit = true;
+  controls.operationStatus = 'not_found';
+  await page.goto(base);
+  await input.fill(original);
+  await page.getByLabel('选择附件').setInputFiles({ name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('file') });
+  await button('移除 draft.txt').waitFor();
+  await button('发送消息').click();
+  await check.waitFor();
+  await page.reload();
+  await check.click();
+  await retry.waitFor();
+  assert.equal(controls.submissions.length, 1);
+  assert.equal(controls.submissions[0].workspaceId, workspaceId);
+  controls.rejectSubmit = true;
+  await retry.click();
+  await page.getByText('Fixture rejected before acceptance', { exact: true }).waitFor();
+  await settle(page);
+  assert.deepEqual(controls.submissions[1], controls.submissions[0]);
+  assert.equal(controls.submissions[1].params.message[1].id, 'fixture-upload-1');
+  assert.equal(controls.uploads.length, 1);
+  assert.equal(await check.count(), 0, 'definitive rejection must release the composer lock');
+  assert.equal(await input.inputValue(), original);
+  assert.ok(await button('移除 draft.txt').isEnabled());
+  assert.ok(await button('发送消息').isEnabled());
+  await open(page, 'B');
+  assert.equal(await input.inputValue(), '');
+  assert.equal(await page.locator('.attachment-list').count(), 0);
+  controls.dropSubmit = true;
+  await input.fill('再次丢失');
+  await button('发送消息').click();
+  await check.click();
+  controls.dropSubmit = true;
+  await retry.click();
+  await page.locator('.composer[aria-busy=false]').waitFor();
+  await settle(page);
+  assert.equal(await retry.count(), 0);
+  assert.ok(await check.isVisible());
+  assert.deepEqual(controls.submissions[3], controls.submissions[2]);
+  controls.operationStatus = 'pending';
+  await check.click();
+  await page.getByText('仍在等待执行结果，请稍后再次核对', { exact: true }).waitFor();
+  assert.equal(await input.inputValue(), '');
+  controls.operationStatus = 'failed';
+  await check.click();
+  await check.waitFor({ state: 'hidden' });
+  assert.equal(await input.inputValue(), '再次丢失');
+  assert.equal(controls.submissions.length, 4);
+}
+
 async function checkSidebarProjects(page, controls, { base, workspaceId, sessions }, width) {
   const otherId = 'abcdef1234567890', emptyId = 'aaaabbbbccccdddd';
   controls.workspaces = [
@@ -322,8 +376,9 @@ try {
         localStorage.setItem('qi-agent.transcript-view', 'compact');
         localStorage.setItem('qi-agent.theme', theme || 'dark');
       }, row.theme);
-      if (row.id === 'remember-provider-model' || row.id.startsWith('sidebar-projects-')) {
-        if (row.id === 'remember-provider-model') await checkRememberedModel(page, controls, module);
+      if (row.id === 'composer-retry-recovery' || row.id === 'remember-provider-model' || row.id.startsWith('sidebar-projects-')) {
+        if (row.id === 'composer-retry-recovery') await checkRetryRecovery(page, controls, module);
+        else if (row.id === 'remember-provider-model') await checkRememberedModel(page, controls, module);
         else {
           await checkSidebarProjects(page, controls, module, row.width);
           if (row.width === 1440) await checkDuplicateId(page, controls, module);
@@ -513,8 +568,8 @@ try {
   }
   report.errors.push(...errors);
   assert(!interrupted, 'Run interrupted');
-  assert.equal(report.cases.length, 19);
-  assert(report.cases.every(row => row.status === 'PASS'), 'All 19 scenarios must pass');
+  assert.equal(report.cases.length, 20);
+  assert(report.cases.every(row => row.status === 'PASS'), 'All 20 scenarios must pass');
   assert.deepEqual(report.errors, []);
   report.status = 'PASS';
 } catch (error) { report.status = 'FAIL'; report.error = String(error.stack || error); }

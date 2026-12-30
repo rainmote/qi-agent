@@ -1,5 +1,9 @@
 // Reviewed UI case catalog. IDs and assertion names are part of acceptance.
 export const composerSpecs = [
+  { id: 'composer-retry-recovery', width: 1250, height: 810, assertions: [
+    'reload checks before replay', 'retry preserves command and attachment IDs', 'rejection unlocks and restores the original draft',
+    'other sessions stay empty', 'lost retry remains locked until reconciled',
+  ] },
   { id: 'mcp-import-selection', width: 1250, height: 760, trust: 'allow', mcp: true },
   ...[1440, 390].map(width => ({ id: `sidebar-projects-${width}`, width, height: 844, assertions: [
     'all project groups visible together', 'same-name session opens in its own project',
