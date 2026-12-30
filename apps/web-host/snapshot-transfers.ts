@@ -10,8 +10,12 @@ const TTL_MS = 30_000;
 let hostReserved = 0;
 let hostTransfers = 0;
 
-interface Transfer {
+interface Ownership {
   lastRequest: number;
+  owner?: number;
+}
+
+interface Transfer extends Ownership {
   expectedBytes: number;
   expectedChunks: number;
   chunks: string[];
@@ -22,9 +26,10 @@ interface Transfer {
 
 export class SnapshotTransfers {
   #active = new Map<string, Transfer>();
-  // Only compact reasons survive a rejected transfer, until its response or
-  // the last pending call. Never retain a frame, payload or unbounded key.
-  #errors = new Map<string, string>();
+  // Never evict an in-flight rejection. If the table fills, refuse further
+  // ambiguous starts until the affected request window has drained.
+  #errors = new Map<string, Ownership & { reason: string }>();
+  #blockedThrough = 0;
   #expired = 0;
   #rejected = 0;
 
@@ -36,79 +41,98 @@ export class SnapshotTransfers {
     }
     return { snapshotTransfers: this.#active.size, snapshotBytes: bytes,
       snapshotReservedBytes: reserved, hostSnapshotReservedBytes: hostReserved,
-      snapshotExpired: this.#expired, snapshotRejected: this.#rejected };
+      snapshotExpired: this.#expired, snapshotRejected: this.#rejected,
+      snapshotRejectionsHeld: this.#errors.size, snapshotAdmissionBlocked: this.#blockedThrough !== 0 };
   }
 
-  receive(frame: WorkerMessage, lastRequest: number): void {
+  receive(frame: WorkerMessage, lastRequest: number, owner?: number): void {
     const id = frame.transfer_id;
     if (!id || typeof id !== "string" || id.length > 128 || this.#errors.has(id)) return;
     const transfer = this.#active.get(id);
+    if (!transfer && this.#blockedThrough && (!owner || owner <= this.#blockedThrough)) {
+      if (!owner) this.#blockedThrough = lastRequest;
+      return;
+    }
+    if (transfer && owner !== undefined && transfer.owner !== undefined && transfer.owner !== owner)
+      return this.reject(id, "conflicting request id", transfer);
     if (frame.type === "snapshot.begin") {
-      if (transfer) return this.reject(id, "duplicate begin");
+      const ownership = { lastRequest, owner };
+      if (transfer) return this.reject(id, "duplicate begin", transfer);
       const { bytes, chunks } = frame;
       if (typeof bytes !== "number" || !Number.isSafeInteger(bytes) || bytes < 1 ||
           typeof chunks !== "number" || !Number.isSafeInteger(chunks) || chunks < 1 || chunks > bytes)
-        return this.reject(id, "invalid size or chunk count");
+        return this.reject(id, "invalid size or chunk count", ownership);
       if (bytes > MAX_BYTES || chunks > MAX_CHUNKS)
-        return this.reject(id, "transfer limit exceeded");
+        return this.reject(id, "transfer limit exceeded", ownership);
       if (hostReserved + bytes > HOST_BYTES || hostTransfers >= MAX_TRANSFERS)
-        return this.reject(id, "host capacity exceeded");
+        return this.reject(id, "host capacity exceeded", ownership);
       const timer = setTimeout(() => {
         this.#expired++;
-        this.reject(id, "transfer expired");
+        this.reject(id, "transfer expired", ownership);
       }, TTL_MS);
       timer.unref();
-      this.#active.set(id, { lastRequest, expectedBytes: bytes, expectedChunks: chunks,
+      this.#active.set(id, { ...ownership, expectedBytes: bytes, expectedChunks: chunks,
         chunks: [], bytes: 0, ended: false, timer });
       hostReserved += bytes;
       hostTransfers++;
       return;
     }
-    if (!transfer) return this.reject(id, "missing begin");
-    if (transfer.ended) return this.reject(id, "frame after end");
+    if (!transfer) return this.reject(id, "missing begin", { lastRequest, owner });
+    if (transfer.ended) return this.reject(id, "frame after end", transfer);
     if (frame.type === "snapshot.chunk") {
       // WorkerMessage.data normally describes events. A chunk carries raw text.
       const data: unknown = frame.data;
       if (frame.index !== transfer.chunks.length || frame.index >= transfer.expectedChunks ||
           typeof data !== "string" || !data.length)
-        return this.reject(id, "invalid or out-of-order chunk");
+        return this.reject(id, "invalid or out-of-order chunk", transfer);
       const size = Buffer.byteLength(data);
       if (transfer.bytes + size > transfer.expectedBytes)
-        return this.reject(id, "declared byte limit exceeded");
+        return this.reject(id, "declared byte limit exceeded", transfer);
       transfer.chunks.push(data);
       transfer.bytes += size;
       return;
     }
     if (transfer.chunks.length !== transfer.expectedChunks || transfer.bytes !== transfer.expectedBytes)
-      return this.reject(id, "incomplete transfer");
+      return this.reject(id, "incomplete transfer", transfer);
     transfer.ended = true;
   }
 
-  // Protocol v1 only associates a transfer with a request in the response.
-  // Never discard a concurrent caller's snapshot just because one RPC timed out.
-  prune(oldestRequest?: number): void {
-    for (const [id, transfer] of this.#active) {
-      if (oldestRequest === undefined || transfer.lastRequest < oldestRequest) this.take(id);
-    }
-    if (oldestRequest === undefined) this.#errors.clear();
+  // The default v1 stream only names the request in the response. Untagged
+  // frames can belong only to a snapshot-capable call already pending at begin.
+  prune(pending?: ReadonlySet<number>): void {
+    const oldest = pending?.values().next().value;
+    const expired = ({ owner, lastRequest }: Ownership) => owner !== undefined
+      ? !pending?.has(owner) : oldest === undefined || oldest > lastRequest;
+    for (const [id, transfer] of this.#active) if (expired(transfer)) this.take(id);
+    for (const [id, failure] of this.#errors) if (expired(failure)) this.#errors.delete(id);
+    if (oldest === undefined || oldest > this.#blockedThrough) this.#blockedThrough = 0;
   }
 
-  finish(result: unknown, request?: number): unknown {
+  finish(result: unknown, request?: number, discard = false): unknown {
     if (!result || typeof result !== "object" || Array.isArray(result)) return result;
     const value = result as Record<string, unknown>;
     if (!Object.hasOwn(value, "snapshot_transfer_id")) return result;
     const id = value.snapshot_transfer_id;
+    const ignored = discard || request === undefined;
     if (typeof id !== "string" || !id || id.length > 128) {
-      if (request === undefined) return;
+      if (ignored) return;
       throw new Error("Invalid snapshot transfer id");
     }
-    const transfer = this.take(id);
-    const reason = this.#errors.get(id);
-    this.#errors.delete(id);
-    // Late or failed response: release the payload without joining or parsing it.
-    if (request === undefined) return;
-    if (!transfer?.ended || request > transfer.lastRequest)
-      throw new Error(`Invalid qì agent snapshot: ${reason ?? "missing or incomplete transfer"}`);
+    const transfer = this.#active.get(id);
+    // A foreign, stale or unrelated response must not consume a live owner's
+    // payload or erase a rejection. Only prune retires rejection records.
+    if (request === 0 || (transfer?.owner !== undefined && transfer.owner !== request)
+        || (transfer && request !== undefined && request > transfer.lastRequest)) {
+      if (ignored) return;
+      throw new Error("Invalid qì agent snapshot request id");
+    }
+    this.take(id);
+    if (ignored) return;
+    if (!transfer?.ended) {
+      const reason = this.#errors.get(id)?.reason ?? (this.#blockedThrough
+        ? "rejection capacity exceeded" : "missing or incomplete transfer");
+      throw new Error(`Invalid qì agent snapshot: ${reason}`);
+    }
     let snapshot: unknown;
     try { snapshot = JSON.parse(transfer.chunks.join("")); }
     catch { throw new Error("Invalid qì agent snapshot JSON"); }
@@ -116,11 +140,11 @@ export class SnapshotTransfers {
     return Object.keys(rest).length ? { ...rest, snapshot } : snapshot;
   }
 
-  private reject(id: string, reason: string): void {
+  private reject(id: string, reason: string, { lastRequest, owner }: Ownership): void {
     this.take(id);
     this.#rejected++;
-    if (this.#errors.size >= MAX_TRANSFERS) this.#errors.delete(this.#errors.keys().next().value!);
-    this.#errors.set(id, reason);
+    if (this.#errors.size < MAX_TRANSFERS) this.#errors.set(id, { reason, lastRequest, owner });
+    else this.#blockedThrough = Math.max(this.#blockedThrough, lastRequest);
   }
 
   private take(id: string): Transfer | undefined {

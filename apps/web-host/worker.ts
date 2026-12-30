@@ -10,6 +10,16 @@ import type { EventReplay, HostEvent, WorkerMessage } from "./types.js";
 import { mutation } from "../shared/methods.js";
 import { SnapshotTransfers } from "./snapshot-transfers.js";
 
+// v1 chunks nested snapshots and top-level { session_id, events } results.
+// Keep plugin mutations eligible, but status/list/control replies cannot own a
+// transfer. In particular command.status nests its journal outcome in result.
+function mayTransferSnapshot(method: string, params: Record<string, unknown>): boolean {
+  if (method === "agent.create") return params.include_snapshot !== false;
+  return method === "agent.attach" || method === "session.snapshot" || method === "session.events"
+    || method === "state.snapshot" || method === "state.get"
+    || (mutation(method) && !method.startsWith("daemon.") && method !== "agent.stop" && method !== "session.archive");
+}
+
 interface PendingCall {
   sequence: number;
   abort?: Disposable;
@@ -41,6 +51,7 @@ export class AgentWorker extends EventEmitter {
   #pending = new Map<string, PendingCall>();
   #snapshotTransfers = new SnapshotTransfers();
   #requestSequence = 0;
+  #snapshotRequests = new Set<number>();
   #timedOut = 0;
   #connected: Promise<void> | null = null;
   #ready: Promise<WorkerMessage> | null = null;
@@ -337,7 +348,9 @@ export class AgentWorker extends EventEmitter {
         || method === "agent.stop" || method === "session.archive" ? "daemon" : "agent";
       const abort = signal && addAbortListener(signal, () =>
         cancel(new DOMException("qì agent request cancelled", "AbortError")));
-      this.#pending.set(id, { sequence: ++this.#requestSequence, resolve, reject, timer, scope, commandId, abort });
+      const sequence = mayTransferSnapshot(method, params) ? ++this.#requestSequence : 0;
+      if (sequence) this.#snapshotRequests.add(sequence);
+      this.#pending.set(id, { sequence, resolve, reject, timer, scope, commandId, abort });
       try { this.#socket!.write(frame + "\n"); }
       catch (error) { cancel(error as Error); }
     });
@@ -347,6 +360,7 @@ export class AgentWorker extends EventEmitter {
     const pending = this.#pending.get(id);
     if (pending) {
       this.#pending.delete(id);
+      if (pending.sequence) this.#snapshotRequests.delete(pending.sequence);
       clearTimeout(pending.timer);
       pending.abort?.[Symbol.dispose]();
     }
@@ -354,7 +368,7 @@ export class AgentWorker extends EventEmitter {
   }
 
   private afterRequest(): void {
-    this.#snapshotTransfers.prune(this.#pending.values().next().value?.sequence);
+    this.#snapshotTransfers.prune(this.#snapshotRequests);
     this.scheduleIdleDetach();
     this.closeRetiredConnection();
   }
@@ -442,13 +456,17 @@ export class AgentWorker extends EventEmitter {
       return;
     }
     if (message.type === "snapshot.begin" || message.type === "snapshot.chunk" || message.type === "snapshot.end") {
-      if (this.#pending.size && !this.#closing && !this.#revoked)
-        this.#snapshotTransfers.receive(message, this.#requestSequence);
+      if (!this.#snapshotRequests.size || this.#closing || this.#revoked) return;
+      // Older daemons omit request_id. Never downgrade an unknown or expired
+      // explicit owner to an untagged transfer on this connection.
+      const owner = typeof message.request_id === "string" ? this.#pending.get(message.request_id)?.sequence : undefined;
+      if (message.request_id !== undefined && !owner) return;
+      this.#snapshotTransfers.receive(message, this.#requestSequence, owner);
       return;
     }
     if (message.type === "response" && message.id) {
       const pending = this.takePending(message.id);
-      if (!pending || !message.ok) this.#snapshotTransfers.finish(message.result);
+      if (!pending || !message.ok) this.#snapshotTransfers.finish(message.result, pending?.sequence, true);
       if (!pending) return;
       if (message.ok) {
         try {
@@ -510,7 +528,7 @@ export class AgentWorker extends EventEmitter {
       this.takePending(id);
       pending.reject(commandError(error, pending.commandId));
     }
-    this.#snapshotTransfers.prune(this.#pending.values().next().value?.sequence);
+    this.#snapshotTransfers.prune(this.#snapshotRequests);
     this.#initialSnapshot = null;
     if (!this.#closed) this.#ready = null;
   }
