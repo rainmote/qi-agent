@@ -2,7 +2,17 @@ import { api } from "./api";
 import type { AttachmentRef } from "./ComposerAttachments";
 import { uiText as t } from "./i18n";
 import { availableChoice } from "./model-choice";
-import type { ModelEntry, PolicyStatus, SessionSnapshot, SessionSummary } from "./types";
+import { sameSession, type SessionIdentity } from "./session-directory";
+import type { AgentState, ModelEntry, PolicyStatus, SessionSnapshot, SessionSummary } from "./types";
+
+// Check the same target and delivery intent after the last asynchronous step.
+// A new draft expects an idle worker, even when its first snapshot says otherwise.
+export function canDispatch(target: SessionIdentity, active: SessionIdentity | null,
+  live: { sessionId: string; state: AgentState; interactions: unknown[] } | null, expected?: AgentState) {
+  if (!sameSession(target, active) || live?.sessionId !== target.id || live.interactions.length) return false;
+  const phase = expected?.phase ?? "idle";
+  return live.state.phase === phase && (phase === "idle" || live.state["run-id"] === expected?.["run-id"]);
+}
 
 export function turnRequest(text: string, files: AttachmentRef[], running: boolean, delivery: "auto" | "queue" | "steer") {
   const message = files.length ? [...(text ? [{ type: "text", text }] : []), ...files] : text;

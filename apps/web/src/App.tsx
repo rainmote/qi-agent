@@ -5,7 +5,7 @@ import { ComposerStats } from "./ComposerStats";
 import { uiText as t } from "./i18n";
 import { desktopDirectory } from "./desktop-directory";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { uncertainOperation, api } from "./api";
+import { uncertainOperation, api, isMessageTurn } from "./api";
 import { sameSession, visibleGroups, type SessionIdentity } from "./session-directory";
 import { useSessionNavigation, writeNavigation, type NavigationMode } from "./use-session-navigation";
 import { useCatalogQueue, useWebStartup } from "./use-web-startup";
@@ -27,13 +27,13 @@ import { WorkspaceLinkProvider } from "./WorkspaceLinks";
 import { resendSource } from "./resend";
 import { draftDisabledReason, recoverDraft } from "./draft-recovery";
 import type { DurableEvent } from "./types";
-import { useSessionEvents } from "./use-session-events";
+import { useSessionEvents, useSessionProjection } from "./use-session-events";
 import { useSessionRuntime } from "./use-session-runtime";
 import { useProviderReload } from "./use-provider-reload";
 import { wasReloaded } from "./provider-reload";
-import { fromSnapshot, prependHistory, staleSnapshot, type Projection } from "./projection";
+import { fromSnapshot, prependHistory, staleSnapshot } from "./projection";
 import { Timeline } from "./Timeline";
-import { prepareDraft, turnRequest } from "./session-submission";
+import { canDispatch, prepareDraft, turnRequest } from "./session-submission";
 import { useSubmissionRecovery } from "./use-submission-recovery";
 import { continuableRun } from "./run-continuation";
 import { RunOverview } from "./RunOverview";
@@ -196,7 +196,7 @@ export function App() {
   const activeIdentity = useRef<SessionIdentity | null>(null);
   const [draftSession, setDraftSession] = useState<SessionSummary | null>(null);
   const [reviewLocation, setLocation] = useState<{ row: string }>();
-  const [projection, setProjection] = useState<Projection | null>(null);
+  const { projection, setProjection, live: liveProjection } = useSessionProjection();
   const [models, setModels] = useState<SessionSnapshot["models"]>(null);
   const [viewRevision, setViewRevision] = useState(0);
   const viewScope = useRef(new RequestScope());
@@ -213,7 +213,7 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const continuationInFlight = useRef(false);
   const continuedRuns = useRef(new Set<string>());
-  const { composer, setComposer, attachments, setAttachments, restoredText, pendingOperation,
+  const { composer, setComposer, attachments, setAttachments, selectEditor, submitTurn, pendingOperation,
     setPendingOperation, operationMissing, reconcile, restoreFailure } = useSubmissionRecovery(activeSession || draftSession);
   const [officeCancellationBusy, setOfficeCancellationBusy] = useState(false);
   useEffect(() => { setOfficeCancellationBusy(false); }, [pendingOperation?.commandId]);
@@ -421,7 +421,7 @@ export function App() {
   };
 
   const acceptSnapshot = useCallback((snapshot: SessionSnapshot, switchingWorkspace = false) => {
-    const prior = switchingWorkspace ? null : latestDraft.current.projection;
+    const prior = switchingWorkspace ? null : liveProjection.current;
     if (staleSnapshot(snapshot, prior)) return;
     if (prior?.sessionId === snapshot.session_id && snapshot.history && prior.history &&
         snapshot.history.generation !== prior.history.generation) {
@@ -439,7 +439,8 @@ export function App() {
     trust.setStatus(snapshot.trust || null);
   }, [loadRuntime, showError, applyContext, clearChildren]);
 
-  const applyOpen = useCallback((session: SessionSummary, snapshot: SessionSnapshot, eventCursor?: string, navigation: NavigationMode = "push") => {
+  const applyOpen = useCallback((session: SessionSummary, snapshot: SessionSnapshot, eventCursor?: string,
+    navigation: NavigationMode = "push", fromDraft = false) => {
     trust.reset(); stopInFlight.current = false; setStopping(false); setStopRequestPending(false); setStopError(null);
     setLocation(undefined);
     openingCursor.current = eventCursor;
@@ -448,13 +449,7 @@ export function App() {
     setViewRevision((revision) => revision + 1);
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
     setRuntime(null); clearChildren();
-    // Clear old files before the new view restores its own failed submission.
-    if (!sameSession(activeIdentity.current, session)) setAttachments([]);
-    // An unedited recovery belongs only to its source conversation.
-    if (workspaceId !== session.workspaceId || (!sameSession(activeIdentity.current, session) && restoredText.current !== null)) {
-      setComposer("");
-      restoredText.current = null;
-    }
+    selectEditor(session.workspaceId, session.id, fromDraft);
     activeIdentity.current = session;
     setActiveSession(session);
     setDraftSession(null);
@@ -468,7 +463,7 @@ export function App() {
     writeNavigation(session.workspaceId, session.id, navigation);
     const current = viewScope.current.capture();
     void loadRuntime(session).catch((error) => { if (current()) showError(error); });
-  }, [acceptSnapshot, loadRuntime, showError, confirmSession, workspaceId, clearChildren]);
+  }, [acceptSnapshot, loadRuntime, showError, confirmSession, workspaceId, clearChildren, selectEditor]);
 
   const openReview = async (item: ReviewItem) => {
     if (workspaceId !== item.workspaceId) return;
@@ -480,7 +475,7 @@ export function App() {
       if (opened.session.workspaceId !== item.workspaceId || opened.session.id !== item.sessionId || opened.snapshot.session_id !== item.sessionId)
         throw new Error(t("会话已不可用"));
       const located = await locateReview(item, opened.snapshot, current);
-      if (!current() || staleSnapshot(located.snapshot, latestDraft.current.projection)) throw new Error(t("记录已变化，请刷新后重试。"));
+      if (!current() || staleSnapshot(located.snapshot, liveProjection.current)) throw new Error(t("记录已变化，请刷新后重试。"));
       acceptOpen(opened.session, located.snapshot, opened.eventCursor);
       setWorkbench(null);
       setLocation({ row: located.row });
@@ -518,7 +513,8 @@ export function App() {
     setActiveSession(null); setDraftSession(null); setProjection(null); clearChildren(); applyContext(null);
     setWorkspaceId(targetWorkspace);
     writeNavigation(targetWorkspace, null, navigation);
-    setComposer(""); setAttachments([]); setWorkbench(null); setCommandIndex(0); setDetailsOpen(false); setMobileSidebar(false); setConversationView("chat");
+    selectEditor(targetWorkspace);
+    setWorkbench(null); setCommandIndex(0); setDetailsOpen(false); setMobileSidebar(false); setConversationView("chat");
     const modelCurrent = modelScope.current.capture();
     const policyCurrent = policyScope.capture();
     const source = sameWorkspace ? activeSession
@@ -535,7 +531,7 @@ export function App() {
         if (policyCurrent()) { setPolicy(nextPolicy); setPendingPolicy(nextPolicy.mode); }
       }).catch((error) => { if (current()) showError(error); });
     }
-  }, [bootstrap, workspaceId, models, policy, setPendingPreset, activeSession, showError, showDraftModels]);
+  }, [bootstrap, workspaceId, models, policy, setPendingPreset, activeSession, showError, showDraftModels, selectEditor]);
   const { openSession, acceptOpen, resetSessionView, requestedHash, restoring: restoringRoute, failedWorkspace, openFailure } =
     useSessionNavigation({ directory: bootstrap, scope: navigationScope.current, applyOpen, applyDraft, setBusy, flashNotice });
   useCatalogQueue(bootstrap, requestedHash, workspaceId, refreshCatalog);
@@ -573,11 +569,11 @@ export function App() {
     if (!sameSession(activeIdentity.current, session)) return;
     const { id, workspaceId } = session;
     const current = viewScope.current.capture();
-    const prior = latestDraft.current.projection;
+    const prior = liveProjection.current;
     const contextCurrent = contextScope.capture();
     const snapshot = await api.rpc<SessionSnapshot>(id, "session.snapshot", { limit: 200 }, workspaceId);
     if (!current() || !sameSession(activeIdentity.current, session) || snapshot.session_id !== id) return;
-    if (staleSnapshot(snapshot, latestDraft.current.projection)) return;
+    if (staleSnapshot(snapshot, liveProjection.current)) return;
     setProjection(live => {
       // A review RPC can finish after newer SSE notifications. Preserve just
       // those live facts, never carry revision counters across a fresh open.
@@ -626,8 +622,8 @@ export function App() {
     [activeSession?.workspaceId, activeSession?.id, pendingOperation]);
   const restoreBlocked = busy || uploading || stopping || !!pendingOperation;
   const restoring = useRef(false);
-  const latestDraft = useRef({ composer, attachments, projection, restoreBlocked });
-  useLayoutEffect(() => { latestDraft.current = { composer, attachments, projection, restoreBlocked }; });
+  const latestDraft = useRef({ composer, attachments, restoreBlocked });
+  useLayoutEffect(() => { latestDraft.current = { composer, attachments, restoreBlocked }; });
   const restoreQueued = async (event: DurableEvent) => {
     if (restoring.current || restoreBlocked || !workspaceId || !projection || projection.sessionId !== activeSession?.id
       || draftDisabledReason(projection, event)) return;
@@ -635,7 +631,7 @@ export function App() {
     const eligible = () => {
       const latest = latestDraft.current;
       return current() && !latest.restoreBlocked && latest.composer === composer && latest.attachments === attachments
-        && latest.projection && !draftDisabledReason(latest.projection, event);
+        && liveProjection.current && !draftDisabledReason(liveProjection.current, event);
     };
     restoring.current = true;
     try {
@@ -643,7 +639,6 @@ export function App() {
       if (!eligible() || (composer === draft.text && attachments.length === draft.files.length
         && attachments.every((file, index) => file.id === draft.files[index].id))) return;
       if ((composer || attachments.length) && !window.confirm(t("用未发送的消息和附件替换当前草稿？"))) return;
-      restoredText.current = draft.text;
       setComposer(draft.text);
       setAttachments(draft.files);
       composerInput.current?.focus();
@@ -663,7 +658,7 @@ export function App() {
     if (message.startsWith("/") && selectedAttachments.length) { flashNotice(t("命令不能携带附件，请先发送附件或移除附件。")); return; }
     setBusy(true);
     let session = activeSession || draftSession;
-    let messageSubmitted = false;
+    let commandSubmitted = false;
     try {
       if (session && session.workspaceId !== workspaceId) throw new Error(t("会话已不可用"));
       // Freeze selected source text before journaling a mutation, so retries use identical content.
@@ -687,18 +682,21 @@ export function App() {
         });
         if (!prepared || !current()) return;
         session = prepared.session;
-        acceptOpen(session, prepared.snapshot);
+        acceptOpen(session, prepared.snapshot, undefined, "push", true);
         current = captureOperation();
         setBusy(true);
         // acceptOpen already registered the session. Listing is independent of dispatch.
         void refreshCatalog(workspaceId);
       }
-      if (!current()) return;
-      setComposer(""); setAttachments([]);
-      messageSubmitted = true;
+      const latest = latestDraft.current;
+      if (!current() || stopInFlight.current || latest.composer !== composer || latest.attachments !== selectedAttachments
+        || !canDispatch(session, activeIdentity.current, liveProjection.current, projection?.state)) return;
       if (message.startsWith("/")) {
         const result = await api.rpc<CommandResult>(session.id,
-          "command.execute", { command: message }, session.workspaceId);
+          "command.execute", { command: message }, session.workspaceId, () => {
+            commandSubmitted = true;
+            setComposer("");
+          });
         if (!current()) return;
         if (result.error) throw new Error(result.error);
         if (result.ui === "model-selector" && result.output && typeof result.output === "object") {
@@ -719,15 +717,11 @@ export function App() {
         const trustStatus = await api.rpc<import("./types").ProjectTrust>(session.id, "trust.status", {}, session.workspaceId);
         if (current()) trust.setStatus(trustStatus);
       } else {
-        const { method, params } = turnRequest(expanded, selectedAttachments, running, delivery);
-        await api.rpc(session.id, method, params, session.workspaceId);
+        await submitTurn(session, turnRequest(expanded, selectedAttachments, running, delivery));
         if (current() && delivery === "steer") flashNotice(t("已接收，下一模型请求前生效"));
       }
     } catch (error) { if (current()) {
-      if (!messageSubmitted || !uncertainOperation(error)) {
-        if (messageSubmitted) restoredText.current = composer;
-        setComposer(composer); setAttachments(selectedAttachments);
-      }
+      if (commandSubmitted && !uncertainOperation(error)) setComposer(composer);
       showError(error);
     } }
     finally { if (current()) { setBusy(false); if (session) setPendingOperation(api.pendingOperation(session.id, session.workspaceId)); } }
@@ -745,7 +739,7 @@ export function App() {
     setBusy(true);
     try {
       await recoverDraft(event.data.message, workspaceId);
-      const latest = latestDraft.current.projection;
+      const latest = liveProjection.current;
       const verified = latest && resendSource(latest, event);
       if (!current() || !verified || verified.receipt || latest?.state.phase !== "idle" || latest.interactions.length
         || verified.identity.generation !== source.identity.generation) return;
@@ -769,6 +763,9 @@ export function App() {
     setBusy(true);
     try {
       if (!await trust.check(activeSession, current) || !current()) return;
+      const live = liveProjection.current;
+      if (stopInFlight.current || !canDispatch(activeSession, activeIdentity.current, live)
+        || !live || continuableRun(live) !== runId) return;
       // Existing mutation journal and daemon admission retain request identity.
       // The worker fences this exact failure and does not append this UI label as user input.
       await api.rpc(sessionId, "turn.submit", { message: t("继续生成"), options: { "continuation-of": runId } }, activeSession.workspaceId);
@@ -785,9 +782,16 @@ export function App() {
     if (!pendingOperation || busy) return;
     const operation = pendingOperation;
     const current = captureOperation();
+    const stillAllowed = () => {
+      if (!current()) return false;
+      if (!retry || !isMessageTurn(operation.method)) return true;
+      if (!activeSession || stopInFlight.current || operation.workspaceId !== activeSession.workspaceId
+        || operation.sessionId !== activeSession.id || (operation.method === "turn.submit") !== (projection?.state.phase === "idle")) return false;
+      return canDispatch(activeSession, activeIdentity.current, liveProjection.current, projection?.state);
+    };
     setBusy(true);
     try {
-      const receipt = await reconcile(retry, current);
+      const receipt = await reconcile(retry, stillAllowed);
       if (!current() || !receipt) return;
       flashNotice(receipt.notice, 8_000);
       const confirmedResult = receipt.result;
@@ -1145,6 +1149,7 @@ export function App() {
     resolving={resolving} onResolve={resolveApproval} onStop={() => void stopRun()} stopping={stopping} stopError={stopError}
     error={approvalError?.key === `${activeSession?.workspaceId}:${activeSession?.id}:${projection.interactions[0].id}` ? approvalError.message : null} />;
 
+  const sessionKey = JSON.stringify([workspaceId, activeSession?.id]);
   const composerNode = <div className="composer-shell">
     {workspaceId && <ComposerReferences workspaceId={workspaceId} value={composer} onChange={setComposer}
       suggest={api.referenceSuggestions} disabled={busy || !!pendingOperation} />}
@@ -1189,7 +1194,7 @@ export function App() {
       </div>}
     <div className={`composer ${phase !== "idle" ? "is-active" : ""} ${composer.trim() ? "has-content" : ""} ${projection?.interactions.length ? "has-approval" : ""}`} aria-busy={busy}>
       {!workbench && approvalNode}
-      <ComposerAttachments key={`${workspaceId}:${activeSession?.id || "draft"}`} workspaceId={workspaceId || ""}
+      <ComposerAttachments key={sessionKey} workspaceId={workspaceId || ""}
         inputRef={attachmentInput} items={attachments} onChange={setAttachments} upload={api.uploadAttachment}
         disabled={!workspaceId || busy || !!pendingOperation} onBusyChange={setUploading}>
       <div className="composer-editor"><textarea ref={composerInput} rows={1} value={composer} disabled={!workspaceId || busy} placeholder={workspaceId ? activeSession ? t("发消息或创建任务, / 调用指令, @ 文件或对话") : t("描述你想要构建的内容, / 调用指令, @ 文件或对话") : t("选择一个工作区开始")}
@@ -1253,7 +1258,6 @@ export function App() {
     {stopError && !projection?.interactions.length && <p className="composer-error" role="alert">{stopError} <button type="button" onClick={() => void stopRun()}>{t("重试停止")}</button></p>}
   </div>;
 
-  const sessionKey = JSON.stringify([workspaceId, activeSession?.id]);
   return <WorkspaceLinkProvider value={workspaceId ? { workspaceId, contentUrl: api.workspaceFiles.contentUrl, open: path => {
     setFileRequest({ path, serial: ++fileSerial.current, scope: `${workspaceId}:${activeSession?.id || "draft"}` }); setWorkbench("files");
   } } : null}><div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${detailsOpen ? "details-open" : ""}`}>

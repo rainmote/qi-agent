@@ -19,7 +19,7 @@ export function writeNavigation(workspaceId: string | null, sessionId: string | 
 type Navigation = {
   directory: Directory | null;
   scope: RequestScope;
-  applyOpen: (session: SessionSummary, snapshot: SessionSnapshot, cursor?: string, mode?: NavigationMode) => void;
+  applyOpen: (session: SessionSummary, snapshot: SessionSnapshot, cursor?: string, mode?: NavigationMode, fromDraft?: boolean) => void;
   applyDraft: (workspaceId: string | null, mode: NavigationMode) => void;
   setBusy: (value: boolean) => void;
   flashNotice: (message: string, timeout?: number) => void;

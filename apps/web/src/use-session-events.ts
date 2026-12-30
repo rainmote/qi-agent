@@ -1,10 +1,22 @@
-import { useEffect, useEffectEvent, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { api } from "./api";
 import { applyHostEvent, type Projection } from "./projection";
 import type { RequestScope } from "./request-scope";
 import { sameSession, type SessionIdentity } from "./session-directory";
 import type { HostEvent, SessionSnapshot, SessionSummary } from "./types";
 import type { useSessionRuntime } from "./use-session-runtime";
+
+// An approval can arrive in the gap between an SSE callback and React's next
+// render. Apply each update once and let dispatch inspect that same projection.
+export function useSessionProjection() {
+  const [projection, publish] = useState<Projection | null>(null);
+  const live = useRef<Projection | null>(null);
+  const setProjection = useCallback<Dispatch<SetStateAction<Projection | null>>>(change => {
+    live.current = typeof change === "function" ? change(live.current) : change;
+    publish(live.current);
+  }, []);
+  return { projection, setProjection, live };
+}
 
 type Subscription = {
   session: SessionSummary | null;

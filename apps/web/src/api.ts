@@ -84,7 +84,9 @@ function clearOperation(operation: PendingOperation) {
   const stored = storedOperation(operation.sessionId, workspace);
   if (stored?.sessionId === operation.sessionId && stored.commandId === operation.commandId) {
     sessionStorage.removeItem(storageKey(operation.sessionId, workspace));
+    return true;
   }
+  return false;
 }
 const validId = (id: unknown) => typeof id === "string" && id.trim().length > 0;
 
@@ -108,8 +110,9 @@ function checkReceipt(operation: PendingOperation, result: unknown) {
   }
 }
 
-async function submitOperation<T>(operation: PendingOperation): Promise<T> {
+async function submitOperation<T>(operation: PendingOperation, onJournaled?: (operation: PendingOperation) => void): Promise<T> {
   sessionStorage.setItem(storageKey(operation.sessionId, operation.workspaceId), JSON.stringify(operation));
+  onJournaled?.(operation);
   try {
     const result = await request<T>(`/api/sessions/${encodeURIComponent(operation.sessionId)}/rpc${workspaceQuery(operation.workspaceId)}`, {
       method: "POST", body: JSON.stringify(operation),
@@ -123,10 +126,9 @@ async function submitOperation<T>(operation: PendingOperation): Promise<T> {
     clearOperation(operation);
     return result;
   } catch (error) {
-    if ((error as { definitive?: boolean }).definitive && !uncertainOperation(error)) {
-      clearOperation(operation);
-      throw error;
-    }
+    // A status lookup may have settled this command while its HTTP reply
+    // was delayed. Only the owner can offer a rejected message for recovery.
+    if ((error as { definitive?: boolean }).definitive && !uncertainOperation(error) && clearOperation(operation)) throw error;
     throw unknownOutcome(operation);
   }
 }
@@ -191,7 +193,10 @@ async function operationStatus(id: string, workspaceId?: string): Promise<Operat
   if (!result || !["completed", "failed", "pending", "not_found"].includes(result.status)) throw unknownOutcome(operation);
   if (operation.method === "legacy" && result.status === "not_found") return { status: "pending" };
   if (result.status === "completed") checkReceipt(operation, result.result);
-  if (result.status === "completed" || result.status === "failed") clearOperation(operation);
+  if (result.status === "completed" || result.status === "failed") {
+    const owned = clearOperation(operation);
+    if (!owned && isMessageTurn(operation.method)) throw unknownOutcome(operation);
+  }
   return result;
 }
 
@@ -291,7 +296,8 @@ export const api = {
     if (status.status === "failed") throw new Error(status.error?.message || t("原操作失败"));
     throw unknownOutcome(operation);
   },
-  rpc: <T>(id: string, method: string, params: Record<string, unknown> = {}, workspaceId?: string): Promise<T> => {
+  rpc: <T>(id: string, method: string, params: Record<string, unknown> = {}, workspaceId?: string,
+    onJournaled?: (operation: PendingOperation) => void): Promise<T> => {
     if (!mutation(method)) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc${workspaceQuery(workspaceId)}`, {
       method: "POST", body: JSON.stringify({ method, params }),
     });
@@ -302,7 +308,7 @@ export const api = {
     if (pending) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc${workspaceQuery(workspaceId)}`, {
       method: "POST", body: JSON.stringify(operation),
     });
-    return submitOperation<T>(operation);
+    return submitOperation<T>(operation, onJournaled);
   },
   addWorkspace: (path: string) => request<Workspace>("/api/workspaces", {
     method: "POST",
