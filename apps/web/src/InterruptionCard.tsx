@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { api } from "./api";
+import { useWorkspaceId } from "./WorkspaceLinks";
 import type { HistoryPage } from "./history";
 import type { DurableEvent } from "./types";
 import type { Projection } from "./projection";
@@ -117,11 +118,11 @@ export function interruptionChecks(events: DurableEvent[], session: string, term
 
 // Fetch only the referenced earlier records. Never render a compact boundary
 // fact as the original event, or follow a cursor into another generation.
-export async function loadEvidence(records: DurableEvent[], session: string, generation: number, before: number) {
+export async function loadEvidence(records: DurableEvent[], session: string, generation: number, before: number, workspaceId: string) {
   const originals: DurableEvent[] = [];
   for (const record of records) {
     if (record.seq >= before) { originals.push(record); continue; }
-    const page = await api.rpc<HistoryPage>(session, "session.events", { before: record.seq + 1, generation, limit: 1 });
+    const page = await api.rpc<HistoryPage>(session, "session.events", { before: record.seq + 1, generation, limit: 1 }, workspaceId);
     const original = page.events[0];
     if (page.session_id !== session || page.history.generation !== generation || page.events.length !== 1
       || original.id !== record.id || original.seq !== record.seq || original.type !== record.type)
@@ -132,6 +133,7 @@ export async function loadEvidence(records: DurableEvent[], session: string, gen
 }
 
 function Evidence({ records, session, history }: { records: DurableEvent[]; session: string; history?: Projection["history"] }) {
+  const workspaceId = useWorkspaceId();
   const [open, setOpen] = useState(false);
   const [originals, setOriginals] = useState<DurableEvent[] | null>(null);
   const [failed, setFailed] = useState(false);
@@ -139,14 +141,15 @@ function Evidence({ records, session, history }: { records: DurableEvent[]; sess
   const partial = records.some(record => record.seq < before);
   useEffect(() => {
     if (!open || !partial) return;
+    if (!workspaceId) { setFailed(true); return; }
     let current = true;
     setOriginals(null);
     setFailed(false);
-    void loadEvidence(records, session, generation, before).then(
+    void loadEvidence(records, session, generation, before, workspaceId).then(
       rows => { if (current) setOriginals(rows); },
       () => { if (current) setFailed(true); });
     return () => { current = false; };
-  }, [open, partial, records, session, generation, before]);
+  }, [open, partial, records, session, generation, before, workspaceId]);
   const rows = partial ? originals : records;
   return <details onToggle={e => setOpen(e.currentTarget.open)}>
     <summary>{t("查看原记录")}</summary>

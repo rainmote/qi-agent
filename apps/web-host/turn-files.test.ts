@@ -19,7 +19,7 @@ test("identical command IDs in different sessions have independent snapshots and
   assert.deepEqual(began, [snapshotTurnId("session-a", "same-command"), snapshotTurnId("session-b", "same-command")]);
   a.emit("event", { event: "remote/run-result", data: { request_id: "daemon-a", ok: true } });
   b.emit("event", { event: "remote/run-result", data: { request_id: "daemon-b", ok: true } });
-  tracker.reconcile("session-a", "same-command", { request_id: "daemon-a" });
+  tracker.admit("workspace", "session-a", "same-command", { request_id: "daemon-a" });
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(recorded, ["session-a"]); assert.equal(finished.length, 1);
   tracker.admit("workspace", "session-b", "same-command", { request_id: "daemon-b" });

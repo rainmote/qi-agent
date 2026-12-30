@@ -82,6 +82,48 @@ test("account or token changes while catalog GET is pending cannot publish stale
   } finally { globalThis.fetch = previousFetch; await rm(root, { recursive: true, force: true }); }
 });
 
+test("pending discovery does not block settings or let a late account overwrite the next refresh", async t => {
+  const { root, registry, login } = await setup();
+  let start!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let requests = 0;
+  t.mock.method(globalThis, "fetch", async () => {
+    if (++requests === 1) {
+      start();
+      await gate;
+      return new Response("private diagnostic", { status: 503 });
+    }
+    return Response.json(fixtureModels);
+  });
+  const stale = registry.refreshChatGptModels();
+  await started;
+  const save = registry.upsert({ id: "local", name: "Local", protocol: "openai-completions",
+    baseUrl: "http://127.0.0.1:1234", models: [{ id: "example", name: "Example" }] });
+  await login("fixture-account-b", "fixture-next-token");
+  const fresh = registry.refreshChatGptModels();
+  try {
+    const completed = await Promise.race([Promise.all([save, fresh]),
+      new Promise<null>(resolve => setTimeout(resolve, 1000, null))]);
+    assert.ok(completed, "Unrelated settings and new login must complete before old request is released");
+    assert.equal(completed[1].models.length, 2);
+    release();
+    await stale;
+    const restored = (await registry.list()).find(provider => provider.id === "chatgpt")!;
+    assert.deepEqual(restored, completed[1]);
+    assert.equal(restored.modelCatalogError, undefined);
+    assert.equal(requests, 2);
+    const stored = await readFile(registry.statePath, "utf8");
+    assert.match(stored, /fixture-first/);
+    assert.match(stored, /Local/);
+    assert.doesNotMatch(stored, /fixture-next-token|private diagnostic/);
+  } finally {
+    release();
+    await Promise.allSettled([stale, fresh, save]);
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
 test("empty, malformed, duplicate and hidden-only catalog responses remain failures", async () => {
   for (const value of [null, {}, { models: [] }, { models: [{ visibility: "hide" }] },
     { models: [{ visibility: "list" }] }, { models: [fixtureModels.models[0], fixtureModels.models[0]] }]) {

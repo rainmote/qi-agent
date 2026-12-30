@@ -49,14 +49,6 @@ export class TurnFiles {
     catch (error) { cleanup(); throw error; }
   }
   admit(workspaceId: string, sessionId: string, commandId: string, result: unknown): void { this.active.get(`${workspaceId}:${snapshotTurnId(sessionId, commandId)}`)?.admit(result); }
-  reconcile(sessionId: string, commandId: string, result: unknown): void {
-    const turnId = snapshotTurnId(sessionId, commandId);
-    for (const [key, turn] of this.active) if (key.endsWith(`:${turnId}`)) turn.admit(result);
-  }
-  async rejectReconciled(sessionId: string, commandId: string): Promise<void> {
-    const turnId = snapshotTurnId(sessionId, commandId);
-    await Promise.all([...this.active].filter(([key]) => key.endsWith(`:${turnId}`)).map(([, turn]) => turn.discard()));
-  }
   async reject(workspaceId: string, sessionId: string, commandId: string): Promise<void> { await this.active.get(`${workspaceId}:${snapshotTurnId(sessionId, commandId)}`)?.discard(); }
   async close(): Promise<void> { await Promise.allSettled([...this.active.values()].map(turn => turn.finish(true))); }
 }

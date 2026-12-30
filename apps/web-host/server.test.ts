@@ -810,13 +810,26 @@ test("RPC errors retain uncertain outcomes and the caller's command identity", a
     const error = await response.json() as any;
     assert.equal(response.status,400);
     assert.deepEqual(error.error.data,{status:"uncertain",command_id:"browser-original-id"});
-    fixture.host.sessions.commandStatus = async (id,commandId) => {
-      assert.equal(id,"test");assert.equal(commandId,"browser-original-id");return {status:"pending"};
+    const workspace = fixture.host.workspaces.list()[0].id;
+    const queries: unknown[] = [];
+    fixture.host.sessions.commandStatus = async (...identity) => {
+      queries.push(identity);
+      return { status: "pending" };
     };
-    const queried = await fetch(`${fixture.base}/api/sessions/test/operations/browser-original-id`,{
-      headers:{Authorization:"Bearer stream-test"},
-    });
-    assert.equal((await queried.json() as any).result.status,"pending");
+    for (const query of ["", `?workspace=${workspace}`]) {
+      const queried = await fetch(`${fixture.base}/api/sessions/test/operations/browser-original-id${query}`, {
+        headers: { Authorization: "Bearer stream-test" },
+      });
+      assert.equal((await queried.json() as any).result.status, "pending");
+    }
+    assert.deepEqual(queries, [["test", "browser-original-id", workspace], ["test", "browser-original-id", workspace]]);
+    for (const query of ["?workspace=", `?workspace=${workspace}&workspace=other`]) {
+      const rejected = await fetch(`${fixture.base}/api/sessions/test/operations/browser-original-id${query}`, {
+        headers: { Authorization: "Bearer stream-test" },
+      });
+      assert.equal(rejected.status, 400);
+    }
+    assert.equal(queries.length, 2);
   } finally {await fixture.close();}
 });
 
@@ -836,6 +849,56 @@ test("an opening snapshot cursor avoids SSE snapshots and Last-Event-ID takes pr
       abort.abort();
     }
   } finally {await fixture.close();}
+});
+
+test("local health and bootstrap stay available while startup and manual refresh share a pending catalog", { timeout: 8000 }, async t => {
+  const root = await temporaryRoot(), originalFetch = globalThis.fetch;
+  const authFile = join(root, "auth.json"), stateDirectory = join(root, "state");
+  await writeFile(authFile, JSON.stringify({ auth_mode: "chatgpt", tokens: {
+    access_token: "fixture-token", account_id: "fixture-account" } }), { mode: 0o600 });
+  await writeFile(join(root, "index.html"), "fixture");
+  let start!: () => void, release!: () => void;
+  const started = new Promise<void>(resolve => { start = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let requests = 0, reloads = 0;
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    if (!String(url).startsWith("https://chatgpt.com/")) return originalFetch(url, init);
+    requests++;
+    start();
+    await gate;
+    return Response.json({ models: [{ slug: "fresh", visibility: "list" }] });
+  });
+  const options = { port: 0, workspace: root, staticRoot: root, stateDirectory, codexAuthFile: authFile };
+  const before = performance.now();
+  const opening = startWebHost(options);
+  try {
+    await started;
+    const host = await Promise.race([opening, new Promise<null>(resolve => setTimeout(resolve, 1000, null).unref())]);
+    assert.ok(host, "Host must listen before the model catalog responds");
+    const base = `http://127.0.0.1:${host.port}`, headers = { Authorization: `Bearer ${host.token}` };
+    host.sessions.reloadProviderSettings = async () => {
+      reloads++;
+      return { scope: "open-web-sessions", applied: [], failures: [] };
+    };
+    const refresh = () => fetch(`${base}/api/providers/chatgpt/refresh`, { method: "POST", headers });
+    const pending = [refresh(), refresh()];
+    assert.equal((await fetch(`${base}/health/live`)).status, 200);
+    const ready = await fetch(`${base}/health/ready`);
+    const result = await ready.json() as { checks: Record<string, boolean> };
+    assert.equal(result.checks.staticAssets && result.checks.runtimeConfig && result.checks.workspaces, true);
+    assert.equal(ready.status, result.checks.daemonBinary ? 200 : 503);
+    assert.equal((await fetch(`${base}/api/bootstrap`, { headers })).status, 200);
+    t.diagnostic(`pending catalog: live 200, ready ${ready.status}, bootstrap 200 in ${Math.round(performance.now() - before)} ms`);
+    release();
+    for (const response of await Promise.all(pending)) {
+      assert.equal((await response.json() as any).result.models[0].id, "fresh");
+    }
+    assert.deepEqual({ requests, reloads }, { requests: 1, reloads: 1 });
+  } finally {
+    release();
+    await (await opening).close();
+    await removeTemporaryRoot(root);
+  }
 });
 
 test("subscription refresh persists catalog and reports worker reload and discovery failures independently", async () => {
@@ -858,6 +921,7 @@ test("subscription refresh persists catalog and reports worker reload and discov
   try {
     host = await startWebHost({ port: 0, workspace, codexAuthFile: authFile,
       stateDirectory: join(root, "state"), token: "fixture-auth" });
+    await host.initialCatalog;
     assert.equal(requests, 1, "startup discovers the signed-in account catalog");
     let reloads = 0;
     host.sessions.reloadProviderSettings = async () => { reloads++; return { scope: "open-web-sessions", applied: [],
@@ -874,6 +938,15 @@ test("subscription refresh persists catalog and reports worker reload and discov
     assert.equal(failed.ok, true); assert.match(failed.result.modelCatalogError, /HTTP 503/);
     assert.equal(failed.result.models[0].id, "fixture-model-2"); assert.equal(reloads, 2);
     assert.doesNotMatch(JSON.stringify(failed), /fixture-only-token|fixture-only-account|private diagnostic/);
+    unavailable = false;
+    host.sessions.reloadProviderSettings = async () => {
+      await writeFile(authFile, JSON.stringify({ auth_mode: "chatgpt", tokens: {
+        account_id: "other-account", access_token: "other-token" } }));
+      return { scope: "open-web-sessions", applied: [], failures: [] };
+    };
+    const switched = await (await post()).json() as any;
+    assert.deepEqual(switched.result.models, [], "Login changes during worker reload must hide the old catalog");
+    assert.doesNotMatch(JSON.stringify(switched), /other-token|other-account|fixture-model/);
   } finally { globalThis.fetch = originalFetch; await host?.close(); await removeTemporaryRoot(root); }
 });
 

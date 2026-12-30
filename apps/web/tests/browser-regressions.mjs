@@ -558,6 +558,7 @@ try{
   await page.reload();await page.locator('.tool-batch-row').waitFor();
   assert.equal(await page.evaluate(()=>localStorage.getItem('qi-agent.collapse-timing')),'next-input');
   await page.locator('.session-subagents-trigger').click();await page.locator('.session-subagents .subagent-disclosure summary').first().click();await page.getByText('HARNESS-CHILD-RESULT',{exact:true}).waitFor();
+  controls.snapshotOverride = null; // The harness transcript belongs only to A. Open B with its own snapshot.
   for(const width of [768,390,320]){
    await page.setViewportSize({width,height:844});await settle(page);
    await page.getByRole('button',{name:'打开导航',exact:true}).click();

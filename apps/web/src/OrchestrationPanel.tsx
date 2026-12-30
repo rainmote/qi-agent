@@ -21,8 +21,8 @@ const labels: Record<string, string> = { draft: "草稿", awaiting_approval: "�
 const statusLabel = (status: string) => labels[status] ? t(labels[status]) : status;
 const errorText = (value: unknown) => value instanceof Error ? value.message : t("操作失败，请刷新后核对");
 
-export function OrchestrationPanel({ sessionId, onClose, onError }: {
-  sessionId: string; onClose?: () => void; onError?: (error: unknown) => void;
+export function OrchestrationPanel({ workspaceId, sessionId, onClose, onError }: {
+  workspaceId: string; sessionId: string; onClose?: () => void; onError?: (error: unknown) => void;
 }) {
   const [tab, setTab] = useState<"plan" | "workflow" | "team">("plan");
   const [plan, setPlan] = useState<Plan | null>(null);
@@ -53,10 +53,10 @@ export function OrchestrationPanel({ sessionId, onClose, onError }: {
   const refresh = useCallback(async () => {
     const requestScope = scope.current;
     const values = await Promise.allSettled([
-      api.rpc<{ plan: Plan | null }>(sessionId, "planning.show"),
-      api.rpc<WorkflowState>(sessionId, "workflow.show"),
-      api.rpc<Board>(sessionId, "team.show"),
-      api.rpc<{ messages: Mail[] }>(sessionId, "team.mailbox"),
+      api.rpc<{ plan: Plan | null }>(sessionId, "planning.show", {}, workspaceId),
+      api.rpc<WorkflowState>(sessionId, "workflow.show", {}, workspaceId),
+      api.rpc<Board>(sessionId, "team.show", {}, workspaceId),
+      api.rpc<{ messages: Mail[] }>(sessionId, "team.mailbox", {}, workspaceId),
     ]);
     if (scope.current !== requestScope || currentSession.current !== sessionId) return;
     const [p, w, t, m] = values;
@@ -66,7 +66,7 @@ export function OrchestrationPanel({ sessionId, onClose, onError }: {
     if (m.status === "fulfilled") setMail(m.value.messages);
     const failed = values.find((item) => item.status === "rejected");
     if (failed?.status === "rejected") setError(errorText(failed.reason));
-  }, [sessionId]);
+  }, [workspaceId, sessionId]);
 
   useEffect(() => {
     scope.current += 1;
@@ -91,7 +91,7 @@ export function OrchestrationPanel({ sessionId, onClose, onError }: {
     const requestScope = scope.current;
     setBusy(method); setError(null);
     try {
-      await api.rpc(sessionId, method, params);
+      await api.rpc(sessionId, method, params, workspaceId);
       if (scope.current === requestScope && currentSession.current === sessionId) await refresh();
     } catch (value) {
       if (scope.current === requestScope && currentSession.current === sessionId) {

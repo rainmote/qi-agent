@@ -63,6 +63,11 @@ function writeNavigation(workspaceId: string | null, sessionId: string | null, m
   if (url.href !== window.location.href) window.history[mode === "push" ? "pushState" : "replaceState"](null, "", url);
 }
 
+type SessionIdentity = Pick<SessionSummary, "workspaceId" | "id">;
+function sameSession(a?: SessionIdentity | null, b?: SessionIdentity | null) {
+  return !!a && !!b && a.workspaceId === b.workspaceId && a.id === b.id;
+}
+
 function readNavigation(data: Bootstrap) {
   const route = new URLSearchParams(window.location.hash.slice(1));
   const requestedWorkspace = route.get("workspace");
@@ -70,7 +75,8 @@ function readNavigation(data: Bootstrap) {
   const sessions = data.catalogs.find(catalog => catalog.workspaceId === workspaceId)?.sessions || [];
   const requestedSession = route.get("session");
   const explicit = route.has("workspace") || route.has("session");
-  const session = explicit ? sessions.find(session => session.id === requestedSession) : sessions[0];
+  const session = explicit ? sessions.find(entry => entry.workspaceId === (requestedWorkspace ?? workspaceId)
+    && entry.id === requestedSession) : sessions.find(entry => entry.workspaceId === workspaceId);
   return { workspaceId, session, missing: Boolean((requestedWorkspace && requestedWorkspace !== workspaceId) || (requestedSession && !session)) };
 }
 
@@ -214,8 +220,8 @@ export function App() {
   const [presets, setPresets] = useState<AgentPresetSummary[]>([]);
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<SessionSummary | null>(null);
-  const activeSessionId = useRef<string | null>(null);
-  activeSessionId.current = activeSession?.id || null;
+  const activeIdentity = useRef<SessionIdentity | null>(null);
+  activeIdentity.current = activeSession;
   const [draftSession, setDraftSession] = useState<SessionSummary | null>(null);
   const [reviewLocation, setLocation] = useState<{ row: string }>();
   const [projection, setProjection] = useState<Projection | null>(null);
@@ -361,7 +367,8 @@ export function App() {
   const [search, setSearch] = useState("");
   const [sortBy, setSortBy] = useState<"recent" | "name">("recent");
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
-  const [sessionMenu, setSessionMenu] = useState<string | null>(null);
+  const [sessionMenu, setSessionMenu] = useState<SessionIdentity | null>(null);
+  const [failedCatalog, setFailedCatalog] = useState<string | null>(null);
   const [conversationView, setConversationView] = useState<ConversationView>("chat");
   const [theme, setTheme] = useState<Theme>(() =>
     ((localStorage.getItem("qi-agent.theme") || localStorage.getItem("dao.theme")) as Theme | null)
@@ -374,10 +381,10 @@ export function App() {
   useEffect(() => { setAttachments([]); setUploading(false); setWorkbench(null); }, [workspaceId, activeSession?.id]);
   useEffect(() => {
     let active = true; setPluginSlots([]);
-    if (activeSession) void api.rpc<{ slots: PluginSlot[] }>(activeSession.id, "plugins.ui-slots")
+    if (activeSession) void api.rpc<{ slots: PluginSlot[] }>(activeSession.id, "plugins.ui-slots", {}, activeSession.workspaceId)
       .then(result => { if (active && Array.isArray(result.slots)) setPluginSlots(result.slots); }).catch(() => undefined);
     return () => { active = false; };
-  }, [activeSession?.id, workbench]);
+  }, [workspaceId, activeSession?.id, workbench]);
 
   // Review belongs to the active workspace, independent of the sidebar filter.
   const reviewSessions = bootstrap?.catalogs.find(catalog => catalog.workspaceId === workspaceId)?.sessions;
@@ -386,8 +393,8 @@ export function App() {
     const needle = search.trim().toLocaleLowerCase();
     const catalogs = new Map(bootstrap.catalogs.map(catalog => [catalog.workspaceId, catalog.sessions]));
     return bootstrap.workspaces.map(workspace => {
-      const sessions = (catalogs.get(workspace.id) || []).filter(session =>
-        !needle || `${session.name || ""} ${session.label || ""}`.toLocaleLowerCase().includes(needle));
+      const sessions = (catalogs.get(workspace.id) || []).filter(session => session.workspaceId === workspace.id &&
+        (!needle || `${session.name || ""} ${session.label || ""}`.toLocaleLowerCase().includes(needle)));
       sessions.sort(sortBy === "name"
         ? (a, b) => String(a.name).localeCompare(String(b.name), "zh-CN")
         : (a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
@@ -409,8 +416,9 @@ export function App() {
   }, []);
 
   const showError = useCallback((error: unknown) => {
-    if (uncertainOperation(error) && activeSessionId.current) {
-      setPendingOperation(api.pendingOperation(activeSessionId.current));
+    const session = activeIdentity.current;
+    if (uncertainOperation(error) && session) {
+      setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
       setOperationMissing(false);
     }
     flashNotice(error instanceof Error ? error.message : t("操作失败"), 5_000);
@@ -433,10 +441,11 @@ export function App() {
     return () => query.removeEventListener("change", apply);
   }, [theme]);
 
-  const loadRuntime = useCallback(async (id: string) => {
+  const loadRuntime = useCallback(async (session: SessionIdentity) => {
+    const { id, workspaceId } = session;
     // A delayed command continuation for another session must not invalidate
     // the active session's newer read by advancing its request generation.
-    if (activeSessionId.current !== id) return;
+    if (!sameSession(activeIdentity.current, session)) return;
     const request = ++runtimeRequest.current;
     const children = ++childRequest.current;
     const current = viewScope.current.capture();
@@ -452,12 +461,12 @@ export function App() {
       ],
     };
     const [runtimeStatus, subagentStatus, policyStatus, context] = await Promise.all([
-      api.rpc<RuntimeStatus>(id, "runtime.status"),
-      api.rpc<SubagentStatus>(id, "subagent.status"),
-      api.rpc<PolicyStatus>(id, "policy.status").catch(() => fallbackPolicy),
-      api.rpc<ContextStatus | null>(id, "context.status").catch(() => null),
+      api.rpc<RuntimeStatus>(id, "runtime.status", {}, workspaceId),
+      api.rpc<SubagentStatus>(id, "subagent.status", {}, workspaceId),
+      api.rpc<PolicyStatus>(id, "policy.status", {}, workspaceId).catch(() => fallbackPolicy),
+      api.rpc<ContextStatus | null>(id, "context.status", {}, workspaceId).catch(() => null),
     ]);
-    if (!current() || activeSessionId.current !== id || request !== runtimeRequest.current) return;
+    if (!current() || !sameSession(activeIdentity.current, session) || request !== runtimeRequest.current) return;
     setRuntime(runtimeStatus);
     if (context) setContextStatus(current => current || context);
     if (children === childRequest.current) setSubagents(subagentStatus);
@@ -486,17 +495,17 @@ export function App() {
     rememberModel(selected);
   };
 
-  const acceptSnapshot = useCallback((snapshot: SessionSnapshot) => {
-    if (staleSnapshot(snapshot, latestDraft.current.projection)) return;
-    const prior = latestDraft.current.projection;
+  const acceptSnapshot = useCallback((snapshot: SessionSnapshot, switchingWorkspace = false) => {
+    const prior = switchingWorkspace ? null : latestDraft.current.projection;
+    if (staleSnapshot(snapshot, prior)) return;
     if (prior?.sessionId === snapshot.session_id && snapshot.history && prior.history &&
         snapshot.history.generation !== prior.history.generation) {
       ++childRequest.current;
       setSubagents(null);
       setLocation(undefined);
-      void loadRuntime(snapshot.session_id).catch(showError);
+      if (activeIdentity.current) void loadRuntime(activeIdentity.current).catch(showError);
     }
-    setProjection(current => fromSnapshot(snapshot, current));
+    setProjection(current => fromSnapshot(snapshot, switchingWorkspace ? null : current));
     setModels(snapshot.models);
     setPolicy(snapshot.policy || null);
     setContextStatus(snapshot.context || null);
@@ -509,23 +518,24 @@ export function App() {
   const acceptOpen = useCallback((session: SessionSummary, snapshot: SessionSnapshot, eventCursor?: string, navigation: NavigationMode = "push") => {
     trust.reset(); stopInFlight.current = false; setStopping(false); setStopRequestPending(false); setStopError(null);
     setLocation(undefined);
+    setFailedCatalog(null);
     openingCursor.current = eventCursor;
-    setPendingOperation(api.pendingOperation(session.id));
+    setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
     setOperationMissing(false);
     viewScope.current.advance();
     setViewRevision((revision) => revision + 1);
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
     setRuntime(null); setSubagents(null);
     // An unedited recovery belongs only to its source conversation.
-    if (workspaceId !== session.workspaceId || (activeSessionId.current !== session.id && restoredText.current !== null)) {
+    if (workspaceId !== session.workspaceId || (!sameSession(activeIdentity.current, session) && restoredText.current !== null)) {
       setComposer("");
       restoredText.current = null;
     }
-    activeSessionId.current = session.id;
+    activeIdentity.current = session;
     setActiveSession(session);
     setDraftSession(null);
     setWorkspaceId(session.workspaceId);
-    acceptSnapshot(snapshot);
+    acceptSnapshot(snapshot, workspaceId !== session.workspaceId);
     setMobileSidebar(false);
     setSessionMenu(null);
     setNotice(null);
@@ -544,7 +554,7 @@ export function App() {
     });
     writeNavigation(session.workspaceId, session.id, navigation);
     const current = viewScope.current.capture();
-    void loadRuntime(session.id).catch((error) => { if (current()) showError(error); });
+    void loadRuntime(session).catch((error) => { if (current()) showError(error); });
   }, [acceptSnapshot, loadRuntime, showError, catalogScope, workspaceId]);
 
   const openReview = async (item: ReviewItem) => {
@@ -554,7 +564,7 @@ export function App() {
     try {
       const opened = await api.openSession(item.sessionId, item.workspaceId);
       if (!current()) return;
-      if (opened.session.workspaceId !== item.workspaceId || opened.session.id !== item.sessionId)
+      if (opened.session.workspaceId !== item.workspaceId || opened.session.id !== item.sessionId || opened.snapshot.session_id !== item.sessionId)
         throw new Error(t("会话已不可用"));
       const located = await locateReview(item, opened.snapshot, current);
       if (!current() || staleSnapshot(located.snapshot, latestDraft.current.projection)) throw new Error(t("记录已变化，请刷新后重试。"));
@@ -574,8 +584,9 @@ export function App() {
     trust.reset();
     setBusy(true);
     try {
-      const opened = await api.openSession(session.id);
+      const opened = await api.openSession(session.id, session.workspaceId);
       if (current() && (!initialRouteCurrent || initialRouteCurrent())) {
+        if (!sameSession(opened.session, session) || opened.snapshot.session_id !== session.id) throw new Error(t("会话已不可用"));
         acceptOpen(opened.session, opened.snapshot, opened.eventCursor, navigation);
       }
     } catch (error) { if (current()) showError(error); }
@@ -606,7 +617,7 @@ export function App() {
           const source = data.catalogs.find(catalog => catalog.workspaceId === route.workspaceId)?.sessions[0];
           if (source) {
             const current = captureOperation(), modelCurrent = modelScope.current.capture();
-            void api.rpc<SessionSnapshot["models"]>(source.id, "model.list").then(catalog => {
+            void api.rpc<SessionSnapshot["models"]>(source.id, "model.list", {}, source.workspaceId).then(catalog => {
               if (current() && modelCurrent()) showDraftModels(catalog);
             }).catch(error => { if (current()) showError(error); });
           } else showDraftModels({ current: saved, providers: [saved] });
@@ -621,16 +632,16 @@ export function App() {
     setConnected(false);
     let disposed = false;
     const view = viewScope.current.capture();
-    const currentSession = () => !disposed && view() && activeSessionId.current === activeSession.id;
+    const currentSession = () => !disposed && view() && sameSession(activeIdentity.current, activeSession);
     const close = api.events(activeSession.id, (event: HostEvent) => {
       if (!currentSession()) return;
       setProjection((current) => current ? applyHostEvent(current, event) : current);
       if (event.durable && event.event === "session/name" && typeof event.data?.name === "string") {
         const name = String(event.data.name);
-        setActiveSession((current) => current ? { ...current, name } : current);
-        setBootstrap((current) => current ? { ...current, catalogs: current.catalogs.map((catalog) => ({
+        setActiveSession(current => current && sameSession(current, activeSession) ? { ...current, name } : current);
+        setBootstrap((current) => current ? { ...current, catalogs: current.catalogs.map(catalog => catalog.workspaceId !== activeSession.workspaceId ? catalog : ({
           ...catalog,
-          sessions: catalog.sessions.map((session) => session.id === activeSession.id
+          sessions: catalog.sessions.map(session => sameSession(session, activeSession)
             ? { ...session, name }
             : session),
         })) } : current);
@@ -642,22 +653,22 @@ export function App() {
       }
       if (event.event?.startsWith("subagent/")) {
         const request = ++childRequest.current;
-        void api.rpc<SubagentStatus>(activeSession.id, "subagent.status")
+        void api.rpc<SubagentStatus>(activeSession.id, "subagent.status", {}, activeSession.workspaceId)
           .then((status) => { if (currentSession() && request === childRequest.current) setSubagents(status); }).catch(() => undefined);
       }
       if (event.event === "agent/state" && event.data?.phase === "idle") {
-        void loadRuntime(activeSession.id).catch(() => undefined);
+        void loadRuntime(activeSession).catch(() => undefined);
       }
       if (event.durable && ["message", "context/snapshot", "session/compaction", "session/clear"]
         .includes(event.event || "")) {
-        void api.rpc<ContextStatus>(activeSession.id, "context.status")
+        void api.rpc<ContextStatus>(activeSession.id, "context.status", {}, activeSession.workspaceId)
           .then((status) => { if (currentSession()) setContextStatus(status); }).catch(() => undefined);
       }
     }, (status) => { if (currentSession()) setConnected(status); }, (snapshot) => {
       if (currentSession() && snapshot.session_id === activeSession.id) acceptSnapshot(snapshot);
-    }, (message) => { if (currentSession()) flashNotice(message, 12_000); }, openingCursor.current);
+    }, (message) => { if (currentSession()) flashNotice(message, 12_000); }, openingCursor.current, activeSession.workspaceId);
     return () => { disposed = true; close(); };
-  }, [activeSession?.id, viewRevision, acceptSnapshot, flashNotice, loadRuntime]);
+  }, [activeSession?.workspaceId, activeSession?.id, viewRevision, acceptSnapshot, flashNotice, loadRuntime]);
 
   useEffect(() => {
     if (conversationView === "trajectory") timeline.current?.scrollTo({ top: 0 });
@@ -666,7 +677,14 @@ export function App() {
   const refreshCatalog = useCallback(async (targetWorkspace = workspaceId) => {
     if (!targetWorkspace) return;
     const current = catalogScope(targetWorkspace).advance();
-    const next = await api.listSessions(targetWorkspace);
+    const view = viewScope.current.capture();
+    let next: SessionSummary[];
+    try { next = await api.listSessions(targetWorkspace); }
+    catch {
+      if (current() && view()) setFailedCatalog(targetWorkspace);
+      return;
+    }
+    if (current() && view()) setFailedCatalog(failed => failed === targetWorkspace ? null : failed);
     if (!current()) return;
     setBootstrap((data) => current() && data?.workspaces.some(workspace => workspace.id === targetWorkspace)
       ? { ...data, catalogs: data.catalogs.map((catalog) =>
@@ -678,6 +696,7 @@ export function App() {
     navigationScope.current.advance();
     const current = viewScope.current.advance();
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
+    setFailedCatalog(null);
     const sameWorkspace = targetWorkspace === workspaceId;
     const savedModel = readModelChoice();
     const savedCatalog = savedModel && { current: savedModel, providers: [savedModel] };
@@ -686,7 +705,7 @@ export function App() {
     if (!sameWorkspace) { setRuntime(null); setPolicy(null); }
     setSessionMenu(null);
     setPendingPreset(defaultPresetId(presets) || "standard");
-    activeSessionId.current = null;
+    activeIdentity.current = null;
     setPendingOperation(null); setOperationMissing(false);
     setActiveSession(null); setDraftSession(null); setProjection(null); setConnected(false); setSubagents(null); setContextStatus(null);
     setWorkspaceId(targetWorkspace);
@@ -698,9 +717,9 @@ export function App() {
       : bootstrap?.catalogs.find(catalog => catalog.workspaceId === targetWorkspace)?.sessions[0];
     if (source) {
       void Promise.all([
-        api.rpc<RuntimeStatus>(source.id, "runtime.status"),
-        api.rpc<{ current: ModelEntry | null; providers: ModelEntry[] }>(source.id, "model.list"),
-        api.rpc<PolicyStatus>(source.id, "policy.status"),
+        api.rpc<RuntimeStatus>(source.id, "runtime.status", {}, source.workspaceId),
+        api.rpc<{ current: ModelEntry | null; providers: ModelEntry[] }>(source.id, "model.list", {}, source.workspaceId),
+        api.rpc<PolicyStatus>(source.id, "policy.status", {}, source.workspaceId),
       ]).then(([nextRuntime, nextModels, nextPolicy]) => {
         if (!current()) return;
         setRuntime(nextRuntime);
@@ -752,17 +771,18 @@ export function App() {
     const current = viewScope.current.capture();
     try {
       const page = await api.rpc<import("./history").HistoryPage>(activeSession.id, "session.events",
-        { before: history.before, generation: history.generation, limit: 200 });
+        { before: history.before, generation: history.generation, limit: 200 }, activeSession.workspaceId);
       if (current()) setProjection(value => value && prependHistory(value, page));
     } catch (error) { if (current()) showError(error); }
   };
 
-  const refreshSnapshot = async (id = activeSession?.id) => {
-    if (!id) return;
+  const refreshSnapshot = async (session: SessionIdentity) => {
+    if (!sameSession(activeIdentity.current, session)) return;
+    const { id, workspaceId } = session;
     const current = viewScope.current.capture();
     const prior = latestDraft.current.projection;
-    const snapshot = await api.rpc<SessionSnapshot>(id, "session.snapshot", { limit: 200 });
-    if (!current() || activeSessionId.current !== id) return;
+    const snapshot = await api.rpc<SessionSnapshot>(id, "session.snapshot", { limit: 200 }, workspaceId);
+    if (!current() || !sameSession(activeIdentity.current, session) || snapshot.session_id !== id) return;
     if (staleSnapshot(snapshot, latestDraft.current.projection)) return;
     setProjection(live => {
       // A review RPC can finish after newer SSE notifications. Preserve just
@@ -797,20 +817,20 @@ export function App() {
     const operation = pendingOperation;
     const identity = operation?.params.resend as { generation?: string } | undefined;
     if (!operation || !identity || !origin || identity.generation === origin
-      || operation.sessionId !== projection?.sessionId || activeSession?.id !== operation.sessionId) return;
+      || operation.sessionId !== projection?.sessionId || activeSession?.id !== operation.sessionId || activeSession.workspaceId !== operation.workspaceId) return;
     let current = true;
     // A live clear, reload or reconnect triggers a read only. Until the server
     // proves the old generation ended, the uncertain operation stays locked.
     void api.retireIfCleared(operation).then(result => {
       if (current && result.status === "retired") {
-        setPendingOperation(api.pendingOperation(operation.sessionId));
+        setPendingOperation(api.pendingOperation(operation.sessionId, operation.workspaceId));
         setOperationMissing(false);
       }
     }).catch(() => { /* Offline: retain the manual check and retry the read on reconnect. */ });
     return () => { current = false; };
-  }, [activeSession?.id, projection?.sessionId, pendingOperation, origin, connected]);
-  const retired = useMemo(() => activeSession ? api.retiredResends(activeSession.id) : [],
-    [activeSession?.id, pendingOperation]);
+  }, [activeSession?.workspaceId, activeSession?.id, projection?.sessionId, pendingOperation, origin, connected]);
+  const retired = useMemo(() => activeSession ? api.retiredResends(activeSession.id, activeSession.workspaceId) : [],
+    [activeSession?.workspaceId, activeSession?.id, pendingOperation]);
   const restoreBlocked = busy || uploading || stopping || !!pendingOperation;
   const restoring = useRef(false);
   const latestDraft = useRef({ composer, attachments, projection, restoreBlocked });
@@ -851,13 +871,14 @@ export function App() {
     let session = activeSession || draftSession;
     let messageSubmitted = false;
     try {
+      if (session && session.workspaceId !== workspaceId) throw new Error(t("会话已不可用"));
       // Freeze selected source text before journaling a mutation, so retries use identical content.
       const expanded = /@(file|session):"/.test(message) ? await api.resolveReferences(workspaceId, message) : message;
       if (!current()) return;
       const content = selectedAttachments.length ? [...(expanded ? [{ type: "text", text: expanded }] : []), ...selectedAttachments] : expanded;
       const requestedModel = models?.providers.find(entry => entry.id === pendingModel) || readModelChoice();
       if (!activeSession && session && session.presetId !== pendingPreset) {
-        await api.archiveSession(session.id);
+        await api.archiveSession(session.id, session.workspaceId);
         if (!current()) return;
         session = null;
         setDraftSession(null);
@@ -865,42 +886,45 @@ export function App() {
       if (!session) {
         const created = await api.createSession(workspaceId, undefined, pendingPreset);
         if (!current()) return;
+        if (created.session.workspaceId !== workspaceId || created.snapshot.session_id !== created.session.id) throw new Error(t("会话已不可用"));
         session = created.session;
         setDraftSession(session);
         showDraftModels(created.snapshot.models, requestedModel, pendingThinking);
         setPolicy(created.snapshot.policy || null);
       }
       // Check the worker's effective store/profile, before commands or model work.
-      if (!await trust.check(session.id, current) || !current()) return;
+      if (!await trust.check(session, current) || !current()) return;
       if (!activeSession) {
         // A previous send may have switched the draft worker before a later operation failed.
-        const draftCatalog = await api.rpc<SessionSnapshot["models"]>(session.id, "model.list");
+        const draftCatalog = await api.rpc<SessionSnapshot["models"]>(session.id, "model.list", {}, session.workspaceId);
         if (!current()) return;
         const selected = availableChoice(draftCatalog?.providers || [], requestedModel);
         if (selected && selected.id !== draftCatalog?.current?.id) {
-          await api.rpc(session.id, "model.select", { provider: selected.id });
+          await api.rpc(session.id, "model.select", { provider: selected.id }, session.workspaceId);
           if (!current()) return;
         }
         if (pendingThinking && selected?.["thinking-levels"]?.includes(pendingThinking)
           && pendingThinking !== selected["thinking-level"]) {
-          await api.rpc(session.id, "model.thinking.select", { level: pendingThinking });
+          await api.rpc(session.id, "model.thinking.select", { level: pendingThinking }, session.workspaceId);
           if (!current()) return;
         }
-        if (pendingPolicy) await api.rpc(session.id, "policy.select", { mode: pendingPolicy });
+        if (pendingPolicy) await api.rpc(session.id, "policy.select", { mode: pendingPolicy }, session.workspaceId);
         if (!current()) return;
-        const snapshot = await api.rpc<SessionSnapshot>(session.id, "session.snapshot", { limit: 200 });
+        const snapshot = await api.rpc<SessionSnapshot>(session.id, "session.snapshot", { limit: 200 }, session.workspaceId);
         if (!current()) return;
+        if (snapshot.session_id !== session.id) throw new Error(t("会话已不可用"));
         acceptOpen(session, snapshot);
         current = captureOperation();
         setBusy(true);
-        await refreshCatalog(workspaceId);
+        // acceptOpen already registered the session. Listing is independent of dispatch.
+        void refreshCatalog(workspaceId);
       }
       if (!current()) return;
       setComposer(""); setAttachments([]);
       messageSubmitted = true;
       if (message.startsWith("/")) {
         const result = await api.rpc<CommandResult>(session.id,
-          "command.execute", { command: message });
+          "command.execute", { command: message }, session.workspaceId);
         if (!current()) return;
         if (result.error) throw new Error(result.error);
         if (result.ui === "model-selector" && result.output && typeof result.output === "object") {
@@ -916,27 +940,27 @@ export function App() {
         } else if (result.output != null) {
           flashNotice(commandOutputNotice(result.output));
         }
-        await refreshSnapshot(session.id);
-        if (message.startsWith("/computer")) await loadRuntime(session.id);
-        const trustStatus = await api.rpc<import("./types").ProjectTrust>(session.id, "trust.status");
+        await refreshSnapshot(session);
+        if (message.startsWith("/computer")) await loadRuntime(session);
+        const trustStatus = await api.rpc<import("./types").ProjectTrust>(session.id, "trust.status", {}, session.workspaceId);
         if (current()) trust.setStatus(trustStatus);
       } else if (delivery === "steer") {
-        await api.rpc(session.id, "turn.steer", { message: content });
+        await api.rpc(session.id, "turn.steer", { message: content }, session.workspaceId);
         if (current()) flashNotice(t("已接收，下一模型请求前生效"));
       } else if (running) {
-        await api.rpc(session.id, "turn.follow-up", { message: content });
+        await api.rpc(session.id, "turn.follow-up", { message: content }, session.workspaceId);
       } else {
-        await api.rpc(session.id, "turn.submit", { message: content });
+        await api.rpc(session.id, "turn.submit", { message: content }, session.workspaceId);
       }
     } catch (error) { if (current()) {
       if (!messageSubmitted || !uncertainOperation(error)) { setComposer(message); setAttachments(selectedAttachments); }
       if (uncertainOperation(error) && session) {
-        setPendingOperation(api.pendingOperation(session.id));
+        setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
         setOperationMissing(false);
       }
       showError(error);
     } }
-    finally { if (current()) { setBusy(false); if (session) setPendingOperation(api.pendingOperation(session.id)); } }
+    finally { if (current()) { setBusy(false); if (session) setPendingOperation(api.pendingOperation(session.id, session.workspaceId)); } }
   };
 
   const resendQueued = async (event: DurableEvent) => {
@@ -955,29 +979,29 @@ export function App() {
       const verified = latest && resendSource(latest, event);
       if (!current() || !verified || verified.receipt || latest?.state.phase !== "idle" || latest.interactions.length
         || verified.identity.generation !== source.identity.generation) return;
-      await api.rpc(id, "turn.submit", { message: event.data.message, resend: source.identity });
-      if (current()) await refreshSnapshot(id);
+      await api.rpc(id, "turn.submit", { message: event.data.message, resend: source.identity }, activeSession.workspaceId);
+      if (current()) await refreshSnapshot(activeSession);
     } catch (error) {
       if (current()) showError(error);
     } finally {
       restoring.current = false;
-      if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(id)); }
+      if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(id, activeSession.workspaceId)); }
     }
   };
 
   const continueGeneration = async (runId: string) => {
     if (!activeSession || !projection || continuableRun(projection) !== runId || busy || uploading
       || stopping || pendingOperation || continuationInFlight.current) return;
-    const sessionId = activeSession.id, key = `${sessionId}:${runId}`;
+    const sessionId = activeSession.id, key = `${activeSession.workspaceId}:${sessionId}:${runId}`;
     if (continuedRuns.current.has(key)) return;
     const current = captureOperation();
     continuationInFlight.current = true;
     setBusy(true);
     try {
-      if (!await trust.check(sessionId, current) || !current()) return;
+      if (!await trust.check(activeSession, current) || !current()) return;
       // Existing mutation journal and daemon admission retain request identity.
       // The worker fences this exact failure and does not append this UI label as user input.
-      await api.rpc(sessionId, "turn.submit", { message: t("继续生成"), options: { "continuation-of": runId } });
+      await api.rpc(sessionId, "turn.submit", { message: t("继续生成"), options: { "continuation-of": runId } }, activeSession.workspaceId);
       continuedRuns.current.add(key);
       if (current()) flashNotice(t("已请求继续生成"));
     } catch (error) {
@@ -987,7 +1011,7 @@ export function App() {
       }
     } finally {
       continuationInFlight.current = false;
-      if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(sessionId)); }
+      if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(sessionId, activeSession.workspaceId)); }
     }
   };
 
@@ -999,16 +1023,16 @@ export function App() {
     try {
       let confirmedResult: unknown;
       if (retry) {
-        confirmedResult = await api.retryOperation(operation.sessionId);
+        confirmedResult = await api.retryOperation(operation.sessionId, operation.workspaceId);
         if (!current()) return;
         setPendingOperation(null); setOperationMissing(false);
         flashNotice(t("已核对并完成提交"));
       } else {
-        const result = await api.operationStatus(operation.sessionId);
+        const result = await api.operationStatus(operation.sessionId, operation.workspaceId);
         if (!current()) return;
         setOperationMissing(!operation.params.resend && result.status === "not_found");
         if (result.status === "retired") {
-          setPendingOperation(api.pendingOperation(operation.sessionId));
+          setPendingOperation(api.pendingOperation(operation.sessionId, operation.workspaceId));
           flashNotice(t("旧重送已归档，不会重试。可发送新消息。"));
         } else if (result.status === "completed" || result.status === "failed") {
           setPendingOperation(null);
@@ -1028,13 +1052,13 @@ export function App() {
       }
       if (operation.method === "model.select" && isModelEntry(confirmedResult)) {
         rememberModel(confirmedResult);
-        const catalog = await api.rpc<SessionSnapshot["models"]>(operation.sessionId, "model.list");
+        const catalog = await api.rpc<SessionSnapshot["models"]>(operation.sessionId, "model.list", {}, operation.workspaceId);
         if (!current()) return;
         setModels(catalog);
         setPendingModel(catalog?.current?.id || null);
         setPendingThinking(catalog?.current?.["thinking-level"] || null);
       }
-      await refreshSnapshot(operation.sessionId);
+      if (activeSession) await refreshSnapshot(activeSession);
     } catch (error) { if (current()) showError(error); }
     finally { if (current()) setBusy(false); }
   };
@@ -1043,12 +1067,12 @@ export function App() {
     const current = captureOperation();
     const interaction = projection?.interactions[0];
     if (!interaction || !activeSession || resolving || stopInFlight.current) return;
-    const key = `${activeSession.id}:${interaction.id}`;
+    const key = `${activeSession.workspaceId}:${activeSession.id}:${interaction.id}`;
     if (approvalInFlight.current === key) return;
     approvalInFlight.current = key;
     setResolving(true); setApprovalError(null);
     try {
-      await api.rpc(activeSession.id, "interaction.resolve", { id: interaction.id, decision });
+      await api.rpc(activeSession.id, "interaction.resolve", { id: interaction.id, decision }, activeSession.workspaceId);
       if (!current()) return;
       setProjection((current) => current ? { ...current,
         interactions: current.interactions.filter((entry) => entry.id !== interaction.id) } : current);
@@ -1067,16 +1091,16 @@ export function App() {
     const id = activeSession.id;
     stopInFlight.current = true; setStopping(true); setStopRequestPending(true); setStopError(null);
     try {
-      await api.rpc(id, "turn.abort");
+      await api.rpc(id, "turn.abort", {}, activeSession.workspaceId);
       if (!current()) return;
       setStopRequestPending(false);
       // Keep the active phase until the runtime actually confirms it is idle.
-      await refreshSnapshot(id);
+      await refreshSnapshot(activeSession);
     } catch (error) {
       if (current()) {
         stopInFlight.current = false; setStopping(false); setStopRequestPending(false);
         if (uncertainOperation(error)) {
-          setPendingOperation(api.pendingOperation(id)); setOperationMissing(false);
+          setPendingOperation(api.pendingOperation(id, activeSession.workspaceId)); setOperationMissing(false);
         }
         setStopError(error instanceof Error ? error.message : t("停止失败，请重试。"));
         showError(error);
@@ -1090,8 +1114,8 @@ export function App() {
     const name = window.prompt(t("会话名称"), session.name || "");
     if (!name?.trim()) return;
     try {
-      await api.rpc(session.id, "session.rename", { name: name.trim() });
-      if (current() && session.id === activeSessionId.current) setActiveSession((active) => active ? { ...active, name: name.trim() } : active);
+      await api.rpc(session.id, "session.rename", { name: name.trim() }, session.workspaceId);
+      if (current() && sameSession(session, activeSession)) setActiveSession((active) => active ? { ...active, name: name.trim() } : active);
       await refreshCatalog(session.workspaceId);
     } catch (error) { if (current()) showError(error); }
   };
@@ -1101,7 +1125,8 @@ export function App() {
     if (!session) return;
     setBusy(true);
     try {
-      const forked = await api.forkSession(session.id, t("{0} · 分支", session.name || t("未命名会话")), at);
+      const forked = await api.forkSession(session.id, t("{0} · 分支", session.name || t("未命名会话")), at, session.workspaceId);
+      if (forked.session.workspaceId !== session.workspaceId || forked.snapshot.session_id !== forked.session.id) throw new Error(t("会话已不可用"));
       if (current()) acceptOpen(forked.session, forked.snapshot, forked.eventCursor);
       await refreshCatalog(session.workspaceId);
     } catch (error) { if (current()) showError(error); }
@@ -1112,8 +1137,8 @@ export function App() {
     const current = captureOperation();
     if (!window.confirm(t("归档会话“{0}”？正在运行的任务会停止，会话文件会移到工作区的归档目录。", session.name || t("未命名会话")))) return;
     try {
-      await api.archiveSession(session.id);
-      if (current() && activeSessionId.current === session.id) startNewSession();
+      await api.archiveSession(session.id, session.workspaceId);
+      if (current() && sameSession(session, activeSession)) startNewSession();
       await refreshCatalog(session.workspaceId);
       if (current()) flashNotice(t("会话已归档"));
     } catch (error) { if (current()) showError(error); }
@@ -1134,10 +1159,10 @@ export function App() {
     }
     setBusy(true);
     try {
-      const selected = await api.rpc<ModelEntry>(session.id, "model.select", { provider: id });
+      const selected = await api.rpc<ModelEntry>(session.id, "model.select", { provider: id }, session.workspaceId);
       if (!current()) return;
       confirmModel(selected);
-      void api.rpc<ContextStatus>(session.id, "context.status")
+      void api.rpc<ContextStatus>(session.id, "context.status", {}, session.workspaceId)
         .then(status => { if (current()) setContextStatus(status); }).catch(() => undefined);
     } catch (error) { if (current()) showError(error); }
     finally { if (current()) setBusy(false); }
@@ -1158,7 +1183,7 @@ export function App() {
     } : current);
     try {
       const selected = await api.rpc<ModelEntry>(activeSession.id,
-        "model.thinking.select", { level });
+        "model.thinking.select", { level }, activeSession.workspaceId);
       if (!current()) return;
       setModels((current) => current ? { ...current, current: selected,
         providers: current.providers.map((entry) => entry.id === selected.id ? selected : entry) } : current);
@@ -1171,12 +1196,13 @@ export function App() {
     const selectionCurrent = policyScope.current.advance();
     const current = () => viewCurrent() && selectionCurrent();
     setPendingPolicy(mode);
-    if (!activeSession && !draftSession) {
+    const session = activeSession || draftSession;
+    if (!session) {
       setPolicy((current) => current ? { ...current, mode } : current);
       return;
     }
     try {
-      await api.rpc((activeSession || draftSession)!.id, "policy.select", { mode });
+      await api.rpc(session.id, "policy.select", { mode }, session.workspaceId);
       if (current()) setPolicy((current) => current ? { ...current, mode } : current);
     } catch (error) { if (current()) { setPendingPolicy(null); showError(error); } }
   };
@@ -1203,10 +1229,11 @@ export function App() {
     try {
       const created = await api.createSession(workspace.id, undefined, pendingPreset);
       if (!current()) return;
+      if (created.session.workspaceId !== workspace.id || created.snapshot.session_id !== created.session.id) throw new Error(t("会话已不可用"));
       setDraftSession(created.session);
       showDraftModels(created.snapshot.models); setPolicy(created.snapshot.policy || null);
-      await trust.check(created.session.id, current, "enter");
-      if (current()) setPendingOperation(api.pendingOperation(created.session.id));
+      await trust.check(created.session, current, "enter");
+      if (current()) setPendingOperation(api.pendingOperation(created.session.id, created.session.workspaceId));
     } catch (error) { if (current()) showError(error); }
     finally { if (current()) setBusy(false); }
   };
@@ -1226,7 +1253,7 @@ export function App() {
     // a later send still checks the effective worker state before dispatch.
     if (activeSession && trust.status?.configured && trust.status.decision === "deny" && !trust.status["explicit?"]) {
       const current = captureOperation();
-      void trust.check(activeSession.id, current, "enter").catch(error => { if (current()) showError(error); });
+      void trust.check(activeSession, current, "enter").catch(error => { if (current()) showError(error); });
     }
   }, [activeSession?.id, viewRevision]);
   const manageTrust = async (fromSettings = false) => {
@@ -1234,11 +1261,11 @@ export function App() {
     if (!session || busy) return;
     const current = captureOperation();
     if (fromSettings) setSettingsOpen(false);
-    try { await trust.check(session.id, current, "manage"); }
+    try { await trust.check(session, current, "manage"); }
     catch (error) { if (current()) showError(error); }
     finally {
       if (current()) {
-        setPendingOperation(api.pendingOperation(session.id)); setOperationMissing(false);
+        setPendingOperation(api.pendingOperation(session.id, session.workspaceId)); setOperationMissing(false);
         if (fromSettings) { setSettingsInitialFocus("[data-trust-trigger]"); setSettingsOpen(true); }
       }
     }
@@ -1310,29 +1337,29 @@ export function App() {
   const workbenchRpc = useCallback((method: string, params: Record<string, unknown> = {}) => {
     const sessionId = activeSession?.id, current = viewScope.current.capture();
     if (!sessionId) return Promise.reject(new Error(t("请先开始一个会话")));
-    const operation = api.rpc(sessionId, method, params);
-    if (current()) setPendingOperation(api.pendingOperation(sessionId));
+    const operation = api.rpc(sessionId, method, params, activeSession.workspaceId);
+    if (current()) setPendingOperation(api.pendingOperation(sessionId, activeSession.workspaceId));
     return operation.catch(error => {
-      if (method !== "workspace.runtime-status" && current() && activeSessionId.current === sessionId) showError(error);
+      if (method !== "workspace.runtime-status" && current() && sameSession(activeIdentity.current, activeSession)) showError(error);
       throw error;
-    }).finally(() => { if (current() && activeSessionId.current === sessionId) setPendingOperation(api.pendingOperation(sessionId)); });
-  }, [activeSession?.id, showError]);
+    }).finally(() => { if (current() && sameSession(activeIdentity.current, activeSession)) setPendingOperation(api.pendingOperation(sessionId, activeSession.workspaceId)); });
+  }, [activeSession?.workspaceId, activeSession?.id, showError]);
 
   const sessionControls = {
     rpc: workbenchRpc,
     readOnly: !connected || !policy || policy.mode === "deny" || !!pendingOperation,
-    refresh: () => { if (activeSession) void loadRuntime(activeSession.id).catch(showError); },
+    refresh: () => { if (activeSession) void loadRuntime(activeSession).catch(showError); },
   };
 
   const cancelPendingOffice = async () => {
     const operation = pendingOperation, current = viewScope.current.capture();
     if (officeCancellationBusy || operation?.method !== "workspace.office-preview" || typeof operation.params.request_id !== "string") return;
     setOfficeCancellationBusy(true);
-    const owns = () => current() && activeSessionId.current === operation.sessionId
-      && api.pendingOperation(operation.sessionId)?.commandId === operation.commandId;
+    const owns = () => current() && activeIdentity.current?.id === operation.sessionId && activeIdentity.current.workspaceId === operation.workspaceId
+      && api.pendingOperation(operation.sessionId, operation.workspaceId)?.commandId === operation.commandId;
     window.dispatchEvent(new CustomEvent(officeCancellationEvent, { detail: { request_id: operation.params.request_id } }));
     try {
-      const result = await api.rpc<{ cancelled?: boolean }>(operation.sessionId, "workspace.office-cancel", { request_id: operation.params.request_id });
+      const result = await api.rpc<{ cancelled?: boolean }>(operation.sessionId, "workspace.office-cancel", { request_id: operation.params.request_id }, operation.workspaceId);
       if (owns()) flashNotice(result.cancelled === true
         ? t("取消已登记；保留原操作编号，请继续核对原输出。") : t("取消未登记，请核对原操作结果。"), 8000);
     } catch (error) { if (owns()) showError(error); }
@@ -1375,7 +1402,7 @@ export function App() {
 
   const approvalNode = projection?.interactions[0] && <ApprovalPanel interaction={projection.interactions[0]} count={projection.interactions.length}
     resolving={resolving} onResolve={resolveApproval} onStop={() => void stopRun()} stopping={stopping} stopError={stopError}
-    error={approvalError?.key === `${activeSession?.id}:${projection.interactions[0].id}` ? approvalError.message : null} />;
+    error={approvalError?.key === `${activeSession?.workspaceId}:${activeSession?.id}:${projection.interactions[0].id}` ? approvalError.message : null} />;
 
   const composerNode = <div className="composer-shell">
     {workspaceId && <ComposerReferences workspaceId={workspaceId} value={composer} onChange={setComposer}
@@ -1386,6 +1413,8 @@ export function App() {
         ? t("清空前已接纳，运行 {0}。执行结果需另行核对。", entry.run)
         : t("清空前是否接纳仍未知，请核对外部记录。")}</p>)}
     </details>}
+    {failedCatalog && <div className="provider-reload-notice" role="status">{t("会话列表刷新失败")}
+      <button type="button" onClick={() => void refreshCatalog(failedCatalog)}>{t("刷新列表")}</button></div>}
     {pendingOperation && <div className="provider-reload-notice" role="status">
       <p>{t("上一项操作的结果尚未确认。核对完成前暂停新提交，以免重复执行。")}</p>
       {pendingOperation.method === "subagent.followup" && <p>{t("追问未确认，请核对消息 ID {0}", String(pendingOperation.params.message_id))}</p>}
@@ -1476,6 +1505,7 @@ export function App() {
     {stopError && !projection?.interactions.length && <p className="composer-error" role="alert">{stopError} <button type="button" onClick={() => void stopRun()}>{t("重试停止")}</button></p>}
   </div>;
 
+  const sessionKey = JSON.stringify([workspaceId, activeSession?.id]);
   return <WorkspaceLinkProvider value={workspaceId ? { workspaceId, contentUrl: api.workspaceFiles.contentUrl, open: path => {
     setFileRequest({ path, serial: ++fileSerial.current, scope: `${workspaceId}:${activeSession?.id || "draft"}` }); setWorkbench("files");
   } } : null}><div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${detailsOpen ? "details-open" : ""}`}>
@@ -1535,15 +1565,15 @@ export function App() {
                 <span id={labelId}>{workspace.name}</span><Icon name="plus" />
               </button>
               {hasDraft && <div className="session-row active draft-session-row"><button type="button" className="draft-session-link" aria-current="page" onClick={() => openWorkspaceDraft(workspace.id)}>{t("新会话")}</button></div>}
-              {sessions.map((session) => <div className={`session-row ${session.id === activeSession?.id ? "active" : ""}`} key={session.id}>
-                <button type="button" className="session-link" aria-current={session.id === activeSession?.id ? "page" : undefined}
+              {sessions.map((session) => <div className={`session-row ${sameSession(session, activeSession) ? "active" : ""}`} key={session.id}>
+                <button type="button" className="session-link" aria-current={sameSession(session, activeSession) ? "page" : undefined}
                   title={t("{0} · {1} 条消息", session.name || t("未命名会话"), session.messageCount)} onClick={() => void openSession(session)}>
                   <span className="session-title">{session.name || t("未命名会话")}</span>
                   <span className="session-meta">{sessionAge(session.updatedAt)}</span>
                 </button>
                 <button type="button" className="session-more" aria-label={t("会话操作: {0}", session.name || t("未命名会话"))}
-                  onClick={() => setSessionMenu((current) => current === session.id ? null : session.id)}><Icon name="more" /></button>
-                {sessionMenu === session.id && <div className="session-menu" role="menu">
+                  onClick={() => setSessionMenu((current) => sameSession(current, session) ? null : session)}><Icon name="more" /></button>
+                {sameSession(sessionMenu, session) && <div className="session-menu" role="menu">
                   <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void renameSession(session); }}><Icon name="edit" />{t("重命名")}</button>
                   <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void forkSession(session); }}><Icon name="branch" />{t("创建分支")}</button>
                   <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void archiveSession(session); }}><Icon name="archive" />{t("归档")}</button>
@@ -1594,10 +1624,10 @@ export function App() {
             <button type="button" onClick={() => void renameSession()}>{activeSession.name || t("未命名会话")}</button>
             {activeSession.presetId && <span className="session-preset"><Icon name="bot" />{presets.find((preset) => preset.id === activeSession.presetId)?.name
               || activeSession.presetId}</span>}
-            {!!subagents?.jobs.length && <SubagentMenu key={activeSession.id} jobs={subagents.jobs} {...sessionControls} />}
+            {!!subagents?.jobs.length && <SubagentMenu key={sessionKey} jobs={subagents.jobs} {...sessionControls} />}
           </div>
           <div className="session-header-actions">
-            <SessionActions key={activeSession.id} onRename={() => void renameSession()}
+            <SessionActions key={sessionKey} onRename={() => void renameSession()}
               onFork={() => void forkSession()} onArchive={() => void archiveSession(activeSession)} />
             <div className="view-tabs" role="tablist" aria-label={t("会话视图")}><button type="button" role="tab" aria-selected={conversationView === "chat"}
               onClick={() => setConversationView("chat")}>{t("对话")}</button>{preferences.codeView && <button type="button" role="tab" aria-selected={conversationView === "trajectory"}
@@ -1613,18 +1643,18 @@ export function App() {
           calls={projection?.summary.calls ?? 0} waitingCount={projection?.interactions.length ?? 0}
           context={contextStatus} compact={stepsView === "compact" && conversationView === "chat"} />}
         <div className={`timeline ${conversationView === "trajectory" ? "trajectory-mode" : ""}`} ref={timeline} tabIndex={0} aria-label={t("会话内容")}>
-          {conversationView === "chat" && projection && <Timeline location={reviewLocation} onHistory={loadHistory} key={activeSession.id} projection={projection} scrollRef={timeline} pluginSlots={pluginSlots} view={stepsView} collapseTiming={stepsCollapseTiming} foldedReplies={repliesAfterCollapse}
+          {conversationView === "chat" && projection && <Timeline location={reviewLocation} onHistory={loadHistory} key={sessionKey} projection={projection} scrollRef={timeline} pluginSlots={pluginSlots} view={stepsView} collapseTiming={stepsCollapseTiming} foldedReplies={repliesAfterCollapse}
             onBranch={event => {
               if (!window.confirm(t("从本轮结束处创建新会话？文件仍是当前工作树，分支不会回滚代码。"))) return;
               const generation = projection.history?.generation ?? projection.events.slice().reverse().find(e => e.type === "session/clear")?.seq ?? 0;
               void forkSession(activeSession, { session_id: activeSession.id, generation, seq: event.seq, id: event.id });
             }} branchDisabled={busy || !!pendingOperation}
             onResend={resendQueued} resendDisabled={restoreBlocked || phase !== "idle" || !!projection.interactions.length || trust.status?.decision !== "allow"}
-            onReview={() => void refreshSnapshot(activeSession.id).catch(showError)}
+            onReview={() => void refreshSnapshot(activeSession).catch(showError)}
             onRestore={restoreQueued} restoreDisabled={restoreBlocked}
-            onContinue={continuedRuns.current.has(`${activeSession.id}:${continuableRun(projection)}`) ? undefined : id => void continueGeneration(id)}
+            onContinue={continuedRuns.current.has(`${activeSession.workspaceId}:${activeSession.id}:${continuableRun(projection)}`) ? undefined : id => void continueGeneration(id)}
             continueDisabled={busy || uploading || stopping || !!pendingOperation} />}
-          {conversationView === "trajectory" && <Trajectory onHistory={projection?.history?.more ? loadHistory : undefined} key={activeSession.id} events={projection?.events || []} />}
+          {conversationView === "trajectory" && <Trajectory onHistory={projection?.history?.more ? loadHistory : undefined} key={sessionKey} events={projection?.events || []} />}
         </div>
         <div className="composer-wrap">{composerNode}<ComposerStats partial={projection?.history?.more} summary={projection?.summary || { turns: 0, steps: 0, calls: 0, durationMs: 0 }}
           events={projection?.events || []} context={contextStatus} capacity={selectedModel?.["context-window"]}
@@ -1643,8 +1673,8 @@ export function App() {
       <section aria-label={t("运行摘要")}><p>{runSummary}</p></section>
       <section><h3>{t("会话")}</h3><dl><div><dt>{t("工作区")}</dt><dd>{activeWorkspace?.name}</dd></div><div><dt>{t("连接")}</dt><dd>{connected ? t("实时") : t("重连中")}</dd></div>
         <div><dt>{t("状态")}</dt><dd>{phaseLabel(phase)}</dd></div><div><dt>{t("事件")}</dt><dd>{projection?.events.length || 0}</dd></div></dl></section>
-      {projection && <BackgroundJobs key={activeSession.id} {...sessionControls} session={activeSession.id} projection={projection} connected={connected} />}
-      <section><h3>{t("子代理")}</h3>{subagents?.jobs.length ? <SubagentPanel key={activeSession.id} jobs={subagents.jobs} {...sessionControls} /> : <p>{t("暂无子代理任务")}</p>}</section>
+      {projection && <BackgroundJobs key={sessionKey} {...sessionControls} session={activeSession.id} projection={projection} connected={connected} />}
+      <section><h3>{t("子代理")}</h3>{subagents?.jobs.length ? <SubagentPanel key={sessionKey} jobs={subagents.jobs} {...sessionControls} /> : <p>{t("暂无子代理任务")}</p>}</section>
       <section><h3>{t("能力")}</h3><div className="detail-metrics"><span><strong>{runtime?.tools.length ?? "—"}</strong>{t("工具")}</span>
         <span><strong>{runtime?.plugins.length ?? "—"}</strong>{t("插件")}</span></div></section>
     </aside>}
@@ -1678,25 +1708,25 @@ export function App() {
       }}>
       <span tabIndex={workbenchModal ? 0 : -1} data-focus-boundary="start" className="workbench-focus-boundary"
         onFocus={() => { if (workbenchElement.current) workbenchControls(workbenchElement.current).at(-1)?.focus(); }} />
-      <div className="workbench-content">{workbench === "files" ? <WorkspacePanel key={activeSession?.id || workspaceId} workspaceId={workspaceId} sessionId={activeSession?.id} api={api.workspaceFiles} showChanges={preferences.codeView}
+      <div className="workbench-content">{workbench === "files" ? <WorkspacePanel key={sessionKey} workspaceId={workspaceId} sessionId={activeSession?.id} api={api.workspaceFiles} showChanges={preferences.codeView}
         officeRpc={activeSession?.workspaceId === workspaceId ? workbenchRpc : undefined} readOnly={policy?.mode === "deny"}
         previewRequest={fileRequest?.scope === `${workspaceId}:${activeSession?.id || "draft"}` ? fileRequest : undefined}
         responseDetail={projection?.preferences?.response_detail || ([...projection?.events || []].reverse().find(event => event.type === "session/preferences")?.data.response_detail as "short" | "auto" | "detailed") || "auto"}
         onResponseDetail={async value => {
           const id = activeSession?.id; if (!id) throw new Error(t("请先开始一个会话"));
           const current = captureOperation();
-          await api.rpc(id, "session.preferences.set", { response_detail: value });
-          if (current()) await refreshSnapshot(id);
+          await api.rpc(id, "session.preferences.set", { response_detail: value }, activeSession.workspaceId);
+          if (current()) await refreshSnapshot(activeSession);
         }}
         onClose={() => setWorkbench(null)} onReference={reference => { setComposer(value => `${value}${value ? " " : ""}${reference} `); workbenchReturnFocus.current = composerInput.current; setWorkbench(null); }} />
         : <><header className="workbench-heading"><strong>{workbench === "terminal" ? t("终端") : workbench === "automation" ? t("自动化") : workbench === "plugins" ? t("插件") : t("计划与协作")}</strong>
           <button type="button" onClick={() => setWorkbench(null)} aria-label={t("关闭工作台")}>×</button></header>
-          {activeSession && workbench === "terminal" && <TerminalPanel key={activeSession.id} sessionId={activeSession.id} rpc={workbenchRpc} readOnly={policy?.mode === "deny"} />}
+          {activeSession && workbench === "terminal" && <TerminalPanel key={sessionKey} sessionId={activeSession.id} rpc={workbenchRpc} readOnly={policy?.mode === "deny"} />}
           {activeSession && workbench === "automation" && <AutomationPanel agentId={activeSession.id} readOnly={policy?.mode === "deny"}
             rpc={workbenchRpc} />}
-          {activeSession && workbench === "plugins" && <PluginPanel key={activeSession.id} readOnly={policy?.mode === "deny"}
+          {activeSession && workbench === "plugins" && <PluginPanel key={sessionKey} readOnly={policy?.mode === "deny"}
             rpc={workbenchRpc} />}
-          {activeSession && workbench === "orchestration" && <OrchestrationPanel sessionId={activeSession.id} onError={showError} />}</>}
+          {activeSession && workbench === "orchestration" && <OrchestrationPanel key={sessionKey} workspaceId={activeSession.workspaceId} sessionId={activeSession.id} onError={showError} />}</>}
       </div>
       {approvalNode && <div className="workbench-approval">{approvalNode}</div>}
       <span tabIndex={workbenchModal ? 0 : -1} data-focus-boundary="end" className="workbench-focus-boundary"
@@ -1714,16 +1744,16 @@ export function App() {
         void selectPolicy("allow");
       }} />}
     {settingsOpen && <SettingsDialog workspaces={bootstrap?.workspaces || []} runtime={runtime}
-      onRefreshRuntime={activeSession ? () => loadRuntime(activeSession.id) : undefined}
+      onRefreshRuntime={activeSession ? () => loadRuntime(activeSession) : undefined}
       onComputerCommand={activeSession && !busy && projection?.state.phase === "idle" && !pendingOperation ? async command => {
         const source = activeSession, current = captureOperation();
         setBusy(true);
         try {
-          const result = await api.rpc<{ error?: string }>(source.id, "command.execute", { command: `/computer ${command}` });
+          const result = await api.rpc<{ error?: string }>(source.id, "command.execute", { command: `/computer ${command}` }, source.workspaceId);
           if (result.error) throw new Error(result.error);
-          if (current()) await loadRuntime(source.id);
+          if (current()) await loadRuntime(source);
         } catch (error) { if (current()) showError(error); throw error; }
-        finally { if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(source.id)); } }
+        finally { if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(source.id, source.workspaceId)); } }
       } : undefined}
       initialFocus={settingsInitialFocus}
       trust={trust.status} onManageTrust={(activeSession || draftSession) && !busy ? () => void manageTrust(true) : undefined}
@@ -1741,7 +1771,7 @@ export function App() {
         const modelCurrent = modelScope.current.capture();
         const source = activeSession || draftSession;
         if (!source) return;
-        const next = await api.rpc<{ current: ModelEntry | null; providers: ModelEntry[] }>(source.id, "model.list");
+        const next = await api.rpc<{ current: ModelEntry | null; providers: ModelEntry[] }>(source.id, "model.list", {}, source.workspaceId);
         if (!current() || !modelCurrent()) return;
         setModels(next);
         const selected = next.providers.find(entry => entry.id === pendingModel) || next.current;
