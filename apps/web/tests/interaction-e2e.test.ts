@@ -793,6 +793,22 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
           ["new question 0", "new question 1"]);
       } finally { release(); await second.close(); }
     });
+    // A visible answer or an admission receipt can precede the durable terminal event.
+    const snapshotAtRunEnd = async (sessionId: string, type: "agent/run/end" | "subagent/run/end", runId: unknown) => {
+      assert.ok(typeof runId === "string" && runId);
+      let terminal: { snapshot: SessionSnapshot; end: SessionSnapshot["events"][number] } | undefined;
+      await until(async () => {
+        const snapshot = await rpc<SessionSnapshot>(sessionId, "session.snapshot");
+        assert.equal(snapshot.session_id, sessionId);
+        const end = snapshot.events.find(e => e.type === type && e.data["run-id"] === runId);
+        if (!end) return false;
+        assert.equal(end.data.status, "completed", JSON.stringify(end.data));
+        terminal = { snapshot, end };
+        return true;
+      }, `Missing ${type} for ${sessionId}/${runId}`);
+      assert.ok(terminal);
+      return terminal;
+    };
     let pruned!: { workspace: string; child: string; audit: unknown };
     await scenario("cumulative read pressure preserves original output in the reopened transcript", async () => {
       const folder = join(root, "pruning");
@@ -814,7 +830,10 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       await input.press("Enter");
       await p.getByText("Both files read.", { exact: true }).waitFor();
       const session = await latestSession(folder);
-      const snapshot = await rpc<SessionSnapshot>(session.id, "session.snapshot");
+      const { events } = await rpc<Pick<SessionSnapshot, "events">>(session.id, "session.events");
+      const starts = events.filter(e => e.type === "agent/run/start");
+      assert.equal(starts.length, 1, "Expected one turn in the new pruning session");
+      const { snapshot, end } = await snapshotAtRunEnd(session.id, "agent/run/end", starts[0].data["run-id"]);
       assert.equal(snapshot.events.filter(e => e.type === "context/prune").length, 1);
       assert.equal(snapshot.events.filter(e => e.type === "session/compaction").length, 0);
       assert.equal(snapshot.events.filter(e => e.type === "tool/result").length, 2);
@@ -827,7 +846,6 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       await p.getByText("模型上下文已精简 · 查看工具原文").click();
       await p.getByText(/省略区间/).click();
       await p.locator(".context-snapshot pre").filter({ hasText: "ORIGINAL-a" }).waitFor();
-      const end = snapshot.events.find(e => e.type === "agent/run/end")!;
       const at = { session_id: session.id, generation: 0, seq: end.seq, id: end.id };
       const { summary, worker } = await host!.sessions.fork(session.id, "Read branch", true, at);
       pruned = { workspace: session.workspaceId, child: summary.id,
@@ -870,24 +888,44 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       const child = p.locator(".details-panel .subagent-disclosure").nth(1);
       await child.locator("summary").click();
       await child.locator("textarea").fill("Find evidence");
-      let sent = 0, messageId = "";
+      let sent = 0;
+      let receipt: import("playwright").APIResponse | undefined;
       await p.route("**/rpc*", async route => {
         const body = route.request().postDataJSON();
         if (body.method !== "subagent.followup") return route.fallback();
-        sent++; messageId = body.params.message_id;
-        const response = await route.fetch();
-        assert.equal((await response.json()).result.message_id, messageId);
+        sent++;
+        receipt = await route.fetch();
         await route.abort();
       });
-      await child.getByText("发送追问").click();
-      await p.getByText("核对结果", { exact: true }).waitFor();
+      // The recovery notice appears as soon as the command is journaled, even before route.fetch returns.
+      const [lost] = await Promise.all([
+        p.waitForEvent("requestfailed", request => new URL(request.url()).pathname === submission.path
+          && request.postDataJSON()?.method === "subagent.followup"),
+        child.getByText("发送追问").click(),
+      ]);
+      const { workspaceId, params } = lost.postDataJSON();
+      assert.equal(workspaceId, submission.body.workspaceId);
+      assert.ok(receipt, "The follow-up failed before the simulated response loss");
+      const { ok, result, error } = await receipt.json();
+      assert.equal(ok, true, JSON.stringify(error));
+      assert.equal(result.accepted, true);
+      assert.equal(result.agent_id, params.to);
+      const messageId = params.message_id;
+      assert.equal(result.message_id, messageId);
+      const reconcile = p.locator(".provider-reload-notice").filter({ hasText: messageId })
+        .getByText("核对结果", { exact: true });
+      await reconcile.waitFor();
       await p.reload();
-      await p.getByText("核对结果", { exact: true }).click();
+      await reconcile.click();
       await p.getByText("核对结果", { exact: true }).waitFor({ state: "hidden" });
-      const snapshot = await rpc<SessionSnapshot>(session.id, "session.snapshot");
+      const { snapshot, end } = await snapshotAtRunEnd(session.id, "subagent/run/end", result.run_id);
+      assert.equal(end.data["message-id"], messageId);
       assert.equal(snapshot.events.filter(e => e.type === "agent/message/sent" && e.data.message_id === messageId).length, 1);
       const children = (await rpc<any>(session.id, "subagent.status")).jobs;
-      assert.equal(children.find((job: any) => job["message-id"] === messageId).result.output, "child follow-up completed");
+      const job = children.find((job: any) => job["message-id"] === messageId);
+      assert.ok(job, `Missing child for message ${messageId}`);
+      assert.equal(job["run-id"], result.run_id);
+      assert.equal(job.result.output, "child follow-up completed");
       assert.equal(sent, 1);
     });
     await scenario("live background jobs and pinned Git patches use the trusted session", async () => {
@@ -960,8 +998,19 @@ test("production Web trust, cancellation, recovery and composer E2E", { timeout:
       await p.getByRole("textbox", {name:"搜索公开正文"}).fill("接口决策 E_402");
       await p.getByRole("button", {name:"查找", exact:true}).click();
       await p.locator(".review-result").filter({hasText:"接口决策 E_402"}).click();
-      const hit = p.locator('[data-located][data-row-id="search-12"]');
+      const selector = '[data-located][data-row-id="search-12"]';
+      const hit = p.locator(selector);
       await hit.waitFor();
+      // Virtual rows can mount outside the viewport before the history page is measured.
+      await p.waitForFunction(({ selector, workspace }) => {
+        const route = new URLSearchParams(location.hash.slice(1));
+        if (route.get("workspace") !== workspace || route.get("session") !== "search-e2e") return false;
+        const row = document.querySelector(selector);
+        const viewport = row?.closest(".timeline")?.getBoundingClientRect();
+        if (!row || !viewport) return false;
+        const { top } = row.getBoundingClientRect();
+        return top >= Math.max(0, viewport.top) && top < Math.min(innerHeight, viewport.bottom);
+      }, { selector, workspace: initialWorkspace.id });
       assert.match(await hit.innerText(), /接口决策 E_402/);
       assert.ok(await hit.evaluate(el => el.getBoundingClientRect().top >= 0 && el.getBoundingClientRect().top < innerHeight));
       await rpc("search-e2e", "session.clear");
