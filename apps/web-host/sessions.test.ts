@@ -154,6 +154,8 @@ test("one blocked open or exit cannot block or detach the same session ID in a s
     await manager.reloadProviderSettings();
     assert.deepEqual(reloads.sort(), [value.workspace, other].sort());
     a.value.worker.emit("exit");
+    assert.equal((await manager.reloadProviderSettings(["same"])).failures.length, 1);
+    assert.equal(reloads.length, 2, "an ID-only retry for disconnected A must not be redirected to B");
     assert.equal(await manager.worker("same", b.id), early.worker);
     const next = await manager.worker("same", value.workspaceId, true);
     assert.notEqual(next, a.value.worker);
@@ -189,6 +191,10 @@ test("same-ID archives have independent durable retry targets and never guess a 
     await manager.archive("same", b.id);
     assert.equal(await manager.worker("same", value.workspaceId), a.worker);
     await assert.rejects(manager.archive("same"), /ambiguous/i);
+    await value.registry.remove(b.id);
+    await assert.rejects(manager.archive("same"), /ambiguous/i);
+    assert.deepEqual(archived, [other], "losing B's lease must not redirect its retry to A");
+    await value.registry.add(other);
     await manager.archive("same", value.workspaceId);
     await manager.closeAll();
     manager = create();

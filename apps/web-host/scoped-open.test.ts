@@ -105,7 +105,7 @@ test("a warm scoped index rechecks both directories, rejects duplicates and disc
 });
 
 for (const change of ["unfinished header", "invalidation during scan"]) {
-  test(`a ${change} cannot hide a second matching transcript from the index`, async () => {
+  test(`an ${change} cannot hide a second matching transcript from the index`, async () => {
     const f = await fixture(), sibling = join(f.directory, "other.jsonl");
     try {
       await writeFile(join(f.directory, "one.jsonl"), start("target"));
