@@ -212,17 +212,35 @@ fn stop_checks_the_config_before_mutating() {
 
 #[test]
 fn stop_is_a_single_targeted_mutation_even_if_refused_or_uncertain() {
-    for result in ["stopped", "observer", "uncertain", "disconnected"] {
+    for result in [
+        "stopped",
+        "observer",
+        "uncertain",
+        "disconnected",
+        "subagent_attach_required",
+    ] {
         let (out, requests) = cli(&["stop", "agent-root"], |r| {
             let id = r["request_id"].as_str().unwrap();
             match result {
                 "stopped" => Some(wire::response(id, json!({"stopped":true}))),
                 "disconnected" => None,
+                "uncertain" => Some(wire::error_response(
+                    id,
+                    result,
+                    json!({
+                        "type":"subagent_attach_required", "status":"uncertain"
+                    }),
+                )),
+                // An error message matching the code must never trigger a retry.
+                "subagent_attach_required" => {
+                    Some(wire::error_response(id, result, json!({"type":"observer"})))
+                }
                 _ => Some(wire::error_response(id, result, json!({"status":result}))),
             }
         });
         assert_eq!(methods(&requests), ["daemon.hello", "agent.stop"]);
         assert_eq!(requests[1]["agent_id"], "agent-root");
+        assert_eq!(requests[1]["params"], json!({"claim_if_free":true}));
         assert!(
             requests[1]["command_id"]
                 .as_str()
@@ -236,6 +254,62 @@ fn stop_is_a_single_targeted_mutation_even_if_refused_or_uncertain() {
             );
         } else {
             assert!(String::from_utf8_lossy(&out.stderr).contains(result));
+        }
+    }
+}
+
+#[test]
+fn only_a_typed_child_rejection_allows_attach_then_a_fresh_ordinary_stop() {
+    for outcome in ["controller", "observer", "attach-failed", "stop-failed"] {
+        let mut step = 0;
+        let (out, requests) = cli(&["stop", "agent-child"], |r| {
+            let id = r["request_id"].as_str().unwrap();
+            step += 1;
+            Some(match step {
+                1 => wire::error_response(
+                    id,
+                    "attach first",
+                    json!({"type":"subagent_attach_required"}),
+                ),
+                2 if outcome == "attach-failed" => {
+                    wire::error_response(id, "unavailable", Value::Null)
+                }
+                2 => wire::response(
+                    id,
+                    json!({
+                        "controller":outcome != "observer",
+                        "agent":{"agent_id":"agent-child","is_child":true},
+                        "snapshot":{}
+                    }),
+                ),
+                3 if outcome == "stop-failed" => wire::error_response(
+                    id,
+                    "still rejected",
+                    json!({"type":"subagent_attach_required"}),
+                ),
+                3 => wire::response(id, json!({"stopped":true})),
+                _ => panic!("unexpected retry {r}"),
+            })
+        });
+        assert_eq!(out.status.success(), outcome == "controller");
+        assert_eq!(requests[1]["params"], json!({"claim_if_free":true}));
+        for r in &requests[1..] {
+            assert_eq!(r["agent_id"], "agent-child");
+            assert_eq!(r["client_id"], requests[0]["client_id"]);
+        }
+        if matches!(outcome, "observer" | "attach-failed") {
+            assert_eq!(
+                methods(&requests),
+                ["daemon.hello", "agent.stop", "agent.attach"]
+            );
+        } else {
+            assert_eq!(
+                methods(&requests),
+                ["daemon.hello", "agent.stop", "agent.attach", "agent.stop"]
+            );
+            assert_eq!(requests[3]["params"], json!({}));
+            assert!(requests[3]["command_id"].is_string());
+            assert_ne!(requests[1]["command_id"], requests[3]["command_id"]);
         }
     }
 }

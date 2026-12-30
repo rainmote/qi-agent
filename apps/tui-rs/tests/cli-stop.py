@@ -50,8 +50,9 @@ def check(cli, daemon, root, scenario):
         "QI_AGENT_STATE_DIR": str(root / "s"),
         "QI_AGENT_IDLE_EVICTION_MINUTES": "0.001",
     }
+    profile = "daemon-subagent-mock.edn" if scenario == "child" else "tui-mock.edn"
     command = [daemon, "daemon", "serve", "--repository-root", REPO,
-               "--config", REPO / "examples/tui-mock.edn"]
+               "--config", REPO / "examples" / profile]
     endpoint = root / "r/daemon.sock"
     database = root / "s/supervisor.sqlite"
     with subprocess.Popen(command, env=env, cwd=root) as server, socket.socket(socket.AF_UNIX) as channel:
@@ -60,10 +61,14 @@ def check(cli, daemon, root, scenario):
             channel.settimeout(30)
             channel.connect(str(endpoint))
             with channel.makefile("rb") as stream, closing(sqlite3.connect(database)) as db:
-                def rpc(method, **params):
+                def stop_cli(target):
+                    return subprocess.run([cli, "stop", target], cwd=root, env=env,
+                                          capture_output=True, text=True, timeout=40)
+
+                def rpc(method, agent_id=None, **params):
                     key = str(uuid.uuid4())
                     request = dict(version=1, type="command", client_id="fixture",
-                                   command_id=key, request_id=key, method=method, params=params)
+                                   command_id=key, request_id=key, agent_id=agent_id, method=method, params=params)
                     channel.sendall((json.dumps(request) + "\n").encode())
                     for line in stream:
                         message = json.loads(line)
@@ -75,6 +80,30 @@ def check(cli, daemon, root, scenario):
 
                 agent = rpc("agent.create", workspace=str(root))["agent"]
                 agent_id = agent["agent_id"]
+                if scenario == "child":
+                    rpc("agent.attach", agent_id)
+                    rpc("turn.submit", agent_id, message="spawn the child")
+
+                    def completed_children():
+                        return [a for a in rpc("agent.list")
+                                if a.get("is_child") and a["status"] == "completed"]
+
+                    wait_until(completed_children)
+                    child_id = completed_children()[0]["agent_id"]
+                    assert stop_cli(child_id).returncode != 0
+                    assert completed_children()
+                    rpc("agent.detach", agent_id)
+                    result = stop_cli(child_id)
+                    assert result.returncode == 0, result.stderr
+                    assert json.loads(result.stdout)["agent_id"] == child_id
+                    status = rpc("daemon.status")
+                    agents = {a["agent_id"]: a for a in status["agents"]}
+                    assert agents[child_id]["status"] == "stopped"
+                    assert agents[agent_id]["residency"] == "resident"
+                    assert rpc("agent.attach", agent_id)["controller"]
+                    print("child stop rejected while owned, then stopped only child", flush=True)
+                    return
+
                 descriptor = root / "s/workers" / (agent["worker_id"] + ".json")
                 if scenario in ("idle", "missing-config"):
                     time.sleep(0.2)
@@ -99,8 +128,7 @@ def check(cli, daemon, root, scenario):
                 db.commit()
                 original_starts = starts.read_text().splitlines()
                 assert original_starts
-                stop = subprocess.run([cli, "stop", agent_id], cwd=root, env=env,
-                                      capture_output=True, text=True, timeout=40)
+                stop = stop_cli(agent_id)
                 after = json.loads(descriptor.read_text())
                 launches = len(starts.read_text().splitlines()) - len(original_starts)
                 status, controller = db.execute(
@@ -133,6 +161,6 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("test assertions must be enabled")
     cli_path, daemon_path = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
-    for case in ("idle", "crashed", "missing-config", "observer"):
+    for case in ("idle", "crashed", "missing-config", "observer", "child"):
         with tempfile.TemporaryDirectory(prefix="qi-stop-", dir="/tmp") as directory:
             check(cli_path, daemon_path, Path(directory).resolve(), case)
