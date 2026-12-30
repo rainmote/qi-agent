@@ -5,6 +5,7 @@ controller-checked direct root stops. Uses only isolated local mock workers.
 """
 
 from contextlib import closing
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -61,9 +62,22 @@ def check(cli, daemon, root, scenario):
             channel.settimeout(30)
             channel.connect(str(endpoint))
             with channel.makefile("rb") as stream, closing(sqlite3.connect(database)) as db:
-                def stop_cli(target):
-                    return subprocess.run([cli, "stop", target], cwd=root, env=env,
-                                          capture_output=True, text=True, timeout=40)
+                def stop_cli(target, *, child_attached=False):
+                    last = db.execute("SELECT coalesce(max(rowid), 0) FROM commands").fetchone()[0]
+                    result = subprocess.run([cli, "stop", target], cwd=root, env=env,
+                                            capture_output=True, text=True, timeout=40)
+                    # Verify the real daemon received a targeted claim, even on rejection.
+                    stops = db.execute(
+                        "SELECT agent_id,command_id,params_json FROM commands "
+                        "WHERE rowid > ? AND method='agent.stop' ORDER BY rowid", (last,)
+                    ).fetchall()
+                    assert len(stops) == (2 if child_attached else 1), stops
+                    assert all(agent == target and key for agent, key, _ in stops), stops
+                    claim = json.loads(stops[0][2])
+                    assert set(claim) == {"claim_if_free"} and claim["claim_if_free"] is True, claim
+                    if child_attached:
+                        assert stops[1][1] != stops[0][1] and json.loads(stops[1][2]) == {}, stops
+                    return result
 
                 def rpc(method, agent_id=None, **params):
                     key = str(uuid.uuid4())
@@ -93,7 +107,7 @@ def check(cli, daemon, root, scenario):
                     assert stop_cli(child_id).returncode != 0
                     assert completed_children()
                     rpc("agent.detach", agent_id)
-                    result = stop_cli(child_id)
+                    result = stop_cli(child_id, child_attached=True)
                     assert result.returncode == 0, result.stderr
                     assert json.loads(result.stdout)["agent_id"] == child_id
                     status = rpc("daemon.status")
@@ -110,7 +124,11 @@ def check(cli, daemon, root, scenario):
                     sweep = rpc("daemon.update")["idle_sweep"]
                     assert any(entry.get("evicted") for entry in sweep), sweep
                 before = json.loads(descriptor.read_text())
-                if scenario == "missing-config":
+                if scenario == "live":
+                    assert rpc("daemon.doctor")["workers"][0]["alive"]
+                    assert db.execute("SELECT controller_client_id FROM agents WHERE agent_id=?",
+                                      (agent_id,)).fetchone() == (None,)
+                elif scenario == "missing-config":
                     descriptor.write_text(json.dumps(dict(before, config_path=str(root / "absent.edn"))))
                 elif scenario == "crashed":
                     pid = before["pid"]
@@ -146,6 +164,8 @@ def check(cli, daemon, root, scenario):
                     assert stop.returncode == 0, stop.stderr
                     assert status == "stopped" and controller is None and leases == 0
                     assert rpc("daemon.status")["worker_count"] == 0
+                    with open(before["session_path"] + ".writer.lock", "r+b") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         finally:
             if server.poll() is None:
                 try:
@@ -161,6 +181,6 @@ if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("test assertions must be enabled")
     cli_path, daemon_path = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
-    for case in ("idle", "crashed", "missing-config", "observer", "child"):
+    for case in ("live", "idle", "crashed", "missing-config", "observer", "child"):
         with tempfile.TemporaryDirectory(prefix="qi-stop-", dir="/tmp") as directory:
             check(cli_path, daemon_path, Path(directory).resolve(), case)
