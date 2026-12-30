@@ -83,4 +83,10 @@ runner 开始执行后先写 `runner.txt`，记录源码、run、attempt 和 UTC
 
 仓库分支保护应将 `UI Gate` 设为必需检查。工作流和发布检查代码不能自动配置远端分支保护；本变更不修改 GitHub 规则。验收器、维护规则及发布链改动须单独审查，候选不得借新规则激活、合入或发布自身。
 
-Linux CI 的八组生产浏览器回归与 `test:web-e2e:built` 复用同一次普通 Web 生产构建，后者还复用 `test:web` 构建的锁定版 daemon。维护容器的 `daemon-web-e2e` 和本地仍使用 `npm run test:web-e2e` 自行构建。两个入口都串行运行 `interaction-e2e.test.ts` 的 21 个子场景和 `review-e2e.test.ts` 的 original、ordered display、bilingual consent 三项。TAP 报告器对必需项缺失、重复、失败、跳过或待办返回非零。审阅测试使用临时合同、双工作区会话、真实 daemon、离线 worker、Chromium 与回环 GitHub 模拟服务，移除授权文件后验证页面自行清除评论。真实平台需另行授权。
+Linux CI 的八组生产浏览器回归与 `test:web-e2e:built` 复用同一次普通 Web 生产构建，后者还复用 `test:web` 构建的锁定版 daemon。维护容器的 `daemon-web-e2e` 和本地仍使用 `npm run test:web-e2e` 自行构建。共用入口显式绑定 `apps/tui-rs/target/debug/qi-agent`，防止已有 release 或外部 `QI_AGENT_BIN` 改变验证对象。Clippy 和构建均要求 `--locked`。
+
+### 组合验收
+
+CI 候选依赖 Host 提供的 `apps/web/tests/workspace-twins-e2e.test.ts`，须与 Host 和 App 候选在同一个干净组合提交上验证。缺文件应直接失败。先记录各候选 SHA、组合 SHA 与 tree，运行 `npm run test:ui`、生产构建与 `npm run test:web-browser:ci`、`npm run test:web-e2e`，再按 CI 单引擎入口核对回执。维护镜像另须对同一组合源码运行 `daemon-web-e2e`。单支或其他提交的通过记录不能替代组合验收。
+
+生产 E2E 串行执行 `interaction-e2e.test.ts` 父项及 21 个指定子场景、`review-e2e.test.ts` 的 original、ordered display、bilingual consent 和双标签页同 ID 隔离测试，共 26 项。TAP 报告器核对测试文件、名称、父级和唯一通过，拒绝缺项、重复、错源、失败以及包括空字符串在内的跳过和待办标记。审阅测试使用临时合同、真实 daemon、离线 worker、Chromium 与回环 GitHub 模拟服务，移除授权文件后验证页面自行清除评论。真实平台需另行授权。

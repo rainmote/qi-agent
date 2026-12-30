@@ -16,10 +16,16 @@ test('Linux and the isolated maintenance command both run interaction and all th
   const run = scripts['test:web-e2e:built'] ?? scripts['test:web-e2e'];
   assert.match(run, /interaction-e2e\.test\.ts/);
   assert.match(run, /review-e2e\.test\.ts/);
+  assert.match(run, /apps\/web\/tests\/workspace-twins-e2e\.test\.ts/);
   assert.match(run, /--test-concurrency=1/);
   assert.match(run, /--test-reporter=\.\/.github\/scripts\/web-e2e-report\.mjs/);
   assert.match(scripts['test:web-e2e'], /web:build && cargo build --locked .* && npm run test:web-e2e:built$/);
   assert.match(job('test'), /if: runner.os == 'Linux'\n +run: npm run test:web-e2e:built/);
+});
+
+test('both offline E2E entry points bind the freshly built debug daemon and Clippy cannot update the lock', () => {
+  assert.match(scripts['test:web-e2e:built'], /^QI_AGENT_BIN="\$PWD\/apps\/tui-rs\/target\/debug\/qi-agent" tsx --test /);
+  assert.match(job('test'), /run: cargo clippy --locked --manifest-path apps\/tui-rs\/Cargo.toml --all-targets -- -D warnings/);
 });
 
 test('CI keeps native coverage, two complete browser lanes, mandatory receipts and a blocking UI Gate', () => {
