@@ -1,0 +1,79 @@
+import assert from 'node:assert/strict';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+
+// Exercise the real controller in isolation. No browser, network, or project files
+// are needed by the child fixture. The production scenario oracle is unchanged.
+test('headless controller checkpoints phases and distinguishes failed and absent evidence', t => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'qi-ci-headless-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const put = (file, data = '') => writeFileSync(join(root, file), data);
+  mkdirSync(join(root, 'fixtures'));
+  mkdirSync(join(root, 'site'));
+  for (const file of ['site/index.html', 'agent.edn', 'package-lock.json', 'vite.config.ts', 'transcript-browser.mjs',
+    'browser-fixture.mjs', 'fixtures/transcript.mjs']) put(file);
+  for (const file of ['headless-e2e.mjs', 'ui-cases.mjs', 'ui-results.mjs']) {
+    copyFileSync(new URL(`../../apps/web/tests/${file}`, import.meta.url), join(root, file));
+  }
+  put('playwright.mjs', `export const webkit = { async launchServer() {
+    if (process.env.MODE === 'launch') throw new Error('fixture launch failure');
+    return { process: () => ({ pid: process.pid, exitCode: 0 }), wsEndpoint: () => 'local',
+      close: async () => {}, kill: async () => {} };
+  }};`);
+  put('composer-browser.mjs', `import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+    import { join } from 'node:path';
+    import { suites } from './ui-cases.mjs';
+    const { MODE, QI_AGENT_BROWSER_ARTIFACTS: dir } = process.env;
+    mkdirSync(dir, {recursive: true});
+    console.log('fixture started');
+    const checkpoint = JSON.parse(readFileSync(join(dir, '../../result.json')));
+    writeFileSync('checkpoint.json', JSON.stringify(checkpoint));
+    if (MODE === 'interrupt') {
+      process.kill(process.ppid, 'SIGTERM');
+      await new Promise(done => setTimeout(done, 10000));
+    }
+    if (MODE === 'timeout') await new Promise(done => setTimeout(done, 10000));
+    if (MODE === 'missing') process.exit(0);
+    if (MODE === 'malformed') { writeFileSync(join(dir, 'result.json'), '{'); process.exit(0); }
+    const cases = suites.composer.specs.map(spec => ({ id: spec.id, status: 'PASS', screenshot: 'one.png',
+      assertions: Object.fromEntries(spec.assertions.map(name => [name, true])) }));
+    if (MODE === 'assertion') { cases[0].status = 'FAIL'; cases[0].assertions[suites.composer.specs[0].assertions[0]] = false; process.exitCode = 1; }
+    if (MODE === 'child-timeout') { cases[0].status = 'FAIL'; cases[0].error = 'TimeoutError: timed out'; process.exitCode = 1; }
+    if (MODE === 'process') process.exitCode = 2;
+    if (MODE === 'incomplete') cases.pop();
+    writeFileSync(join(dir, 'one.png'), 'fixture');
+    writeFileSync(join(dir, 'result.json'), JSON.stringify({ engine:'webkit', headless:true, browserVersion:'fixture',
+      status: MODE === 'assertion' ? 'FAIL' : 'PASS', errors:[], interrupted:false, cleanup:{browser:'closed'}, cases }));`);
+  const env = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', QI_AGENT_PLAYWRIGHT_MODULE: join(root, 'playwright.mjs') };
+  const git = (...args) => execFileSync('git', args, { cwd: root, env });
+  git('init', '-q'); git('add', '.');
+  git('-c', 'user.name=fixture', '-c', 'user.email=test@invalid.local', 'commit', '-qm', 'fixture');
+  for (const [mode, kind] of Object.entries({ ok: undefined, launch: 'infrastructure', missing: 'missing_receipt',
+    malformed: 'invalid_receipt', incomplete: 'invalid_receipt', assertion: 'assertion', timeout: 'timeout',
+    'child-timeout': 'timeout', process: 'process', interrupt: 'interrupted' })) {
+    const artifacts = join(root, mode);
+    const child = spawnSync(process.execPath, ['headless-e2e.mjs', '--source-root', root, '--ui-root', join(root, 'site'),
+      '--browser', 'webkit', '--suite', 'composer', '--artifacts', artifacts, '--timeout-ms', '1000'],
+    { cwd: root, env: { ...env, MODE: mode }, encoding: 'utf8', timeout: 10000 });
+    assert.equal(child.status, kind ? 1 : 0, `${mode} ${child.stderr} ${child.stdout}`);
+    const folder = join(artifacts, readdirSync(artifacts)[0]);
+    const report = JSON.parse(readFileSync(join(folder, 'result.json')));
+    const [group] = report.groups;
+    assert.equal(report.status, kind ? 'FAIL' : 'PASS');
+    assert.equal(group.failureKind, kind, mode);
+    assert.equal(report.failureKind, kind, mode);
+    assert.ok(report.phases?.length, 'expected phase timings in the aggregate receipt');
+    assert.ok(report.phases.every(phase => phase.durationMs >= 0 && phase.finishedAt));
+    assert.ok(group.durationMs >= 0);
+    if (mode !== 'launch') {
+      const checkpoint = JSON.parse(readFileSync(join(root, 'checkpoint.json')));
+      assert.equal(checkpoint.groups[0].status, 'RUNNING');
+      assert.equal(checkpoint.phases.at(-1).name, 'webkit/composer/run');
+      assert.match(readFileSync(join(folder, group.log), 'utf8'), /fixture started/);
+    }
+    if (mode === 'timeout') assert.equal(group.timedOut, true);
+  }
+});

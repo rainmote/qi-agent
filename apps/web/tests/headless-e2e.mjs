@@ -5,7 +5,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
-import { readFile, writeFile, mkdir, readdir, realpath, lstat } from 'node:fs/promises';
+import { appendFileSync } from 'node:fs';
+import { readFile, writeFile, mkdir, readdir, realpath, lstat, rename } from 'node:fs/promises';
 import { resolve, extname, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -32,9 +33,31 @@ const engines = values.browser === 'all' ? ['chromium', 'webkit'] : [values.brow
 const report = { status: 'RUNNING', startedAt: new Date().toISOString(), source,
   platform: { os: platform(), release: release(), arch: arch(), node: process.version },
   profile: 'offline-api-fixture; no real model/LCU calls', output,
-  groups: engines.flatMap(engine => selectedSuites.map(suite => ({ engine, suite, status: 'NOT_RUN' }))), staticErrors: [], cleanup: {} };
-const save = () => writeFile(resolve(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
-await save();
+  phases: [], groups: engines.flatMap(engine => selectedSuites.map(suite => ({ engine, suite, status: 'NOT_RUN' }))), staticErrors: [], cleanup: {} };
+async function save() {
+  // A hard stop during a write must leave the previous complete checkpoint readable.
+  const temporary = resolve(output, 'result.json.tmp');
+  await writeFile(temporary, JSON.stringify(report, null, 2) + '\n');
+  await rename(temporary, resolve(output, 'result.json'));
+}
+let phaseStart;
+function finishPhase() {
+  const phase = report.phases.at(-1);
+  if (!phase || phase.finishedAt) return;
+  phase.durationMs = Math.round(performance.now() - phaseStart);
+  phase.finishedAt = new Date().toISOString();
+  console.log(`[UI] ${phase.name} ${phase.durationMs} ms`);
+}
+function startPhase(name) {
+  finishPhase();
+  phaseStart = performance.now();
+  report.phases.push({ name, startedAt: new Date().toISOString() });
+  console.log(`[UI] starting ${name}`);
+}
+async function beginPhase(name) {
+  startPhase(name);
+  await save();
+}
 console.log(`Headless UI evidence: ${output}`);
 let server, interrupted = false, currentChild, currentBrowser;
 
@@ -74,12 +97,23 @@ async function runGroup(group, url) {
   group.startedAt = new Date().toISOString();
   group.timeoutMs = timeout;
   const folder = resolve(output, group.engine, group.suite);
-  const log = [];
+  const prefix = `${group.engine}/${group.suite}`;
+  const started = performance.now();
+  const logHash = createHash('sha256');
   group.cleanup = {};
   group.log = `${group.engine}-${group.suite}.log`;
-  await mkdir(resolve(output, group.engine), { recursive: true });
+  const log = resolve(output, group.log);
+  const record = stream => bytes => {
+    stream.write(bytes);
+    try { appendFileSync(log, bytes); logHash.update(bytes); }
+    catch (error) { group.logError ??= String(error); }
+  };
   let owner, child, watchdog, forced;
+  let failureKind = 'infrastructure';
   try {
+    await beginPhase(`${prefix}/launch`);
+    await mkdir(resolve(output, group.engine), { recursive: true });
+    await writeFile(log, '');
     const playwrightPath = process.env.QI_AGENT_PLAYWRIGHT_MODULE || resolve(source, 'node_modules/playwright/index.mjs');
     const playwright = await import(pathToFileURL(playwrightPath).href);
     // Playwright launches browsers in separate process groups. Keep their real
@@ -88,6 +122,7 @@ async function runGroup(group, url) {
       ...(group.engine === 'chromium' && process.env.QI_AGENT_BROWSER_CHANNEL ? { channel: process.env.QI_AGENT_BROWSER_CHANNEL } : {}) });
     currentBrowser = owner;
     group.browserPid = owner.process().pid;
+    await beginPhase(`${prefix}/run`);
     assert(!interrupted, 'Run interrupted during browser startup');
     child = spawn(process.execPath, [resolve(import.meta.dirname, suites[group.suite].script)], {
       cwd: source, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'],
@@ -98,8 +133,8 @@ async function runGroup(group, url) {
     currentChild = child;
     group.pid = child.pid;
     group.command = [process.execPath, resolve(import.meta.dirname, suites[group.suite].script)];
-    child.stdout.on('data', bytes => { log.push(bytes); process.stdout.write(bytes); });
-    child.stderr.on('data', bytes => { log.push(bytes); process.stderr.write(bytes); });
+    child.stdout.on('data', record(process.stdout));
+    child.stderr.on('data', record(process.stderr));
     watchdog = setTimeout(() => {
       group.timedOut = true;
       stopChild();
@@ -110,19 +145,38 @@ async function runGroup(group, url) {
       child.once('error', reject);
       child.once('close', (code, signal) => done({ code, signal }));
     }), timeout + 5000, 'Suite did not close after bounded shutdown');
+    clearTimeout(watchdog); clearTimeout(forced);
     group.exit = exit;
-    const result = JSON.parse(await readFile(resolve(folder, 'result.json'), 'utf8'));
+    await beginPhase(`${prefix}/receipt`);
+    let bytes;
+    try { bytes = await readFile(resolve(folder, 'result.json'), 'utf8'); }
+    catch (error) {
+      if (error.code === 'ENOENT') failureKind = 'missing_receipt';
+      throw error;
+    }
+    failureKind = 'invalid_receipt';
+    const result = JSON.parse(bytes);
     group.result = `${group.engine}/${group.suite}/result.json`;
     group.browserVersion = result.browserVersion;
     group.counts = { total: result.cases.length, passed: result.cases.filter(row => row.status === 'PASS').length,
       failed: result.cases.filter(row => row.status === 'FAIL').length, notRun: result.cases.filter(row => row.status === 'NOT_RUN').length };
+    const failed = result.cases.filter(row => row.status === 'FAIL');
+    if (failed.some(row => Object.values(row.assertions ?? {}).includes(false) || /^AssertionError/.test(row.error))) failureKind = 'assertion';
+    else if (failed.some(row => /TimeoutError|Timeout \d+ms exceeded/.test(row.error))) failureKind = 'timeout';
+    else if (failed.length || result.errors?.length) failureKind = 'browser';
+    else if (exit.code !== 0 || exit.signal) failureKind = 'process';
     assert(!group.timedOut && !interrupted, 'Suite timed out or was interrupted');
     assert(exit.code === 0 && !exit.signal, 'Suite process did not succeed');
     group.counts = await validateUIResult(result, { suite: group.suite, engine: group.engine, folder });
     group.status = 'PASS';
-  } catch (error) { group.status = 'FAIL'; group.error = String(error.stack || error); }
-  finally {
+  } catch (error) {
+    group.status = 'FAIL';
+    group.failureKind = interrupted ? 'interrupted' : group.timedOut || error.name === 'TimeoutError' ? 'timeout' : failureKind;
+    group.error = String(error.stack || error);
+  } finally {
     clearTimeout(watchdog); clearTimeout(forced);
+    // Never let a failed checkpoint prevent cleanup of the child and browser.
+    startPhase(`${prefix}/cleanup`);
     if (group.status !== 'PASS') stopChild('SIGKILL');
     if (child) {
       group.cleanup.suite = child.exitCode !== null || child.signalCode !== null ? 'exited' : 'UNCONFIRMED';
@@ -139,14 +193,17 @@ async function runGroup(group, url) {
     } else group.cleanup.browser = 'not-started';
     currentChild = undefined; currentBrowser = undefined;
     group.finishedAt = new Date().toISOString();
-    const bytes = Buffer.concat(log);
-    await writeFile(resolve(output, group.log), bytes);
-    group.logSha256 = sha(bytes);
+    group.durationMs = Math.round(performance.now() - started);
+    group.logSha256 = logHash.digest('hex');
+    if (group.logError) { group.status = 'FAIL'; group.failureKind ??= 'infrastructure'; }
+    if (group.status !== 'PASS') group.failureKind ??= 'cleanup';
+    finishPhase();
     await save();
   }
 }
 
 try {
+  await beginPhase('fingerprints');
   report.sourceSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: source, encoding: 'utf8' }).trim();
   report.dirty = Boolean(execFileSync('git', ['status', '--porcelain'], { cwd: source, encoding: 'utf8' }).trim());
   report.controllers = {};
@@ -155,6 +212,7 @@ try {
   }
   report.inputHashes = {};
   for (const name of ['package-lock.json', 'agent.edn', 'vite.config.ts']) report.inputHashes[name] = sha(await readFile(resolve(source, name)));
+  await beginPhase('build');
   let root;
   if (values['ui-root']) {
     root = await realpath(resolve(values['ui-root']));
@@ -177,6 +235,7 @@ try {
   assert((await lstat(resolve(root, 'index.html'))).isFile(), 'Production index.html required');
   report.uiRoot = root;
   report.uiAssets = await inventory(root);
+  await beginPhase('serve');
   server = createServer(async (request, response) => {
     try {
       assert.equal(request.method, 'GET');
@@ -191,22 +250,30 @@ try {
   await new Promise((done, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', done); });
   const url = `http://127.0.0.1:${server.address().port}`;
   for (const group of report.groups) { if (interrupted) break; await runGroup(group, url); }
+  await beginPhase('verify');
   assert(!interrupted && report.groups.every(group => group.status === 'PASS'), 'All requested engines and suites must pass');
   assert(!report.cleanup.errors?.length, 'Process cleanup failed');
   assert.deepEqual(report.staticErrors, []);
   assert.deepEqual(await inventory(root), report.uiAssets, 'UI assets changed during acceptance');
   report.status = 'PASS';
-} catch (error) { report.status = 'FAIL'; report.error = String(error.stack || error); }
-finally {
+} catch (error) {
+  report.status = 'FAIL';
+  report.failureKind = report.groups.find(group => group.failureKind)?.failureKind ??
+    (report.phases.at(-1)?.name === 'build' ? 'build' : 'infrastructure');
+  report.error = String(error.stack || error);
+} finally {
+  startPhase('close');
   try {
     if (server?.listening) { server.closeAllConnections(); await new Promise((done, reject) => server.close(error => error ? reject(error) : done())); }
     report.cleanup.server = 'closed';
-  } catch (error) { report.status = 'FAIL'; report.cleanup.server = String(error); }
+  } catch (error) { report.status = 'FAIL'; report.failureKind ??= 'cleanup'; report.cleanup.server = String(error); }
+  finishPhase();
   report.interrupted = interrupted;
-  if (interrupted) report.status = 'FAIL';
+  if (interrupted) { report.status = 'FAIL'; report.failureKind = 'interrupted'; }
   report.finishedAt = new Date().toISOString();
   await save();
   process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt);
-  console.log(JSON.stringify({ status: report.status, evidence: output, groups: report.groups.map(({ engine, suite, status, counts }) => ({ engine, suite, status, counts })) }));
+  console.log(JSON.stringify({ status: report.status, evidence: output, failureKind: report.failureKind,
+    groups: report.groups.map(({ engine, suite, status, counts, failureKind, durationMs }) => ({ engine, suite, status, counts, failureKind, durationMs })) }));
   if (report.status !== 'PASS') process.exitCode = 1;
 }
