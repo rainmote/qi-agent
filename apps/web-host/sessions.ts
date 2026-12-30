@@ -47,7 +47,7 @@ export class SessionManager {
   readonly catalog = new SessionCatalog();
   #closed = false;
   #unsubscribeWorkspace: () => void;
-  #open = new Map<string, OpenSession>();
+  #open = new Map<string, OpenSession & { identity: string }>();
   #workspaceEpochs = new Map<string, number>();
   #starting = new Map<AgentWorker, string>();
   #sessionOperations = new Map<string, Promise<unknown>>();
@@ -223,7 +223,7 @@ export class SessionManager {
     const id = open.summary.id;
     open.worker.authorize?.();
     this.#starting.delete(open.worker);
-    this.#open.set(id, open);
+    this.#open.set(id, { ...open, identity: this.catalog.fileIdentity(open.summary.path) });
     open.worker.once("exit", () => {
       if (this.#open.get(id)?.worker === open.worker) this.#open.delete(id);
     });
@@ -323,10 +323,13 @@ export class SessionManager {
 
   private async scopedSession(id: string, workspaceId: string) {
     const valid = this.lease(workspaceId);
-    const matches = (await this.list(this.workspaces.get(workspaceId))).filter(row => row.id === id);
+    const workspace = this.workspaces.get(workspaceId);
+    await this.loadProfiles();
     valid();
-    if (matches.length !== 1) throw new Error("Session is no longer available in this workspace");
-    return matches[0];
+    const row = await this.catalog.find(id, [workspace]);
+    valid();
+    if (!row) throw new Error("Session was not found in this workspace");
+    return this.withProfile(row);
   }
 
   async open(id: string, paged = false, workspaceId?: string): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
@@ -352,22 +355,20 @@ export class SessionManager {
     if (existing) {
       this.workspaces.get(existing.summary.workspaceId);
       existing.worker.authorize?.();
+      if (existing.identity !== this.catalog.fileIdentity(existing.summary.path)) throw new Error("Session transcript identity changed");
       const snapshot = await this.snapshot(existing.worker, paged);
       // A resident worker can append a title or label after it was opened.
       // Reloading the Web client must not restore its creation-time metadata.
       const refreshed = await this.catalog.describe(existing.summary.path, existing.summary.workspaceId);
       existing.worker.authorize?.();
-      if (refreshed) {
-        if (refreshed.id !== existing.summary.id) throw new Error("Session transcript identity changed");
-        existing.summary = {
-          ...refreshed,
-          ...(existing.summary.presetId ? { presetId: existing.summary.presetId } : {}),
-        };
-      }
-      return { ...existing, ...snapshot };
+      if (!refreshed || refreshed.id !== id || existing.identity !== this.catalog.fileIdentity(refreshed.path))
+        throw new Error("Session transcript identity changed");
+      existing.summary = this.withProfile(refreshed);
+      return { summary: existing.summary, worker: existing.worker, ...snapshot };
     }
     const summary = scoped ?? await this.find(id);
     if (!summary) throw new Error("Session was not found in an allowlisted workspace");
+    const identity = this.catalog.fileIdentity(summary.path);
     const workspace = this.workspaces.get(summary.workspaceId);
     const valid = this.lease(workspace.id);
     const worker = this.workerFactory(workspace.path, summary.path, this.repositoryRoot,
@@ -383,14 +384,9 @@ export class SessionManager {
       // session (for example, an automatic title). Return that current
       // metadata instead of the catalog snapshot captured before startup.
       const refreshed = await this.catalog.describe(summary.path, summary.workspaceId);
-      if (refreshed && refreshed.id !== id) throw new Error("Session transcript identity changed");
-      const open = {
-        summary: {
-          ...(refreshed || summary),
-          ...(summary.presetId ? { presetId: summary.presetId } : {}),
-        },
-        worker,
-      };
+      if (!refreshed || refreshed.id !== id || identity !== this.catalog.fileIdentity(summary.path))
+        throw new Error("Session transcript identity changed");
+      const open = { summary: this.withProfile(refreshed), worker };
       valid();
       this.track(open);
       return { ...open, ...snapshot };

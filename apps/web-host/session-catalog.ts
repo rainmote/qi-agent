@@ -63,6 +63,32 @@ function sameVersion(left: Fingerprint, right: Fingerprint): boolean {
     && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
 }
 
+export const sessionKey = (workspaceId: string, id: string) => JSON.stringify([workspaceId, id]);
+
+function sessionDirectories(workspace: Workspace) {
+  return [".qi-agent", ".bb-agent"].map(name => join(workspace.path, name, "sessions"));
+}
+
+// Directory versions cover creation, rename and removal, including a legacy
+// directory appearing after the last scan. Never follow a linked metadata root.
+async function directoryVersion(directory: string): Promise<string> {
+  try {
+    const root = await lstat(dirname(directory), { bigint: true });
+    if (!root.isDirectory()) return "linked-root";
+    const info = await lstat(directory, { bigint: true });
+    if (!info.isDirectory()) return "linked-directory";
+    return [root.dev, root.ino, root.birthtimeNs, info.dev, info.ino, info.birthtimeNs,
+      info.mtimeNs, info.ctimeNs, info.size].join(":");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+    throw error;
+  }
+}
+
+async function directoryStamp(workspace: Workspace) {
+  return (await Promise.all(sessionDirectories(workspace).map(directoryVersion))).join("|");
+}
+
 function emptyMetadata(): SessionMetadata {
   return { id: null, name: null, label: null, eventCount: 0, messageCount: 0, updatedAt: null };
 }
@@ -72,6 +98,7 @@ export class SessionCatalog {
   readonly concurrency: number;
   #entries = new Map<string, CatalogEntry>();
   #ids = new Map<string, Set<string>>();
+  #stamps = new Map<string, string>();
   #describing = new Map<string, Promise<SessionSummary | null>>();
   #listing = new Map<string, Promise<SessionSummary[]>>();
   #invalidated = new Map<string, number>();
@@ -107,20 +134,35 @@ export class SessionCatalog {
   }
 
   async find(id: string, workspaces: Workspace[]): Promise<SessionSummary | null> {
-    const allowed = new Set(workspaces.map((workspace) => workspace.id));
-    for (const path of [...(this.#ids.get(id) || [])]) {
-      const entry = this.#entries.get(path);
-      if (!entry || !allowed.has(entry.workspaceId)) continue;
-      const summary = await this.describe(path, entry.workspaceId);
-      if (summary?.id === id) return summary;
+    const matches = await Promise.all(workspaces.map(workspace => this.findScoped(id, workspace)));
+    const found = matches.filter((row): row is SessionSummary => row !== null);
+    if (found.length > 1) throw new Error("Ambiguous session ID, specify a workspace");
+    return found[0] ?? null;
+  }
+
+  private async findScoped(id: string, workspace: Workspace): Promise<SessionSummary | null> {
+    const key = sessionKey(workspace.id, id);
+    // Only a complete scan proves uniqueness. A describe() at creation or
+    // startup can populate the path cache without discovering a second file.
+    const stamp = this.#stamps.get(workspace.id);
+    if (stamp && !this.#listing.has(workspace.id) && stamp === await directoryStamp(workspace)) {
+      const paths = this.#ids.get(key);
+      if (paths?.size === 1) {
+        const path = paths.values().next().value!;
+        const row = await this.describe(path, workspace.id);
+        if (row?.id === id && stamp === await directoryStamp(workspace)
+          && this.#stamps.get(workspace.id) === stamp && this.#ids.get(key)?.size === 1) return row;
+      }
     }
-    // A cold lookup or a moved transcript needs discovery. Warm, valid IDs
-    // touch only their own file, not every allowlisted workspace.
-    for (const workspace of workspaces) {
-      const found = (await this.list(workspace)).find((summary) => summary.id === id);
-      if (found) return found;
-    }
-    return null;
+    const rows = (await this.list(workspace)).filter(row => row.id === id);
+    if (rows.length > 1) throw new Error("Ambiguous session ID in this workspace");
+    return rows[0] ?? null;
+  }
+
+  fileIdentity(path: string): string {
+    const info = this.#entries.get(path)?.fingerprint;
+    if (!info) throw new Error("Session transcript identity changed");
+    return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
   }
 
   async describe(path: string, workspaceId: string): Promise<SessionSummary | null> {
@@ -138,16 +180,19 @@ export class SessionCatalog {
   }
 
   invalidate(path: string): void {
+    const entry = this.#entries.get(path);
+    if (entry) this.#stamps.delete(entry.workspaceId);
     this.#invalidated.set(path, (this.#invalidated.get(path) || 0) + 1);
     this.removeEntry(path);
   }
 
   private removeEntry(path: string): void {
-    const id = this.#entries.get(path)?.visibleMetadata.id;
-    if (id) {
-      const paths = this.#ids.get(id);
+    const entry = this.#entries.get(path);
+    if (entry?.visibleMetadata.id) {
+      const key = sessionKey(entry.workspaceId, entry.visibleMetadata.id);
+      const paths = this.#ids.get(key);
       paths?.delete(path);
-      if (!paths?.size) this.#ids.delete(id);
+      if (!paths?.size) this.#ids.delete(key);
     }
     this.#entries.delete(path);
   }
@@ -157,11 +202,10 @@ export class SessionCatalog {
     return id ? { ...metadata, id, path, workspaceId: entry.workspaceId } : null;
   }
 
-  private async scan(workspace: Workspace): Promise<SessionSummary[]> {
-    const directories = [
-      join(workspace.path, ".qi-agent", "sessions"),
-      join(workspace.path, ".bb-agent", "sessions"),
-    ];
+  private async scan(workspace: Workspace, attempt = 0): Promise<SessionSummary[]> {
+    this.#stamps.delete(workspace.id);
+    const stamp = await directoryStamp(workspace);
+    const directories = sessionDirectories(workspace);
     const files = (await Promise.all(directories.map((directory) => this.limited(async () => {
       this.#statistics.directoryReads += 1;
       try {
@@ -180,6 +224,11 @@ export class SessionCatalog {
       if (entry.workspaceId === workspace.id && !present.has(path)) this.invalidate(path);
     }
     const summaries = await Promise.all(files.map((path) => this.describe(path, workspace.id)));
+    if (stamp !== await directoryStamp(workspace)) {
+      if (attempt < 2) return this.scan(workspace, attempt + 1);
+      throw new Error("Session directory changed while scanning");
+    }
+    this.#stamps.set(workspace.id, stamp);
     return summaries.filter((summary): summary is SessionSummary => summary !== null);
   }
 
@@ -330,9 +379,10 @@ export class SessionCatalog {
       this.removeEntry(path);
       this.#entries.set(path, entry);
       if (visibleMetadata.id) {
-        const paths = this.#ids.get(visibleMetadata.id) || new Set<string>();
+        const key = sessionKey(workspaceId, visibleMetadata.id);
+        const paths = this.#ids.get(key) || new Set<string>();
         paths.add(path);
-        this.#ids.set(visibleMetadata.id, paths);
+        this.#ids.set(key, paths);
       }
       return this.summary(path, entry);
     } catch (error) {
