@@ -19,7 +19,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     headers: init?.body ? { "Content-Type": "application/json", ...init.headers } : init?.headers,
   });
   const value = await response.json() as ApiEnvelope<T>;
-  if (!response.ok || !value.ok) throw Object.assign(new Error(value.error?.message || `Request failed (${response.status})`), { data: value.error?.data, definitive: true });
+  if (!response.ok || value?.ok !== true) {
+    // A gateway timeout or malformed envelope cannot disprove admission.
+    const definitive = response.status < 500 && response.status !== 408 && value?.ok === false
+      && typeof value.error?.message === "string";
+    throw Object.assign(new Error(value?.error?.message || `Request failed (${response.status})`), { data: value?.error?.data, definitive });
+  }
   return value.result;
 }
 

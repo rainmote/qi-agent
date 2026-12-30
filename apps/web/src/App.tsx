@@ -31,6 +31,7 @@ import { useSessionEvents } from "./use-session-events";
 import { useSessionRuntime } from "./use-session-runtime";
 import { fromSnapshot, prependHistory, staleSnapshot, type Projection } from "./projection";
 import { Timeline } from "./Timeline";
+import { prepareDraft, turnRequest } from "./session-submission";
 import { useSubmissionRecovery } from "./use-submission-recovery";
 import { continuableRun } from "./run-continuation";
 import { RunOverview } from "./RunOverview";
@@ -648,45 +649,25 @@ export function App() {
       // Freeze selected source text before journaling a mutation, so retries use identical content.
       const expanded = /@(file|session):"/.test(message) ? await api.resolveReferences(workspaceId, message) : message;
       if (!current()) return;
-      const content = selectedAttachments.length ? [...(expanded ? [{ type: "text", text: expanded }] : []), ...selectedAttachments] : expanded;
-      const requestedModel = models?.providers.find(entry => entry.id === pendingModel) || readModelChoice();
-      if (!activeSession && session && session.presetId !== pendingPreset) {
-        await api.archiveSession(session.id, session.workspaceId);
-        if (!current()) return;
-        session = null;
-        setDraftSession(null);
-      }
-      if (!session) {
-        const created = await api.createSession(workspaceId, undefined, pendingPreset);
-        if (!current()) return;
-        if (created.session.workspaceId !== workspaceId || created.snapshot.session_id !== created.session.id) throw new Error(t("会话已不可用"));
-        session = created.session;
-        setDraftSession(session);
-        showDraftModels(created.snapshot.models, requestedModel, pendingThinking);
-        setPolicy(created.snapshot.policy || null);
-      }
-      // Check the worker's effective store/profile, before commands or model work.
-      if (!await trust.check(session, current) || !current()) return;
-      if (!activeSession) {
-        // A previous send may have switched the draft worker before a later operation failed.
-        const draftCatalog = await api.rpc<SessionSnapshot["models"]>(session.id, "model.list", {}, session.workspaceId);
-        if (!current()) return;
-        const selected = availableChoice(draftCatalog?.providers || [], requestedModel);
-        if (selected && selected.id !== draftCatalog?.current?.id) {
-          await api.rpc(session.id, "model.select", { provider: selected.id }, session.workspaceId);
-          if (!current()) return;
-        }
-        if (pendingThinking && selected?.["thinking-levels"]?.includes(pendingThinking)
-          && pendingThinking !== selected["thinking-level"]) {
-          await api.rpc(session.id, "model.thinking.select", { level: pendingThinking }, session.workspaceId);
-          if (!current()) return;
-        }
-        if (pendingPolicy) await api.rpc(session.id, "policy.select", { mode: pendingPolicy }, session.workspaceId);
-        if (!current()) return;
-        const snapshot = await api.rpc<SessionSnapshot>(session.id, "session.snapshot", { limit: 200 }, session.workspaceId);
-        if (!current()) return;
-        if (snapshot.session_id !== session.id) throw new Error(t("会话已不可用"));
-        acceptOpen(session, snapshot);
+      if (activeSession) {
+        if (!await trust.check(activeSession, current) || !current()) return;
+        session = activeSession;
+      } else {
+        const model = models?.providers.find(entry => entry.id === pendingModel) || readModelChoice();
+        const prepared = await prepareDraft({ workspaceId, worker: draftSession, preset: pendingPreset,
+          model, thinking: pendingThinking, policy: pendingPolicy, current, checkTrust: trust.check,
+          onWorker: (worker, snapshot) => {
+            session = worker;
+            setDraftSession(worker);
+            if (snapshot) {
+              showDraftModels(snapshot.models, model, pendingThinking);
+              setPolicy(snapshot.policy || null);
+            }
+          },
+        });
+        if (!prepared || !current()) return;
+        session = prepared.session;
+        acceptOpen(session, prepared.snapshot);
         current = captureOperation();
         setBusy(true);
         // acceptOpen already registered the session. Listing is independent of dispatch.
@@ -718,17 +699,14 @@ export function App() {
         const trustStatus = await api.rpc<import("./types").ProjectTrust>(session.id, "trust.status", {}, session.workspaceId);
         if (current()) trust.setStatus(trustStatus);
       } else {
-        const method = delivery === "steer" ? "turn.steer" : running ? "turn.follow-up" : "turn.submit";
-        await api.rpc(session.id, method, { message: content }, session.workspaceId);
+        const { method, params } = turnRequest(expanded, selectedAttachments, running, delivery);
+        await api.rpc(session.id, method, params, session.workspaceId);
         if (current() && delivery === "steer") flashNotice(t("已接收，下一模型请求前生效"));
       }
     } catch (error) { if (current()) {
       if (!messageSubmitted || !uncertainOperation(error)) {
         if (messageSubmitted) restoredText.current = composer;
         setComposer(composer); setAttachments(selectedAttachments);
-      }
-      if (uncertainOperation(error) && session) {
-        setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
       }
       showError(error);
     } }
@@ -776,11 +754,8 @@ export function App() {
       await api.rpc(sessionId, "turn.submit", { message: t("继续生成"), options: { "continuation-of": runId } }, activeSession.workspaceId);
       continuedRuns.current.add(key);
       if (current()) flashNotice(t("已请求继续生成"));
-    } catch (error) {
-      if (current()) {
-        showError(error);
-      }
-    } finally {
+    } catch (error) { if (current()) showError(error); }
+    finally {
       continuationInFlight.current = false;
       if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(sessionId, activeSession.workspaceId)); }
     }
