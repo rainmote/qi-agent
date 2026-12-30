@@ -1,19 +1,31 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { suites } from '../../apps/web/tests/ui-cases.mjs';
 import { checkUIEvidence } from './check-ui-evidence.mjs';
 
-test('a runner marker, stale or partial success and missing child receipts cannot pass the browser job', async t => {
+const digest = data => createHash('sha256').update(data).digest('hex');
+async function hashes(prefix, names) {
+  const result = {};
+  for (const name of names) result[name] = digest(await readFile(new URL(`../../${prefix}${name}`, import.meta.url)));
+  return result;
+}
+
+test('CI evidence binds runner, attempt, clean source, fingerprints and complete child receipts', async t => {
   const root = await mkdtemp(join(tmpdir(), 'qi-ci-receipts-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const sha = 'a'.repeat(40), engine = 'webkit';
-  const check = () => checkUIEvidence(root, engine, sha);
-  await writeFile(join(root, 'runner.txt'), sha);
+  const env = { GITHUB_RUN_ID: '9012', GITHUB_RUN_ATTEMPT: '2' };
+  const check = () => checkUIEvidence(root, engine, sha, env);
+  const marker = (id = '9012', attempt = '2') => writeFile(join(root, 'runner.txt'), `${sha} ${id} ${attempt} 2026-12-30T12:00:00Z\n`);
+  await marker();
   await assert.rejects(check, /Missing or ambiguous/);
-  const run = join(root, 'fixture');
+  const run = join(root, 'fixture'), site = join(run, 'site');
+  await mkdir(site, { recursive: true });
+  await writeFile(join(site, 'index.html'), 'fixture');
   const groups = [];
   assert.deepEqual(Object.keys(suites), ['composer', 'transcript']);
   for (const [suite, { specs }] of Object.entries(suites)) {
@@ -24,19 +36,48 @@ test('a runner marker, stale or partial success and missing child receipts canno
     await writeFile(join(folder, 'image'), 'fixture');
     await writeFile(join(folder, 'result.json'), JSON.stringify({ status: 'PASS', engine, cases, headless: true,
       browserVersion: 'fixture', interrupted: false, errors: [], cleanup: { browser: 'closed' } }));
-    groups.push({ engine, suite, status: 'PASS', durationMs: 12, exit: { code: 0, signal: null },
-      cleanup: { browser: 'exited', suite: 'exited' }, counts: { total: cases.length, passed: cases.length, failed: 0, notRun: 0 } });
+    const log = `${engine}-${suite}.log`;
+    await writeFile(join(run, log), 'fixture');
+    groups.push({ engine, suite, log, logSha256: digest('fixture'), browserVersion: 'fixture', result: `${engine}/${suite}/result.json`,
+      status: 'PASS', durationMs: 12, exit: { code: 0, signal: null }, cleanup: { browser: 'exited', suite: 'exited' },
+      counts: { total: cases.length, passed: cases.length, failed: 0, notRun: 0 } });
   }
-  assert.deepEqual(groups.map(group => group.counts.total), [19, 30]);
-  const write = patch => writeFile(join(run, 'result.json'), JSON.stringify({ sourceSha: sha, dirty: false,
-    build: 'CORE_PREVIEW_PRODUCTION', status: 'PASS', interrupted: false, cleanup: { server: 'closed' }, groups, ...patch }));
-  for (const patch of [{ sourceSha: 'b'.repeat(40) }, { dirty: true }, { interrupted: true }, { status: 'RUNNING' },
-    { groups: [groups[0]] }, { groups: [groups[0], groups[0]] }, { groups: [{ ...groups[0], engine: 'chromium' }, groups[1]] }]) {
-    await write(patch);
-    await assert.rejects(check);
-  }
-  await write({});
+  // Preserve the original floor and require every current spec, including App additions.
+  assert.ok(groups[0].counts.total >= 19 && groups[1].counts.total >= 30);
+  const good = { sourceSha: sha, dirty: false, runId: '9012', runAttempt: '2', staticErrors: [],
+    targetSource: { sha, dirty: false, edition: 'core-preview' }, profile: 'offline-api-fixture; no real model/LCU calls',
+    controllers: await hashes('apps/web/tests/', ['headless-e2e.mjs', 'composer-browser.mjs', 'transcript-browser.mjs',
+      'browser-fixture.mjs', 'ui-cases.mjs', 'ui-results.mjs', 'fixtures/transcript.mjs']),
+    inputHashes: await hashes('', ['package-lock.json', 'agent.edn', 'vite.config.ts']), uiAssets: { 'index.html': digest('fixture') },
+    build: 'CORE_PREVIEW_PRODUCTION', status: 'PASS', interrupted: false, cleanup: { server: 'closed' }, groups };
+  const write = report => writeFile(join(run, 'result.json'), JSON.stringify(report));
+  await write(good);
   await check();
-  await rm(join(run, engine, 'transcript/result.json'));
+  await marker('9012', '1');
+  await assert.rejects(check, undefined, 'same commit from a previous runner attempt');
+  await marker('8000');
+  await assert.rejects(check);
+  await marker();
+  await assert.rejects(checkUIEvidence(root, engine, sha, {}));
+  for (const mutate of [r => r.sourceSha = 'b'.repeat(40), r => r.dirty = true, r => r.interrupted = true, r => r.status = 'RUNNING',
+    r => r.groups.pop(), r => r.groups[1] = r.groups[0], r => r.groups[0].engine = 'chromium', r => r.runId = '8000',
+    r => r.runAttempt = '1', r => delete r.runAttempt, r => r.staticErrors.push('error'), r => r.cleanup.errors = ['error'],
+    r => r.failureKind = 'process', r => r.groups[0].timedOut = true, r => r.groups[0].exit.code = 2,
+    r => r.groups[0].cleanup.browserForced = true, r => r.groups[1].logSha256 = digest('tampered'),
+    r => delete r.controllers, r => delete r.profile, r => delete r.inputHashes['package-lock.json'], r => delete r.uiAssets,
+    r => r.controllers['ui-cases.mjs'] = digest('old'), r => r.inputHashes['agent.edn'] = digest('old'),
+    r => r.uiAssets['index.html'] = digest('old'), r => r.targetSource.sha = 'b'.repeat(40)]) {
+    const report = structuredClone(good);
+    mutate(report);
+    await write(report);
+    await assert.rejects(check, undefined, String(mutate));
+  }
+  await write(good);
+  const child = join(run, engine, 'transcript/result.json');
+  const receipt = JSON.parse(await readFile(child));
+  receipt.cases[0].cleanupError = 'page close failed';
+  await writeFile(child, JSON.stringify(receipt));
+  await assert.rejects(check);
+  await rm(child);
   await assert.rejects(check, { code: 'ENOENT' });
 });

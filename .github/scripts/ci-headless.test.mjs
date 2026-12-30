@@ -18,10 +18,27 @@ test('headless controller checkpoints phases and distinguishes failed and absent
   for (const file of ['headless-e2e.mjs', 'ui-cases.mjs', 'ui-results.mjs']) {
     copyFileSync(new URL(`../../apps/web/tests/${file}`, import.meta.url), join(root, file));
   }
+  put('observe.mjs', `import fs from 'node:fs/promises';
+    import { syncBuiltinESMExports } from 'node:module';
+    import { Server } from 'node:http';
+    const rename = fs.rename, close = Server.prototype.close;
+    fs.rename = async (from, to) => {
+      const phase = JSON.parse(await fs.readFile(from)).phases.at(-1);
+      if (!phase.finishedAt && (phase.name.endsWith('/cleanup') || phase.name === 'close')) {
+        await fs.appendFile('phases', phase.name + '\\n');
+        if (process.env.MODE === 'save-failure') throw Error('checkpoint failure');
+      }
+      return rename(from, to);
+    };
+    Server.prototype.close = function(...args) {
+      this.once('close', () => console.log('fixture server closed'));
+      return close.apply(this, args);
+    };
+    syncBuiltinESMExports();`);
   put('playwright.mjs', `export const webkit = { async launchServer() {
     if (process.env.MODE === 'launch') throw new Error('fixture launch failure');
     return { process: () => ({ pid: process.pid, exitCode: 0 }), wsEndpoint: () => 'local',
-      close: async () => {}, kill: async () => {} };
+      close: async () => { console.log('fixture browser closed'); }, kill: async () => {} };
   }};`);
   put('composer-browser.mjs', `import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
     import { join } from 'node:path';
@@ -37,6 +54,7 @@ test('headless controller checkpoints phases and distinguishes failed and absent
     }
     if (MODE === 'timeout') await new Promise(done => setTimeout(done, 10000));
     if (MODE === 'missing') process.exit(0);
+    if (MODE === 'unexpected-exit') process.exit(2);
     if (MODE === 'malformed') { writeFileSync(join(dir, 'result.json'), '{'); process.exit(0); }
     const cases = suites.composer.specs.map(spec => ({ id: spec.id, status: 'PASS', screenshot: 'one.png',
       assertions: Object.fromEntries(spec.assertions.map(name => [name, true])) }));
@@ -45,17 +63,32 @@ test('headless controller checkpoints phases and distinguishes failed and absent
     if (MODE === 'process') process.exitCode = 2;
     if (MODE === 'incomplete') cases.pop();
     writeFileSync(join(dir, 'one.png'), 'fixture');
-    writeFileSync(join(dir, 'result.json'), JSON.stringify({ engine:'webkit', headless:true, browserVersion:'fixture',
-      status: MODE === 'assertion' ? 'FAIL' : 'PASS', errors:[], interrupted:false, cleanup:{browser:'closed'}, cases }));`);
+    const receipt = { engine:'webkit', headless:true, browserVersion:'fixture',
+      status: MODE === 'assertion' ? 'FAIL' : 'PASS', errors:[], interrupted:false, cleanup:{browser:'closed'}, cases };
+    if (MODE === 'suite-close') receipt.cleanup.browser = 'Error: failed to close';
+    if (MODE === 'page-close') Object.assign(cases[0], { status: 'FAIL', cleanupError: 'Page close failed' });
+    if (MODE === 'child-interrupt') receipt.interrupted = true;
+    if (MODE === 'connect-timeout') {
+      receipt.error = 'TimeoutError: browserType.connect: Timeout 30000ms exceeded';
+      receipt.cleanup.browser = 'not-started';
+    }
+    if (MODE === 'browser-page-error') receipt.errors.push('page error');
+    if (['suite-close', 'page-close', 'child-interrupt', 'connect-timeout', 'browser-page-error'].includes(MODE)) {
+      receipt.status = 'FAIL'; process.exitCode = 1;
+    }
+    writeFileSync(join(dir, 'result.json'), JSON.stringify(receipt));`);
   const env = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', QI_AGENT_PLAYWRIGHT_MODULE: join(root, 'playwright.mjs') };
   const git = (...args) => execFileSync('git', args, { cwd: root, env });
   git('init', '-q'); git('add', '.');
   git('-c', 'user.name=fixture', '-c', 'user.email=test@invalid.local', 'commit', '-qm', 'fixture');
   for (const [mode, kind] of Object.entries({ ok: undefined, launch: 'infrastructure', missing: 'missing_receipt',
     malformed: 'invalid_receipt', incomplete: 'invalid_receipt', assertion: 'assertion', timeout: 'timeout',
-    'child-timeout': 'timeout', process: 'process', interrupt: 'interrupted' })) {
+    'child-timeout': 'timeout', process: 'process', interrupt: 'interrupted', 'suite-close': 'cleanup', 'page-close': 'cleanup',
+    'child-interrupt': 'interrupted', 'connect-timeout': 'timeout', 'browser-page-error': 'browser',
+    'unexpected-exit': 'missing_receipt', 'save-failure': 'infrastructure' })) {
     const artifacts = join(root, mode);
-    const child = spawnSync(process.execPath, ['headless-e2e.mjs', '--source-root', root, '--ui-root', join(root, 'site'),
+    put('phases');
+    const child = spawnSync(process.execPath, ['--import', './observe.mjs', 'headless-e2e.mjs', '--source-root', root, '--ui-root', join(root, 'site'),
       '--browser', 'webkit', '--suite', 'composer', '--artifacts', artifacts, '--timeout-ms', '1000'],
     { cwd: root, env: { ...env, MODE: mode }, encoding: 'utf8', timeout: 10000 });
     assert.equal(child.status, kind ? 1 : 0, `${mode} ${child.stderr} ${child.stdout}`);
@@ -75,5 +108,10 @@ test('headless controller checkpoints phases and distinguishes failed and absent
       assert.match(readFileSync(join(folder, group.log), 'utf8'), /fixture started/);
     }
     if (mode === 'timeout') assert.equal(group.timedOut, true);
+    if (mode === 'save-failure' || mode === 'ok') {
+      assert.equal(readFileSync(join(root, 'phases'), 'utf8'), 'webkit/composer/cleanup\nclose\n');
+      assert.match(child.stdout, /fixture browser closed/);
+      assert.match(child.stdout, /fixture server closed/);
+    }
   }
 });

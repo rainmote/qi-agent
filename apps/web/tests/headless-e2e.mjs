@@ -31,6 +31,7 @@ await mkdir(output, { recursive: true });
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const engines = values.browser === 'all' ? ['chromium', 'webkit'] : [values.browser];
 const report = { status: 'RUNNING', startedAt: new Date().toISOString(), source,
+  runId: process.env.GITHUB_RUN_ID ?? null, runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
   platform: { os: platform(), release: release(), arch: arch(), node: process.version },
   profile: 'offline-api-fixture; no real model/LCU calls', output,
   phases: [], groups: engines.flatMap(engine => selectedSuites.map(suite => ({ engine, suite, status: 'NOT_RUN' }))), staticErrors: [], cleanup: {} };
@@ -57,6 +58,12 @@ function startPhase(name) {
 async function beginPhase(name) {
   startPhase(name);
   await save();
+}
+// Record cleanup before releasing resources. A broken evidence directory must
+// fail the run without preventing either browser shutdown or server shutdown.
+async function beginCleanup(name) {
+  try { await beginPhase(name); return true; }
+  catch (error) { (report.cleanup.errors ??= []).push(String(error)); return false; }
 }
 console.log(`Headless UI evidence: ${output}`);
 let server, interrupted = false, currentChild, currentBrowser;
@@ -90,6 +97,20 @@ async function bounded(promise, milliseconds, message) {
   let timer;
   try { return await Promise.race([promise, new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), milliseconds); })]); }
   finally { clearTimeout(timer); }
+}
+
+function childFailure(result) {
+  const timeoutError = error => /TimeoutError|Timeout \d+ms exceeded/.test(error);
+  const failed = result.cases.filter(row => row.status === 'FAIL');
+  if (result.interrupted) return 'interrupted';
+  if (result.timedOut || timeoutError(result.error) || failed.some(row => timeoutError(row.error))) return 'timeout';
+  if (result.cases.some(row => row.cleanupError) || result.cleanup?.errors?.length ||
+      (result.cleanup?.browser && !['closed', 'not-started'].includes(result.cleanup.browser))) return 'cleanup';
+  if (failed.some(row => Object.values(row.assertions ?? {}).includes(false) || /^AssertionError/.test(row.error))) return 'assertion';
+  if (failed.length || result.errors?.length) return 'browser';
+  if (result.cleanup?.browser === 'not-started') return 'infrastructure';
+  if (/^AssertionError/.test(result.error)) return 'assertion';
+  if (result.error) return 'browser';
 }
 
 async function runGroup(group, url) {
@@ -160,11 +181,12 @@ async function runGroup(group, url) {
     group.browserVersion = result.browserVersion;
     group.counts = { total: result.cases.length, passed: result.cases.filter(row => row.status === 'PASS').length,
       failed: result.cases.filter(row => row.status === 'FAIL').length, notRun: result.cases.filter(row => row.status === 'NOT_RUN').length };
-    const failed = result.cases.filter(row => row.status === 'FAIL');
-    if (failed.some(row => Object.values(row.assertions ?? {}).includes(false) || /^AssertionError/.test(row.error))) failureKind = 'assertion';
-    else if (failed.some(row => /TimeoutError|Timeout \d+ms exceeded/.test(row.error))) failureKind = 'timeout';
-    else if (failed.length || result.errors?.length) failureKind = 'browser';
-    else if (exit.code !== 0 || exit.signal) failureKind = 'process';
+    const reason = childFailure(result);
+    if (reason) {
+      failureKind = reason;
+      throw new Error(`Child reported ${reason}: ${result.error || result.cleanup?.browser || result.status}`);
+    }
+    if (exit.code !== 0 || exit.signal) failureKind = 'process';
     assert(!group.timedOut && !interrupted, 'Suite timed out or was interrupted');
     assert(exit.code === 0 && !exit.signal, 'Suite process did not succeed');
     group.counts = await validateUIResult(result, { suite: group.suite, engine: group.engine, folder });
@@ -175,8 +197,9 @@ async function runGroup(group, url) {
     group.error = String(error.stack || error);
   } finally {
     clearTimeout(watchdog); clearTimeout(forced);
-    // Never let a failed checkpoint prevent cleanup of the child and browser.
-    startPhase(`${prefix}/cleanup`);
+    if (!await beginCleanup(`${prefix}/cleanup`)) {
+      group.status = 'FAIL'; group.failureKind ??= 'infrastructure';
+    }
     if (group.status !== 'PASS') stopChild('SIGKILL');
     if (child) {
       group.cleanup.suite = child.exitCode !== null || child.signalCode !== null ? 'exited' : 'UNCONFIRMED';
@@ -186,7 +209,7 @@ async function runGroup(group, url) {
     if (owner) {
       try {
         try { await bounded(owner.close(), 3000, 'Browser close timed out'); }
-        catch { group.cleanup.browserForced = true; await bounded(owner.kill(), 3000, 'Browser kill timed out'); }
+        catch { group.status = 'FAIL'; group.cleanup.browserForced = true; await bounded(owner.kill(), 3000, 'Browser kill timed out'); }
         assert(owner.process().exitCode !== null || owner.process().signalCode !== null, 'Browser exit unconfirmed');
         group.cleanup.browser = 'exited';
       } catch (error) { group.status = 'FAIL'; group.cleanup.browser = String(error); }
@@ -255,14 +278,13 @@ try {
   assert(!report.cleanup.errors?.length, 'Process cleanup failed');
   assert.deepEqual(report.staticErrors, []);
   assert.deepEqual(await inventory(root), report.uiAssets, 'UI assets changed during acceptance');
-  report.status = 'PASS';
 } catch (error) {
   report.status = 'FAIL';
   report.failureKind = report.groups.find(group => group.failureKind)?.failureKind ??
-    (report.phases.at(-1)?.name === 'build' ? 'build' : 'infrastructure');
+    (report.cleanup.errors?.length ? 'cleanup' : report.phases.at(-1)?.name === 'build' ? 'build' : 'infrastructure');
   report.error = String(error.stack || error);
 } finally {
-  startPhase('close');
+  if (!await beginCleanup('close')) { report.status = 'FAIL'; report.failureKind ??= 'infrastructure'; }
   try {
     if (server?.listening) { server.closeAllConnections(); await new Promise((done, reject) => server.close(error => error ? reject(error) : done())); }
     report.cleanup.server = 'closed';
@@ -270,6 +292,8 @@ try {
   finishPhase();
   report.interrupted = interrupted;
   if (interrupted) { report.status = 'FAIL'; report.failureKind = 'interrupted'; }
+  if (report.cleanup.errors?.length) { report.status = 'FAIL'; report.failureKind ??= 'cleanup'; }
+  if (report.status === 'RUNNING') report.status = 'PASS';
   report.finishedAt = new Date().toISOString();
   await save();
   process.off('SIGINT', interrupt); process.off('SIGTERM', interrupt);
