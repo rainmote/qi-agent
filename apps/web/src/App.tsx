@@ -8,7 +8,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { uncertainOperation, api } from "./api";
 import { sameSession, visibleGroups, type SessionIdentity } from "./session-directory";
 import { useSessionNavigation, writeNavigation, type NavigationMode } from "./use-session-navigation";
-import { defaultPresetId, useCatalogQueue, useWebStartup } from "./use-web-startup";
+import { useCatalogQueue, useWebStartup } from "./use-web-startup";
 import { LoadingSkeleton, LoadFailure } from "./StartupStatus";
 export { defaultPresetId, selectablePresets } from "./use-web-startup";
 import { availableChoice, isModelEntry, modelLabel, readModelChoice, saveModelChoice } from "./model-choice";
@@ -512,7 +512,7 @@ export function App() {
     setPendingPolicy(sameWorkspace ? policy?.mode || null : null);
     if (!sameWorkspace) { setRuntime(null); setPolicy(null); }
     setSessionMenu(null);
-    setPendingPreset(defaultPresetId(presets) || "");
+    setPendingPreset("");
     activeIdentity.current = null;
     setPendingOperation(null);
     setActiveSession(null); setDraftSession(null); setProjection(null); clearChildren(); applyContext(null);
@@ -535,7 +535,7 @@ export function App() {
         if (policyCurrent()) { setPolicy(nextPolicy); setPendingPolicy(nextPolicy.mode); }
       }).catch((error) => { if (current()) showError(error); });
     }
-  }, [bootstrap, workspaceId, models, policy, presets, activeSession, showError, showDraftModels]);
+  }, [bootstrap, workspaceId, models, policy, setPendingPreset, activeSession, showError, showDraftModels]);
   const { openSession, acceptOpen, resetSessionView, requestedHash, restoring: restoringRoute, failedWorkspace, openFailure } =
     useSessionNavigation({ directory: bootstrap, scope: navigationScope.current, applyOpen, applyDraft, setBusy, flashNotice });
   useCatalogQueue(bootstrap, requestedHash, workspaceId, refreshCatalog);

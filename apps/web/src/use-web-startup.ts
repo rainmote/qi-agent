@@ -14,11 +14,17 @@ export function defaultPresetId(presets: AgentPresetSummary[]) {
   return presets.find(preset => preset.id === "standard")?.id || presets[0]?.id || null;
 }
 
+// Navigation resets the explicit choice, not a default captured before discovery.
+export function draftPresetId(presets: AgentPresetSummary[], choice: string) {
+  return presets.some(p => p.id === choice) ? choice : defaultPresetId(presets) || "";
+}
+
 export function useWebStartup() {
   const [bootstrap, setBootstrap] = useState<Directory | null>(null);
   const [metadataFailed, setMetadataFailed] = useState(false);
   const [presets, setPresets] = useState<AgentPresetSummary[]>([]);
-  const [pendingPreset, setPendingPreset] = useState("");
+  const [presetChoice, setPendingPreset] = useState("");
+  const pendingPreset = draftPresetId(presets, presetChoice);
   const [presetsFailed, setPresetsFailed] = useState(false);
   const metadataScope = useRef(new RequestScope());
   const presetScope = useRef(new RequestScope());
@@ -50,7 +56,6 @@ export function useWebStartup() {
       const available = selectablePresets(await api.listPresets());
       if (!current()) return;
       setPresets(available);
-      setPendingPreset(defaultPresetId(available) || "");
       setPresetsFailed(!available.length);
     } catch { if (current()) setPresetsFailed(true); }
   }, []);
