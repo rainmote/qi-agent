@@ -14,7 +14,7 @@ interface OpenSession {
   worker: AgentWorker;
 }
 
-type ArchiveTarget = Pick<SessionSummary, "id" | "workspaceId" | "path">;
+type ArchiveTarget = Pick<SessionSummary, "id" | "workspaceId" | "path"> & { identity?: string };
 
 type WorkerFactory = (workspace: string, sessionPath: string, repositoryRoot: string,
   daemonEnvironment: DaemonEnvironment, presetId?: string) => unknown;
@@ -149,8 +149,11 @@ export class SessionManager {
             if (!targets.length) throw new Error("Session archive state contains an invalid target");
             for (const target of targets) {
               if (!target || typeof target.workspaceId !== "string" || typeof target.path !== "string"
+                || (target.identity !== undefined && typeof target.identity !== "string")
                 || loaded.has(sessionKey(target.workspaceId, id))) throw new Error("Session archive state contains an invalid target");
-              loaded.set(sessionKey(target.workspaceId, id), { id, workspaceId: target.workspaceId, path: target.path });
+              loaded.set(sessionKey(target.workspaceId, id), {
+                id, workspaceId: target.workspaceId, path: target.path, identity: target.identity,
+              });
             }
           }
         } catch (error) {
@@ -168,9 +171,9 @@ export class SessionManager {
   private async saveArchiveTargets(): Promise<void> {
     this.#archiveTargetWrites = this.#archiveTargetWrites.catch(() => undefined).then(async () => {
       const byId = new Map<string, Omit<ArchiveTarget, "id">[]>();
-      for (const { id, workspaceId, path } of this.#archiveTargets.values()) {
+      for (const { id, ...target } of this.#archiveTargets.values()) {
         const rows = byId.get(id) || [];
-        rows.push({ workspaceId, path });
+        rows.push(target);
         byId.set(id, rows);
       }
       const targets = Object.fromEntries([...byId].map(([id, rows]) => [id, rows.length === 1 ? rows[0] : rows]));
@@ -340,15 +343,31 @@ export class SessionManager {
     return matches[0].workspaceId;
   }
 
-  private async scopedSession(id: string, workspaceId: string) {
+  private async scopedSession(id: string, workspaceId: string, explicitOpen = false) {
     const valid = this.lease(workspaceId);
     const workspace = this.workspaces.get(workspaceId);
     await this.loadProfiles();
     valid();
     const row = await this.catalog.find(id, [workspace]);
     valid();
+    const key = sessionKey(workspaceId, id);
+    const live = this.#open.get(key), prior = this.#detached.get(key);
+    // Only an explicit open can select a moved transcript after disconnect.
+    // Reusing an old path with a new inode would also reuse its daemon journal.
+    const bound = live ? { path: live.summary.path, identity: live.identity } : prior;
+    if (bound && (live || !explicitOpen || bound.path === row?.path)
+      && (row?.path !== bound.path || this.catalog.fileIdentity(row.path) !== bound.identity))
+      throw new Error("Session transcript identity changed");
     if (!row) throw new Error("Session was not found in this workspace");
     return this.withProfile(row);
+  }
+
+  private async refreshBoundSession(summary: SessionSummary, identity: string) {
+    // A second file can appear while the worker is starting or answering a request.
+    const current = await this.catalog.find(summary.id, [this.workspaces.get(summary.workspaceId)]);
+    if (!current || current.path !== summary.path || this.catalog.fileIdentity(current.path) !== identity)
+      throw new Error("Session transcript identity changed");
+    return this.withProfile(current);
   }
 
   async open(id: string, paged = false, workspaceId?: string): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
@@ -358,24 +377,17 @@ export class SessionManager {
 
   private async openUnlocked(id: string, paged: boolean, workspaceId: string, key: string, reconnect = false): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
     const valid = this.lease(workspaceId);
-    const summary = await this.scopedSession(id, workspaceId);
+    const summary = await this.scopedSession(id, workspaceId, !reconnect);
     valid();
     const existing = this.#open.get(key);
-    const detached = reconnect && this.#detached.get(key);
-    if (detached && (detached.path !== summary.path || detached.identity !== this.catalog.fileIdentity(summary.path)))
-      throw new Error("Session transcript identity changed");
     if (existing) {
-      if (existing.summary.path !== summary.path) throw new Error("Session transcript identity changed");
       existing.worker.authorize?.();
-      if (existing.identity !== this.catalog.fileIdentity(existing.summary.path)) throw new Error("Session transcript identity changed");
       const snapshot = await this.snapshot(existing.worker, paged);
       // A resident worker can append a title or label after it was opened.
-      // Reloading the Web client must not restore its creation-time metadata.
-      const refreshed = await this.catalog.describe(existing.summary.path, existing.summary.workspaceId);
-      existing.worker.authorize?.();
-      if (!refreshed || refreshed.id !== id || existing.identity !== this.catalog.fileIdentity(refreshed.path))
-        throw new Error("Session transcript identity changed");
-      existing.summary = this.withProfile(refreshed);
+      const refreshed = await this.refreshBoundSession(summary, existing.identity);
+      valid();
+      if (this.#open.get(key) !== existing) throw new Error("Session disconnected during open");
+      existing.summary = refreshed;
       return { summary: existing.summary, worker: existing.worker, ...snapshot };
     }
     const identity = this.catalog.fileIdentity(summary.path);
@@ -392,10 +404,7 @@ export class SessionManager {
       // Startup plugins may append metadata while recovering an older
       // session (for example, an automatic title). Return that current
       // metadata instead of the catalog snapshot captured before startup.
-      const refreshed = await this.catalog.describe(summary.path, summary.workspaceId);
-      if (!refreshed || refreshed.id !== id || identity !== this.catalog.fileIdentity(summary.path))
-        throw new Error("Session transcript identity changed");
-      const open = { summary: this.withProfile(refreshed), worker };
+      const open = { summary: await this.refreshBoundSession(summary, identity), worker };
       valid();
       this.track(open);
       return { ...open, ...snapshot };
@@ -472,20 +481,27 @@ export class SessionManager {
         this.checkImplicitTarget(key, id);
         return (await this.openUnlocked(id, true, target, key, true)).worker;
       }
+      await this.scopedSession(id, target);
       existing.worker.authorize?.();
+      if (this.#open.get(key) !== existing) throw new Error("Session disconnected during lookup");
       return existing.worker;
     });
   }
 
   async commandStatus(id: string, commandId: string, workspaceId?: string): Promise<unknown> {
-    const summary = await this.scopedSession(id, workspaceId ?? await this.resolveWorkspace(id));
-    const workspace = this.workspaces.get(summary.workspaceId);
-    const valid = this.lease(workspace.id);
+    const target = workspaceId ?? await this.resolveWorkspace(id);
+    const valid = this.lease(target);
+    const summary = await this.scopedSession(id, target);
+    valid();
+    const identity = this.catalog.fileIdentity(summary.path);
+    const workspace = this.workspaces.get(target);
     const control = this.workerFactory(workspace.path, summary.path, this.repositoryRoot,
       this.daemonEnvironment, summary.presetId) as AgentWorker;
     control.authorize = valid;
     try {
       const result = await control.callDaemon("command.status", { command_id: commandId });
+      valid();
+      await this.refreshBoundSession(summary, identity);
       valid();
       return result;
     } finally { await control.close(); }
@@ -528,16 +544,19 @@ export class SessionManager {
       assertRealArchiveDirectory(archiveDirectory),
     ]);
     const sourceInfo = await existingPathInfo(summary.path);
+    const identity = known ? known.identity : this.catalog.fileIdentity(summary.path);
     if (sourceInfo) {
       if (!sourceInfo.isFile() || await realpath(summary.path) !== summary.path) {
         throw new Error("Session archive source must be a real allowlisted file");
       }
-      const current = await this.catalog.describe(summary.path, summary.workspaceId);
+      const current = await this.catalog.find(id, [workspace]);
       const attached = open || this.#detached.get(key);
-      if (!current || current.id !== id || (attached && attached.identity !== this.catalog.fileIdentity(summary.path))) {
+      if (current?.path !== summary.path
+        || (identity !== undefined && identity !== this.catalog.fileIdentity(summary.path))
+        || (attached && attached.identity !== this.catalog.fileIdentity(summary.path))) {
         throw new Error("Session archive source was replaced by a different or invalid session");
       }
-    }
+    } else if (!known) throw new Error("Session archive source disappeared");
     const destinationInfo = await existingPathInfo(archivePath);
     if (destinationInfo && (!destinationInfo.isFile() || await realpath(archivePath) !== archivePath)) {
       throw new Error("Session archive destination must be a real allowlisted file");
@@ -558,8 +577,9 @@ export class SessionManager {
         throw error;
       }
     }
-    if (!this.#archiveTargets.has(key)) {
-      this.#archiveTargets.set(key, { id, workspaceId: summary.workspaceId, path: summary.path });
+    valid();
+    if (!known) {
+      this.#archiveTargets.set(key, { id, workspaceId: summary.workspaceId, path: summary.path, identity });
       try {
         // This stores retry identity only. The daemon remains the authority
         // for archived state, writer shutdown and recovering the file move.
@@ -569,6 +589,7 @@ export class SessionManager {
         throw error;
       }
     }
+    valid();
     const control = open?.worker || this.workerFactory(workspace.path, summary.path,
       this.repositoryRoot, this.daemonEnvironment, presetId) as AgentWorker;
     control.authorize = valid;

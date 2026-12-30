@@ -151,7 +151,10 @@ export class SessionCatalog {
         const path = paths.values().next().value!;
         const row = await this.describe(path, workspace.id);
         if (row?.id === id && stamp === await directoryStamp(workspace)
-          && this.#stamps.get(workspace.id) === stamp && this.#ids.get(key)?.size === 1) return row;
+          && this.#stamps.get(workspace.id) === stamp) {
+          const current = this.#ids.get(key);
+          if (current?.size === 1 && current.has(path)) return row;
+        }
       }
     }
     const rows = (await this.list(workspace)).filter(row => row.id === id);
@@ -224,11 +227,16 @@ export class SessionCatalog {
       if (entry.workspaceId === workspace.id && !present.has(path)) this.invalidate(path);
     }
     const summaries = await Promise.all(files.map((path) => this.describe(path, workspace.id)));
-    if (stamp !== await directoryStamp(workspace)) {
+    // Invalidation can race an in-flight describe without changing the directory.
+    // Only certify rows which are still represented by the same index entries.
+    if (stamp !== await directoryStamp(workspace) || files.some((path, index) =>
+      this.#entries.get(path)?.visibleMetadata.id !== (summaries[index]?.id ?? null))) {
       if (attempt < 2) return this.scan(workspace, attempt + 1);
       throw new Error("Session directory changed while scanning");
     }
-    this.#stamps.set(workspace.id, stamp);
+    // A writer can finish an empty or partial header by appending to an existing
+    // file. Until every file has an ID, a directory stamp cannot prove uniqueness.
+    if (summaries.every(row => row !== null)) this.#stamps.set(workspace.id, stamp);
     return summaries.filter((summary): summary is SessionSummary => summary !== null);
   }
 
