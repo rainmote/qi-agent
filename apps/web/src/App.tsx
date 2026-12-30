@@ -212,7 +212,7 @@ export function App() {
   const continuationInFlight = useRef(false);
   const continuedRuns = useRef(new Set<string>());
   const { composer, setComposer, attachments, setAttachments, restoredText, pendingOperation,
-    setPendingOperation, operationMissing, reconcile } = useSubmissionRecovery(activeSession || draftSession);
+    setPendingOperation, operationMissing, reconcile, restoreFailure } = useSubmissionRecovery(activeSession || draftSession);
   const [officeCancellationBusy, setOfficeCancellationBusy] = useState(false);
   useEffect(() => { setOfficeCancellationBusy(false); }, [pendingOperation?.commandId]);
   const openingCursor = useRef<string | undefined>(undefined);
@@ -329,7 +329,7 @@ export function App() {
   const [approvalError, setApprovalError] = useState<{ key: string; message: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  useEffect(() => { setAttachments([]); setUploading(false); setWorkbench(null); }, [workspaceId, activeSession?.id]);
+  useEffect(() => { setUploading(false); setWorkbench(null); }, [workspaceId, activeSession?.id]);
   useEffect(() => {
     let active = true; setPluginSlots([]);
     if (activeSession) void api.rpc<{ slots: PluginSlot[] }>(activeSession.id, "plugins.ui-slots", {}, activeSession.workspaceId)
@@ -430,6 +430,8 @@ export function App() {
     setViewRevision((revision) => revision + 1);
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
     setRuntime(null); clearChildren();
+    // Clear old files before the new view restores its own failed submission.
+    if (!sameSession(activeIdentity.current, session)) setAttachments([]);
     // An unedited recovery belongs only to its source conversation.
     if (workspaceId !== session.workspaceId || (!sameSession(activeIdentity.current, session) && restoredText.current !== null)) {
       setComposer("");
@@ -1139,6 +1141,10 @@ export function App() {
     {presetsFailed && <LoadFailure step="presets" retry={loadPresets} />}
     {currentCatalog?.state === "error" && <div className="provider-reload-notice" role="status">{t("会话列表刷新失败")}
       <button type="button" onClick={() => void refreshCatalog(currentCatalog.workspaceId)}>{t("刷新列表")}</button></div>}
+    {restoreFailure && <div className="provider-reload-notice" role="status">
+      <span>{t("已确认原操作失败，请检查后再操作")}</span>
+      <button type="button" className="button ghost" disabled={busy || uploading} onClick={restoreFailure}>{t("恢复到草稿")}</button>
+    </div>}
     {pendingOperation && <div className="provider-reload-notice" role="status">
       <p>{t("上一项操作的结果尚未确认。核对完成前暂停新提交，以免重复执行。")}</p>
       {pendingOperation.method === "subagent.followup" && <p>{t("追问未确认，请核对消息 ID {0}", String(pendingOperation.params.message_id))}</p>}

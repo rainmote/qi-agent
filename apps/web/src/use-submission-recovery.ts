@@ -45,6 +45,25 @@ export function useSubmissionRecovery(session: SessionSummary | null) {
   }, []);
   const operationMissing = !!pendingOperation && missingId === pendingOperation.commandId;
 
+  // A rejection may arrive after navigation, or while an unrelated draft is in
+  // the editor. Keep it in this tab until its own session can offer recovery.
+  const [failures, setFailures] = useState<PendingOperation[]>([]);
+  const failure = failures.find(item => item.workspaceId === session?.workspaceId && item.sessionId === session?.id);
+  const presented = useRef<PendingOperation | null>(null);
+  const restoreFailure = useCallback(() => {
+    if (!failure || pendingOperation) return;
+    const draft = failedSubmissionDraft(failure, session);
+    if (!draft || ((composer || attachments.length) && !window.confirm(t("用未发送的消息和附件替换当前草稿？")))) return;
+    restoredText.current = draft.text;
+    setComposer(draft.text); setAttachments(draft.files);
+    setFailures(items => items.filter(item => item !== failure));
+  }, [failure, session, composer, attachments, pendingOperation]);
+  useLayoutEffect(() => {
+    if (!failure || pendingOperation || presented.current === failure) return;
+    presented.current = failure;
+    if (!composer && !attachments.length) restoreFailure();
+  }, [failure, pendingOperation, composer, attachments, restoreFailure]);
+
   const reconcile = async (retry: boolean, current: () => boolean) => {
     const operation = pendingOperation;
     if (!operation || (retry && !operationMissing)) return;
@@ -57,18 +76,17 @@ export function useSubmissionRecovery(session: SessionSummary | null) {
       // The journal also accounts for a newer write and for a lost retry response.
       remaining = api.pendingOperation(operation.sessionId, operation.workspaceId);
       if (current()) setPending(remaining);
+      else setPending(previous => previous?.commandId === operation.commandId && previous.sessionId === operation.sessionId
+        && previous.workspaceId === operation.workspaceId ? remaining : previous);
     }
-    if (!current() || (remaining && remaining.commandId !== operation.commandId)) return;
+    if (remaining && remaining.commandId !== operation.commandId) return;
+    if (outcome.status === "failed" && !remaining && failedSubmissionDraft(operation, session)) {
+      setFailures(items => items.some(item => item.commandId === operation.commandId) ? items : [...items, operation]);
+    }
+    if (!current()) return;
     if (outcome.status === "not_found" && remaining && !operation.params.resend) setMissingId(operation.commandId);
-    if (outcome.status === "failed" && !remaining) {
-      const draft = failedSubmissionDraft(operation, session);
-      if (draft && !composer && !attachments.length) {
-        restoredText.current = draft.text;
-        setComposer(draft.text);
-        setAttachments(draft.files);
-      }
-    }
     return { notice: receiptNotice(operation, outcome, retry), result: outcome.status === "completed" ? outcome.result : undefined };
   };
-  return { composer, setComposer, attachments, setAttachments, restoredText, pendingOperation, setPendingOperation, operationMissing, reconcile };
+  return { composer, setComposer, attachments, setAttachments, restoredText, pendingOperation, setPendingOperation,
+    operationMissing, reconcile, restoreFailure: failure && !pendingOperation ? restoreFailure : null };
 }
