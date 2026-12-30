@@ -243,6 +243,76 @@ test("ordinary appends during fresh verification only revisit changed files, the
   } finally { await f.cleanup(); }
 });
 
+test("a second revision of a dirty sibling cannot be cleared by verification of its first append", async () => {
+  const f = await fixture(), sibling = join(f.directory, "other.jsonl");
+  try {
+    await writeFile(join(f.directory, "one.jsonl"), start("target"));
+    await writeFile(sibling, start("other"));
+    await f.open();
+    await appendFile(sibling, JSON.stringify({ type: "message", data: {} }) + "\n");
+    const catalog = f.manager.catalog, describe = catalog.describe.bind(catalog);
+    let injected = false;
+    catalog.describe = async (path, workspace) => {
+      const row = await describe(path, workspace);
+      if (path === sibling && !injected) {
+        injected = true;
+        await appendFile(sibling, JSON.stringify({ type: "session/fork", data: { session_id: "target" } }) + "\n");
+      }
+      return row;
+    };
+    await assert.rejects(f.manager.worker("target", f.workspace.id), /ambiguous/i);
+    assert.equal(injected, true);
+  } finally { await f.cleanup(); }
+});
+
+test("without watch coverage a changed sibling is checked again without starving the entire listing", async () => {
+  const f = await fixture(), sibling = join(f.directory, "other.jsonl"), statfs = fs.statfs;
+  try {
+    fs.statfs = (async () => ({ type: 0x6969 })) as unknown as typeof statfs;
+    syncBuiltinESMExports();
+    await writeFile(join(f.directory, "one.jsonl"), start("target"));
+    await writeFile(sibling, start("other"));
+    const { worker } = await f.open();
+    const catalog = f.manager.catalog, describe = catalog.describe.bind(catalog);
+    const before = catalog.statistics.directoryReads;
+    let lastPass = before;
+    catalog.describe = async (path, workspace) => {
+      const row = await describe(path, workspace);
+      if (path === sibling && lastPass !== catalog.statistics.directoryReads) {
+        lastPass = catalog.statistics.directoryReads;
+        await appendFile(sibling, JSON.stringify({ type: "message", data: {} }) + "\n");
+      }
+      return row;
+    };
+    assert.equal(await f.manager.worker("target", f.workspace.id, false, worker), worker);
+    assert.equal(catalog.statistics.directoryReads - before, 2);
+    await appendFile(sibling, JSON.stringify({ type: "session/fork", data: { session_id: "target" } }) + "\n");
+    await assert.rejects(f.manager.worker("target", f.workspace.id, false, worker), /ambiguous/i);
+  } finally {
+    fs.statfs = statfs;
+    syncBuiltinESMExports();
+    await f.cleanup();
+  }
+});
+
+test("a fork split across chunks stays guarded when it moves out of the tail on later growth", async () => {
+  const f = await fixture(), path = join(f.directory, "one.jsonl");
+  const header = start("base"), prefix = header + " ".repeat(64 * 1024 - header.length - 10) + "\n";
+  const fork = (session_id: string) => JSON.stringify({ type: "session/fork", data: { session_id } }) + "\n";
+  const tail = JSON.stringify({ type: "message", data: { content: "x".repeat(2048) } }) + "\n";
+  try {
+    await writeFile(path, prefix + fork("target"));
+    const { worker } = await f.open();
+    const before = f.manager.catalog.statistics;
+    await appendFile(path, tail);
+    assert.equal((await f.open()).summary.messageCount, 1);
+    assert.equal(f.manager.catalog.statistics.fullReads, before.fullReads);
+    await writeFile(path, prefix + fork("second") + tail + tail);
+    await assert.rejects(f.manager.worker("target", f.workspace.id, false, worker), /identity/i);
+    assert.equal((await f.manager.list(f.workspace))[0].id, "second");
+  } finally { await f.cleanup(); }
+});
+
 test("a sibling that changes during target lookup invalidates the in-flight result", async () => {
   const f = await fixture(), target = join(f.directory, "target.jsonl"), sibling = join(f.directory, "sibling.jsonl");
   try {
