@@ -8,6 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
+    fmt,
     fs::{self, OpenOptions},
     io::{BufRead, BufReader, BufWriter, Write},
     os::unix::{net::UnixStream, process::CommandExt},
@@ -66,6 +67,20 @@ fn finish_preset_discovery(hello: Value, value: Value) -> Result<Vec<PresetSumma
     }
     parse_preset_summaries(value)
 }
+
+#[derive(Debug)]
+struct DaemonRejection {
+    kind: Option<String>,
+    message: String,
+}
+
+impl fmt::Display for DaemonRejection {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for DaemonRejection {}
 
 impl DaemonConnection {
     pub fn connect(paths: &RuntimePaths, client_id: String) -> Result<Self> {
@@ -159,6 +174,16 @@ impl DaemonConnection {
                     .pointer("/error/message")
                     .and_then(Value::as_str)
                     .unwrap_or("daemon request failed");
+                if envelope["ok"] == false && envelope["error"]["data"]["status"] != "uncertain" {
+                    return Err(DaemonRejection {
+                        kind: envelope
+                            .pointer("/error/data/type")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned),
+                        message: message.to_owned(),
+                    }
+                    .into());
+                }
                 bail!("{message}")
             }
             self.backlog.push(envelope);
@@ -304,7 +329,23 @@ pub fn stop_agent(
     // Only the daemon can authorize a stop. Attaching first would hydrate
     // an inactive root, and take_control would displace a live controller.
     connection.agent_id = Some(agent_id.to_owned());
-    connection.call("agent.stop", json!({}))
+    match connection.call("agent.stop", json!({"claim_if_free": true})) {
+        Err(error)
+            if error
+                .downcast_ref::<DaemonRejection>()
+                .and_then(|e| e.kind.as_deref())
+                == Some("subagent_attach_required") =>
+        {
+            // This specific rejection guarantees the root-only stop did not run.
+            // A child needs a normal attachment and a distinct journal entry.
+            let mut child = attach_agent(connection, agent_id)?;
+            if child.attach_result["controller"] != true {
+                bail!("client is an observer and cannot stop this child agent")
+            }
+            child.connection.call("agent.stop", json!({}))
+        }
+        result => result,
+    }
 }
 
 fn attach_or_create_impl(
@@ -383,7 +424,11 @@ fn attach_or_create_impl(
                 .to_owned()
         }
     };
-    connection.agent_id = Some(agent_id.clone());
+    attach_agent(connection, &agent_id)
+}
+
+fn attach_agent(mut connection: DaemonConnection, agent_id: &str) -> Result<AttachedAgent> {
+    connection.agent_id = Some(agent_id.to_owned());
     // Creation may already be durable even if the attach response is lost.
     // Report the original ID instead of creating another session.
     let recovery = || {
