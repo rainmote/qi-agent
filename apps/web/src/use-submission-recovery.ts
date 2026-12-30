@@ -13,7 +13,8 @@ export function failedSubmissionDraft(operation: PendingOperation, session: Pick
     || !["turn.submit", "turn.steer", "turn.follow-up"].includes(operation.method)) return null;
   const content = operation.params.message;
   if (typeof content !== "string" && !Array.isArray(content)) return null;
-  const text = typeof operation.draftText === "string" ? operation.draftText : messageText(content);
+  // After receipt loss the journal owns the frozen, previously selected reference text.
+  const text = messageText(content);
   const files = Array.isArray(content) ? content.filter(validAttachment).filter(file => file.workspaceId === session.workspaceId).slice(0, 8) : [];
   return { text, files };
 }

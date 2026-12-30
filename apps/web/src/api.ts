@@ -37,8 +37,6 @@ export interface PendingOperation {
   commandId: string;
   method: string;
   params: Record<string, unknown>;
-  /** Local editor content before reference expansion. Never sent to the worker. */
-  draftText?: string;
 }
 export interface OperationStatus {
   status: "not_found" | "pending" | "completed" | "failed" | "retired";
@@ -90,9 +88,8 @@ function checkChildReceipt(operation: PendingOperation, result: unknown) {
 async function submitOperation<T>(operation: PendingOperation): Promise<T> {
   sessionStorage.setItem(storageKey(operation.sessionId, operation.workspaceId), JSON.stringify(operation));
   try {
-    const { draftText: _local, ...command } = operation;
     const result = await request<T>(`/api/sessions/${encodeURIComponent(operation.sessionId)}/rpc${workspaceQuery(operation.workspaceId)}`, {
-      method: "POST", body: JSON.stringify(command),
+      method: "POST", body: JSON.stringify(operation),
     });
     checkChildReceipt(operation, result);
     if (operation.params.resend) {
@@ -205,7 +202,7 @@ export const api = {
   uploadAttachment: (id: string, input: { name: string; mime: string; base64: string }, signal: AbortSignal) => request<AttachmentRef>(`/api/workspaces/${encodeURIComponent(id)}/attachments`, { method: "POST", body: JSON.stringify(input), signal }),
   referenceSuggestions: (id: string, query: string, signal: AbortSignal) => request<{ files: FileListing["entries"]; sessions: SessionSummary[] }>(`/api/workspaces/${encodeURIComponent(id)}/references?q=${encodeURIComponent(query)}`, { signal }),
   resolveReferences: (id: string, message: string) => request<string>(`/api/workspaces/${encodeURIComponent(id)}/resolve-references`, { method: "POST", body: JSON.stringify({ message }) }),
-  bootstrap: () => request<Bootstrap>("/api/bootstrap"),
+  bootstrap: () => request<Bootstrap>("/api/bootstrap?progressive=1"),
   listPresets: () => request<AgentPresetSummary[]>("/api/presets"),
   refreshChatGptModels: () => request<ProviderSettings & { reload: ProviderReloadResult }>("/api/providers/chatgpt/refresh", {
     method: "POST", body: JSON.stringify({}),
@@ -270,7 +267,7 @@ export const api = {
     if (status.status === "failed") throw new Error(status.error?.message || t("原操作失败"));
     throw unknownOutcome(operation);
   },
-  rpc: <T>(id: string, method: string, params: Record<string, unknown> = {}, workspaceId?: string, draftText?: string): Promise<T> => {
+  rpc: <T>(id: string, method: string, params: Record<string, unknown> = {}, workspaceId?: string): Promise<T> => {
     if (!mutation(method)) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc${workspaceQuery(workspaceId)}`, {
       method: "POST", body: JSON.stringify({ method, params }),
     });
@@ -281,7 +278,7 @@ export const api = {
     if (pending) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc${workspaceQuery(workspaceId)}`, {
       method: "POST", body: JSON.stringify(operation),
     });
-    return submitOperation<T>(draftText === undefined ? operation : { ...operation, draftText });
+    return submitOperation<T>(operation);
   },
   addWorkspace: (path: string) => request<Workspace>("/api/workspaces", {
     method: "POST",

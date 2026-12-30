@@ -5,7 +5,12 @@ import { ComposerStats } from "./ComposerStats";
 import { uiText as t } from "./i18n";
 import { desktopDirectory } from "./desktop-directory";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { uncertainOperation, api, type Bootstrap } from "./api";
+import { uncertainOperation, api } from "./api";
+import { sameSession, visibleGroups, type SessionIdentity } from "./session-directory";
+import { useSessionNavigation, writeNavigation, type NavigationMode } from "./use-session-navigation";
+import { defaultPresetId, useCatalogQueue, useWebStartup } from "./use-web-startup";
+import { LoadingSkeleton, LoadFailure } from "./StartupStatus";
+export { defaultPresetId, selectablePresets } from "./use-web-startup";
 import { availableChoice, isModelEntry, modelLabel, readModelChoice, saveModelChoice } from "./model-choice";
 import { RequestScope } from "./request-scope";
 import { BrandMark } from "./BrandMark";
@@ -46,39 +51,12 @@ type Theme = "dark" | "light" | "system";
 type ConversationView = "chat" | "trajectory";
 type CommandResult = { output?: unknown; error?: string; ui?: string };
 type AgentPresetId = string;
-type NavigationMode = "push" | "replace" | "restore";
 
 function workbenchControls(panel: HTMLElement): HTMLElement[] {
   return [...panel.querySelectorAll<HTMLElement>("button, input, select, textarea, a[href], summary, iframe, [tabindex]")]
     .filter(element => element.tabIndex >= 0 && !element.matches(":disabled")
       && !element.closest("[inert], [data-focus-boundary]") && element.getClientRects().length > 0
       && getComputedStyle(element).visibility !== "hidden");
-}
-
-function writeNavigation(workspaceId: string | null, sessionId: string | null, mode: NavigationMode) {
-  if (!workspaceId || mode === "restore") return;
-  const url = new URL(window.location.href);
-  const route = new URLSearchParams({ workspace: workspaceId });
-  if (sessionId) route.set("session", sessionId);
-  url.hash = route.toString();
-  if (url.href !== window.location.href) window.history[mode === "push" ? "pushState" : "replaceState"](null, "", url);
-}
-
-type SessionIdentity = Pick<SessionSummary, "workspaceId" | "id">;
-function sameSession(a?: SessionIdentity | null, b?: SessionIdentity | null) {
-  return !!a && !!b && a.workspaceId === b.workspaceId && a.id === b.id;
-}
-
-function readNavigation(data: Bootstrap) {
-  const route = new URLSearchParams(window.location.hash.slice(1));
-  const requestedWorkspace = route.get("workspace");
-  const workspaceId = data.workspaces.find(workspace => workspace.id === requestedWorkspace)?.id || data.activeWorkspaceId;
-  const sessions = data.catalogs.find(catalog => catalog.workspaceId === workspaceId)?.sessions || [];
-  const requestedSession = route.get("session");
-  const explicit = route.has("workspace") || route.has("session");
-  const session = explicit ? sessions.find(entry => entry.workspaceId === (requestedWorkspace ?? workspaceId)
-    && entry.id === requestedSession) : sessions.find(entry => entry.workspaceId === workspaceId);
-  return { workspaceId, session, missing: Boolean((requestedWorkspace && requestedWorkspace !== workspaceId) || (requestedSession && !session)) };
 }
 
 function sessionAge(at: string | null | undefined): string {
@@ -114,16 +92,6 @@ export function commandOutputNotice(output: unknown): string {
 export function matchingCommands(commands: RuntimeStatus["commands"] | undefined, composer: string) {
   if (!commands || !composer.startsWith("/") || /\s/.test(composer)) return [];
   return commands.filter((command) => `/${command.name}`.startsWith(composer)).slice(0, 7);
-}
-
-export function selectablePresets(presets: AgentPresetSummary[]): AgentPresetSummary[] {
-  return presets.filter((preset) => !preset.broken).sort((left, right) =>
-    (left.order ?? Number.MAX_SAFE_INTEGER) - (right.order ?? Number.MAX_SAFE_INTEGER)
-      || left.name.localeCompare(right.name, "zh-CN"));
-}
-
-export function defaultPresetId(presets: AgentPresetSummary[]): string | null {
-  return presets.find((preset) => preset.id === "standard")?.id || presets[0]?.id || null;
 }
 
 export function creatorDraftPresetId(presets: AgentPresetSummary[]): string | null {
@@ -202,7 +170,6 @@ export function App() {
     document.body.style.setProperty("--qi-code-font-size", `${preferences.codeFontSize}px`);
     document.body.style.setProperty("--qi-terminal-font-size", `${preferences.terminalFontSize}px`);
   }, [preferences]);
-  const started = useRef(false);
   const sidebarElement = useRef<HTMLElement>(null);
   const mainElement = useRef<HTMLElement>(null);
   const workbenchElement = useRef<HTMLElement>(null);
@@ -216,9 +183,9 @@ export function App() {
   const [stopRequestPending, setStopRequestPending] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
   const noticeTimer = useRef<number | null>(null);
-  const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
-  const bootstrapNavigation = useRef<{ workspaceId: string | null; sessionId: string | null } | null>(null);
-  const [presets, setPresets] = useState<AgentPresetSummary[]>([]);
+  const { bootstrap, metadataFailed, loadMetadata, presets, pendingPreset, setPendingPreset,
+    presetsFailed, loadPresets, refreshCatalog, confirmSession } = useWebStartup();
+  const canCreate = presets.some(preset => preset.id === pendingPreset);
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<SessionSummary | null>(null);
   const activeIdentity = useRef<SessionIdentity | null>(null);
@@ -237,11 +204,6 @@ export function App() {
   const runtimeRequest = useRef(0);
   const childRequest = useRef(0);
   const navigationScope = useRef(new RequestScope());
-  const catalogScopes = useRef(new Map<string, RequestScope>());
-  const catalogScope = useCallback((id: string) => {
-    if (!catalogScopes.current.has(id)) catalogScopes.current.set(id, new RequestScope());
-    return catalogScopes.current.get(id)!;
-  }, []);
   const modelScope = useRef(new RequestScope());
   const policyScope = useRef(new RequestScope());
   const captureOperation = () => {
@@ -271,7 +233,6 @@ export function App() {
   const [pendingModel, setPendingModel] = useState<string | null>(null);
   const [pendingThinking, setPendingThinking] = useState<string | null>(null);
   const [pendingPolicy, setPendingPolicy] = useState<PolicyStatus["mode"] | null>(null);
-  const [pendingPreset, setPendingPreset] = useState<AgentPresetId>("standard");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
     (localStorage.getItem("qi-agent.sidebar") || localStorage.getItem("dao.sidebar")) === "collapsed");
   const [mobileSidebar, setMobileSidebar] = useState(false);
@@ -363,7 +324,6 @@ export function App() {
   const [sortBy, setSortBy] = useState<"recent" | "name">("recent");
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
   const [sessionMenu, setSessionMenu] = useState<SessionIdentity | null>(null);
-  const [failedCatalog, setFailedCatalog] = useState<string | null>(null);
   const [conversationView, setConversationView] = useState<ConversationView>("chat");
   const [theme, setTheme] = useState<Theme>(() =>
     ((localStorage.getItem("qi-agent.theme") || localStorage.getItem("dao.theme")) as Theme | null)
@@ -382,20 +342,9 @@ export function App() {
   }, [workspaceId, activeSession?.id, workbench]);
 
   // Review belongs to the active workspace, independent of the sidebar filter.
-  const reviewSessions = bootstrap?.catalogs.find(catalog => catalog.workspaceId === workspaceId)?.sessions;
-  const workspaceGroups = useMemo(() => {
-    if (!bootstrap) return [];
-    const needle = search.trim().toLocaleLowerCase();
-    const catalogs = new Map(bootstrap.catalogs.map(catalog => [catalog.workspaceId, catalog.sessions]));
-    return bootstrap.workspaces.map(workspace => {
-      const sessions = (catalogs.get(workspace.id) || []).filter(session => session.workspaceId === workspace.id &&
-        (!needle || `${session.name || ""} ${session.label || ""}`.toLocaleLowerCase().includes(needle)));
-      sessions.sort(sortBy === "name"
-        ? (a, b) => String(a.name).localeCompare(String(b.name), "zh-CN")
-        : (a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
-      return { workspace, sessions };
-    }).filter(group => !needle || group.sessions.length);
-  }, [bootstrap, search, sortBy]);
+  const currentCatalog = bootstrap?.catalogs.find(catalog => catalog.workspaceId === workspaceId);
+  const reviewSessions = currentCatalog?.sessions;
+  const workspaceGroups = useMemo(() => bootstrap ? visibleGroups(bootstrap, search, sortBy) : [], [bootstrap, search, sortBy]);
   const runSummary = useMemo(() => {
     const durationMs = projection?.summary.durationMs || 0;
     const timing = durationMs > 0 ? t("工具累计耗时 {0}s · ", (durationMs / 1_000).toFixed(1)) : "";
@@ -509,10 +458,9 @@ export function App() {
     trust.setStatus(snapshot.trust || null);
   }, [loadRuntime, showError]);
 
-  const acceptOpen = useCallback((session: SessionSummary, snapshot: SessionSnapshot, eventCursor?: string, navigation: NavigationMode = "push") => {
+  const applyOpen = useCallback((session: SessionSummary, snapshot: SessionSnapshot, eventCursor?: string, navigation: NavigationMode = "push") => {
     trust.reset(); stopInFlight.current = false; setStopping(false); setStopRequestPending(false); setStopError(null);
     setLocation(undefined);
-    setFailedCatalog(null);
     openingCursor.current = eventCursor;
     setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
     viewScope.current.advance();
@@ -533,22 +481,11 @@ export function App() {
     setSessionMenu(null);
     setNotice(null);
     setConversationView("chat");
-    // A confirmed create/fork must be restorable before the slower catalog
-    // refresh returns. Only register it inside an already allowed workspace.
-    catalogScope(session.workspaceId).advance();
-    setBootstrap(current => {
-      if (!current?.workspaces.some(workspace => workspace.id === session.workspaceId)) return current;
-      const catalog = current.catalogs.find(catalog => catalog.workspaceId === session.workspaceId);
-      const nextCatalog = { workspaceId: session.workspaceId, sessions: catalog?.sessions.some(entry => entry.id === session.id)
-        ? catalog.sessions.map(entry => entry.id === session.id ? session : entry)
-        : [session, ...(catalog?.sessions || [])] };
-      return { ...current, catalogs: catalog ? current.catalogs.map(entry => entry === catalog ? nextCatalog : entry)
-        : [...current.catalogs, nextCatalog] };
-    });
+    confirmSession(session);
     writeNavigation(session.workspaceId, session.id, navigation);
     const current = viewScope.current.capture();
     void loadRuntime(session).catch((error) => { if (current()) showError(error); });
-  }, [acceptSnapshot, loadRuntime, showError, catalogScope, workspaceId]);
+  }, [acceptSnapshot, loadRuntime, showError, confirmSession, workspaceId]);
 
   const openReview = async (item: ReviewItem) => {
     if (workspaceId !== item.workspaceId) return;
@@ -572,54 +509,6 @@ export function App() {
     finally { if (current()) setBusy(false); }
   };
 
-  const openSession = useCallback(async (session: SessionSummary, navigation: NavigationMode = "push", initialRouteCurrent?: () => boolean) => {
-    const current = navigationScope.current.advance();
-    trust.reset();
-    setBusy(true);
-    try {
-      const opened = await api.openSession(session.id, session.workspaceId);
-      if (current() && (!initialRouteCurrent || initialRouteCurrent())) {
-        if (!sameSession(opened.session, session) || opened.snapshot.session_id !== session.id) throw new Error(t("会话已不可用"));
-        acceptOpen(opened.session, opened.snapshot, opened.eventCursor, navigation);
-      }
-    } catch (error) { if (current()) showError(error); }
-    finally { if (current()) setBusy(false); }
-  }, [acceptOpen, showError]);
-
-  useEffect(() => {
-    if (started.current) return;
-    started.current = true;
-    void Promise.all([api.bootstrap(), api.listPresets()]).then(([data, discovered]) => {
-      const available = selectablePresets(discovered);
-      const initialPreset = defaultPresetId(available);
-      if (!initialPreset) throw new Error(t("没有可用的 Agent 模式"));
-      setBootstrap(data);
-      setPresets(available);
-      setPendingPreset(initialPreset);
-      const route = readNavigation(data);
-      bootstrapNavigation.current = { workspaceId: route.workspaceId, sessionId: route.session?.id || null };
-      setWorkspaceId(route.workspaceId);
-      if (route.session) void openSession(route.session, "replace", () => {
-        const current = readNavigation(data);
-        return !current.missing && current.workspaceId === route.workspaceId && current.session?.id === route.session?.id;
-      });
-      else {
-        writeNavigation(route.workspaceId, null, "replace");
-        const saved = readModelChoice();
-        if (saved) {
-          const source = data.catalogs.find(catalog => catalog.workspaceId === route.workspaceId)?.sessions[0];
-          if (source) {
-            const current = captureOperation(), modelCurrent = modelScope.current.capture();
-            void api.rpc<SessionSnapshot["models"]>(source.id, "model.list", {}, source.workspaceId).then(catalog => {
-              if (current() && modelCurrent()) showDraftModels(catalog);
-            }).catch(error => { if (current()) showError(error); });
-          } else showDraftModels({ current: saved, providers: [saved] });
-        }
-      }
-      if (route.missing) flashNotice(t("历史位置中的会话或工作区已不可用，请重新选择。"), 8_000);
-    }).catch(showError);
-  }, [loadRuntime, openSession, showError, flashNotice, showDraftModels]);
-
   useEffect(() => {
     if (!activeSession) { setConnected(false); return; }
     setConnected(false);
@@ -632,12 +521,7 @@ export function App() {
       if (event.durable && event.event === "session/name" && typeof event.data?.name === "string") {
         const name = String(event.data.name);
         setActiveSession(current => current && sameSession(current, activeSession) ? { ...current, name } : current);
-        setBootstrap((current) => current ? { ...current, catalogs: current.catalogs.map(catalog => catalog.workspaceId !== activeSession.workspaceId ? catalog : ({
-          ...catalog,
-          sessions: catalog.sessions.map(session => sameSession(session, activeSession)
-            ? { ...session, name }
-            : session),
-        })) } : current);
+        confirmSession({ ...activeSession, name });
       }
       if (event.durable && event.event === "session/clear") {
         ++childRequest.current;
@@ -661,35 +545,16 @@ export function App() {
       if (currentSession() && snapshot.session_id === activeSession.id) acceptSnapshot(snapshot);
     }, (message) => { if (currentSession()) flashNotice(message, 12_000); }, openingCursor.current, activeSession.workspaceId);
     return () => { disposed = true; close(); };
-  }, [activeSession?.workspaceId, activeSession?.id, viewRevision, acceptSnapshot, flashNotice, loadRuntime]);
+  }, [activeSession?.workspaceId, activeSession?.id, viewRevision, acceptSnapshot, flashNotice, loadRuntime, confirmSession]);
 
   useEffect(() => {
     if (conversationView === "trajectory") timeline.current?.scrollTo({ top: 0 });
   }, [activeSession?.id, conversationView]);
 
-  const refreshCatalog = useCallback(async (targetWorkspace = workspaceId) => {
-    if (!targetWorkspace) return;
-    const current = catalogScope(targetWorkspace).advance();
-    const view = viewScope.current.capture();
-    let next: SessionSummary[];
-    try { next = await api.listSessions(targetWorkspace); }
-    catch {
-      if (current() && view()) setFailedCatalog(targetWorkspace);
-      return;
-    }
-    if (current() && view()) setFailedCatalog(failed => failed === targetWorkspace ? null : failed);
-    if (!current()) return;
-    setBootstrap((data) => current() && data?.workspaces.some(workspace => workspace.id === targetWorkspace)
-      ? { ...data, catalogs: data.catalogs.map((catalog) =>
-        catalog.workspaceId === targetWorkspace ? { ...catalog, sessions: next } : catalog) } : data);
-  }, [workspaceId, catalogScope]);
-
-  const resetSessionView = useCallback((targetWorkspace: string | null, navigation: NavigationMode = "push") => {
+  const applyDraft = useCallback((targetWorkspace: string | null, navigation: NavigationMode = "push") => {
     trust.reset(); stopInFlight.current = false; setStopping(false); setStopRequestPending(false); setStopError(null);
-    navigationScope.current.advance();
     const current = viewScope.current.advance();
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
-    setFailedCatalog(null);
     const sameWorkspace = targetWorkspace === workspaceId;
     const savedModel = readModelChoice();
     const savedCatalog = savedModel && { current: savedModel, providers: [savedModel] };
@@ -697,7 +562,7 @@ export function App() {
     setPendingPolicy(sameWorkspace ? policy?.mode || null : null);
     if (!sameWorkspace) { setRuntime(null); setPolicy(null); }
     setSessionMenu(null);
-    setPendingPreset(defaultPresetId(presets) || "standard");
+    setPendingPreset(defaultPresetId(presets) || "");
     activeIdentity.current = null;
     setPendingOperation(null);
     setActiveSession(null); setDraftSession(null); setProjection(null); setConnected(false); setSubagents(null); setContextStatus(null);
@@ -721,33 +586,18 @@ export function App() {
       }).catch((error) => { if (current()) showError(error); });
     }
   }, [bootstrap, workspaceId, models, policy, presets, activeSession, showError, showDraftModels]);
-  const startNewSession = () => resetSessionView(workspaceId);
+  const { openSession, acceptOpen, resetSessionView, requestedHash, restoring: restoringRoute, failedWorkspace, openFailure } =
+    useSessionNavigation({ directory: bootstrap, scope: navigationScope.current, applyOpen, applyDraft, setBusy, flashNotice });
+  useCatalogQueue(bootstrap, requestedHash, workspaceId, refreshCatalog);
+  useEffect(() => {
+    if (requestedHash !== null) { setSettingsOpen(false); setWorkspaceDialogOpen(false); }
+  }, [requestedHash]);
+  const startNewSession = () => { if (workspaceId) resetSessionView(workspaceId); };
   const openWorkspaceDraft = (id: string) => {
-    if (activeSession || id !== workspaceId) resetSessionView(id);
+    if (restoringRoute || activeSession || id !== workspaceId) resetSessionView(id);
     else setMobileSidebar(false);
     requestAnimationFrame(() => composerInput.current?.focus());
   };
-
-  useEffect(() => {
-    if (!bootstrap) return;
-    const restore = () => {
-      const route = readNavigation(bootstrap);
-      setSettingsOpen(false); setWorkspaceDialogOpen(false);
-      if (route.session) void openSession(route.session, route.missing ? "replace" : "restore");
-      else resetSessionView(route.workspaceId, route.missing ? "replace" : "restore");
-      if (route.missing) flashNotice(t("历史位置中的会话或工作区已不可用，请重新选择。"), 8_000);
-    };
-    window.addEventListener("popstate", restore);
-    // Navigation may arrive after bootstrap picked a route but before this
-    // first subscription. Reconcile once, using the same allowed-route path.
-    const initial = bootstrapNavigation.current;
-    bootstrapNavigation.current = null;
-    if (initial) {
-      const route = readNavigation(bootstrap);
-      if (route.missing || route.workspaceId !== initial.workspaceId || (route.session?.id || null) !== initial.sessionId) restore();
-    }
-    return () => window.removeEventListener("popstate", restore);
-  }, [bootstrap, openSession, resetSessionView, flashNotice]);
 
   const startCreatorDraft = () => {
     const creator = creatorDraftPresetId(presets);
@@ -852,7 +702,8 @@ export function App() {
   };
 
   const send = async (mode: "auto" | "queue" | "steer" = "auto") => {
-    if ((!composer.trim() && !attachments.length) || busy || uploading || stopping || !workspaceId || pendingOperation || projection?.interactions.length) return;
+    if ((!composer.trim() && !attachments.length) || busy || uploading || stopping || !workspaceId || pendingOperation
+      || projection?.interactions.length || restoringRoute || (!activeSession && !canCreate)) return;
     let current = captureOperation();
     const message = composer.trim();
     const running = Boolean(projection?.state.phase && projection.state.phase !== "idle");
@@ -938,7 +789,7 @@ export function App() {
         if (current()) trust.setStatus(trustStatus);
       } else {
         const method = delivery === "steer" ? "turn.steer" : running ? "turn.follow-up" : "turn.submit";
-        await api.rpc(session.id, method, { message: content }, session.workspaceId, expanded === composer ? undefined : composer);
+        await api.rpc(session.id, method, { message: content }, session.workspaceId);
         if (current() && delivery === "steer") flashNotice(t("已接收，下一模型请求前生效"));
       }
     } catch (error) { if (current()) {
@@ -1184,11 +1035,13 @@ export function App() {
 
   const addWorkspace = async (path: string) => {
     const workspace = await api.addWorkspace(path);
-    const data = await api.bootstrap();
-    setBootstrap(data); resetSessionView(workspace.id);
+    const data = await loadMetadata();
+    if (!data?.workspaces.some(entry => entry.id === workspace.id)) return;
+    resetSessionView(workspace.id);
     setPendingPreset(pendingPreset);
     setWorkspaceDialogOpen(false);
     flashNotice(t("已添加并切换到工作区“{0}”", workspace.name));
+    if (!canCreate) return;
     const current = captureOperation();
     setBusy(true);
     try {
@@ -1206,9 +1059,8 @@ export function App() {
   const removeWorkspace = async (workspace: Workspace) => {
     if (!window.confirm(t("从 Web UI 移除工作区“{0}”？不会删除任何项目文件。", workspace.name))) return;
     await api.removeWorkspace(workspace.id);
-    const data = await api.bootstrap();
-    setBootstrap(data);
-    if (workspace.id === workspaceId) resetSessionView(data.activeWorkspaceId);
+    const data = await loadMetadata();
+    if (workspace.id === workspaceId) resetSessionView(data?.activeWorkspaceId || null);
   };
 
   const activeWorkspace = bootstrap?.workspaces.find((entry) => entry.id === workspaceId);
@@ -1283,7 +1135,7 @@ export function App() {
     // resizing when the run overview expands. Rebind when that row is inserted.
     for (const element of [input, view, ...Array.from(view?.children || [])]) if (element) observer.observe(element);
     return () => { observer.disconnect(); cancelAnimationFrame(frame); };
-  }, [activeSession?.id, composer, phase, pendingOperation, stopping]);
+  }, [activeSession?.id, composer, phase, pendingOperation, stopping, restoringRoute]);
 
   const chooseCommand = (index = commandIndex) => {
     const command = commandSuggestions[index];
@@ -1378,8 +1230,11 @@ export function App() {
         ? t("清空前已接纳，运行 {0}。执行结果需另行核对。", entry.run)
         : t("清空前是否接纳仍未知，请核对外部记录。")}</p>)}
     </details>}
-    {failedCatalog && <div className="provider-reload-notice" role="status">{t("会话列表刷新失败")}
-      <button type="button" onClick={() => void refreshCatalog(failedCatalog)}>{t("刷新列表")}</button></div>}
+    {metadataFailed && <LoadFailure step="metadata" retry={loadMetadata} />}
+    {openFailure && <LoadFailure step="open" {...openFailure} />}
+    {presetsFailed && <LoadFailure step="presets" retry={loadPresets} />}
+    {currentCatalog?.state === "error" && <div className="provider-reload-notice" role="status">{t("会话列表刷新失败")}
+      <button type="button" onClick={() => void refreshCatalog(currentCatalog.workspaceId)}>{t("刷新列表")}</button></div>}
     {pendingOperation && <div className="provider-reload-notice" role="status">
       <p>{t("上一项操作的结果尚未确认。核对完成前暂停新提交，以免重复执行。")}</p>
       {pendingOperation.method === "subagent.followup" && <p>{t("追问未确认，请核对消息 ID {0}", String(pendingOperation.params.message_id))}</p>}
@@ -1458,7 +1313,7 @@ export function App() {
             onClick={() => void send()}><Icon name="send" /></button>}
           {(phase !== "idle" || !!projection?.interactions.length || stopping) && activeSession ? <button type="button" className="send-button stop"
             disabled={stopping} aria-busy={stopping} onClick={() => void stopRun()} aria-label={stopping ? t("正在停止") : t("停止运行")}><Icon name="stop" /></button>
-            : <button type="button" className={`send-button ${busy ? "loading" : ""}`} disabled={(!composer.trim() && !attachments.length) || busy || uploading || !workspaceId || !!pendingOperation}
+            : <button type="button" className={`send-button ${busy ? "loading" : ""}`} disabled={(!composer.trim() && !attachments.length) || busy || uploading || !workspaceId || !!pendingOperation || (!activeSession && !canCreate)}
               aria-busy={busy} onClick={() => void send()} aria-label={busy ? t("正在发送") : t("发送消息")}><Icon name="send" /></button>}
         </div>
       </div>
@@ -1520,8 +1375,9 @@ export function App() {
         <nav className="session-nav" aria-label={t("会话列表")}>
           {workspaceId && <SessionReview key={JSON.stringify([workspaceId, viewRevision, origin, projection?.history?.checkout, reviewSessions?.map(s => s.id)])}
             workspaceId={workspaceId} busy={busy} onOpen={openReview} />}
-          {workspaceGroups.map(({ workspace, sessions }) => {
-            const hasDraft = !activeSession && workspace.id === workspaceId && !search.trim();
+          {!bootstrap && !metadataFailed && <LoadingSkeleton catalog />}
+          {workspaceGroups.map(({ workspace, sessions, state }) => {
+            const hasDraft = !restoringRoute && !activeSession && workspace.id === workspaceId && !search.trim();
             const labelId = `sidebar-project-${workspace.id}`;
             return <div key={workspace.id} className="sidebar-project" data-workspace-id={workspace.id} role="group" aria-labelledby={labelId}>
               <button type="button" className="sidebar-project-heading" title={workspace.path}
@@ -1544,10 +1400,12 @@ export function App() {
                   <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void archiveSession(session); }}><Icon name="archive" />{t("归档")}</button>
                 </div>}
               </div>)}
-              {!sessions.length && !hasDraft && <div className="empty-nav">{t("暂无会话")}</div>}
+              {(state === "waiting" || state === "loading") && <LoadingSkeleton catalog />}
+              {state === "error" && <LoadFailure step="catalog" retry={() => void refreshCatalog(workspace.id)} />}
+              {state === "ready" && !sessions.length && !hasDraft && <div className="empty-nav">{t("暂无会话")}</div>}
             </div>;
           })}
-          {!workspaceGroups.length && <div className="empty-nav">{search.trim() ? t("没有匹配的会话") : t("暂无会话")}</div>}
+          {bootstrap && !workspaceGroups.length && <div className="empty-nav">{search.trim() ? t("没有匹配的会话") : t("暂无会话")}</div>}
         </nav>
       </>}
       <div className="rail-workspace-actions">
@@ -1560,7 +1418,12 @@ export function App() {
 
     <main ref={mainElement} className="main-panel">
       {corePreview && <p className="desktop-preview-notice" role="note">{t("Core Preview · 支持对话、配置和原生终端。未包含 Office、pnpm 和扩展 Python 包；LCU 需另行接入，模型连接请在设置中配置。")}</p>}
-      {!activeSession ? <section className="new-session-view">
+      {restoringRoute ? <section className="new-session-view startup-panel">
+        <button className="mobile-nav-button" type="button" onClick={() => setMobileSidebar(true)} aria-label={t("打开导航")}><BrandMark size={24} /></button>
+        {metadataFailed ? <LoadFailure step="metadata" retry={loadMetadata} />
+          : failedWorkspace ? <LoadFailure step="catalog" retry={() => void refreshCatalog(failedWorkspace)} />
+          : openFailure ? <LoadFailure step="open" {...openFailure} /> : <LoadingSkeleton />}
+      </section> : !activeSession ? <section className="new-session-view">
         <button className="mobile-nav-button" type="button" onClick={() => setMobileSidebar(true)} aria-label={t("打开导航")}><BrandMark size={24} /></button>
         {workspaceId && <button type="button" className={`header-action draft-files-trigger ${workbench === "files" ? "active" : ""}`}
           aria-label={t("文件与变更")} title={t("文件与变更")} aria-expanded={workbench === "files"}
