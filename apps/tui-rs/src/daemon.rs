@@ -1,3 +1,5 @@
+mod recovery;
+
 use crate::{
     paths::{
         RuntimePaths, canonical, discover_repository_root, env_var, set_owner_only_dir,
@@ -47,6 +49,7 @@ const DATABASE_BACKUPS_TO_KEEP: usize = 5;
 
 #[derive(Clone, Debug)]
 struct AgentRecord {
+    recovery: Arc<recovery::Root>,
     agent_id: String,
     root_agent_id: String,
     workspace_id: String,
@@ -267,6 +270,33 @@ struct ShutdownRequest {
     scheduled: bool,
 }
 
+enum StopRequest<'a> {
+    Client {
+        client_id: &'a str,
+        claim_if_free: bool,
+    },
+    Shutdown {
+        preserve: bool,
+    },
+}
+
+impl StopRequest<'_> {
+    fn authorize(&self, agent: &AgentRecord) -> Result<()> {
+        match self {
+            Self::Shutdown { .. } => Ok(()),
+            // As with attach, a vacant controller is available to a local
+            // client. This grant is consumed by the stop under the same lock.
+            Self::Client {
+                claim_if_free: true,
+                ..
+            } if agent.root_agent_id == agent.agent_id && agent.controller_client_id.is_none() => {
+                Ok(())
+            }
+            Self::Client { client_id, .. } => require_controller(agent, client_id),
+        }
+    }
+}
+
 struct Runtime {
     paths: RuntimePaths,
     repository_root: PathBuf,
@@ -275,6 +305,7 @@ struct Runtime {
     agents: Mutex<HashMap<String, AgentRecord>>,
     workers: Mutex<HashMap<String, Arc<WorkerConnection>>>,
     residency: Mutex<()>,
+    recovery: recovery::Recovery,
     shutdown: AtomicBool,
     shutdown_id: String,
     shutdown_request: Mutex<Option<ShutdownRequest>>,
@@ -667,6 +698,7 @@ impl Database {
         )?;
         let rows = statement.query_map([], |row| {
             Ok(AgentRecord {
+                recovery: Arc::default(),
                 agent_id: row.get(0)?,
                 root_agent_id: row.get(1)?,
                 workspace_id: row.get(2)?,
@@ -686,7 +718,7 @@ impl Database {
                 inactive_reason: row.get(14)?,
             })
         })?;
-        Ok(rows.filter_map(Result::ok).collect())
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     fn remove_failed_agent_start(&self, agent_id: &str, worker_id: &str) -> Result<()> {
@@ -1630,6 +1662,7 @@ pub fn serve(repository_root: Option<&Path>, config_path: Option<&Path>) -> Resu
         agents: Mutex::new(HashMap::new()),
         workers: Mutex::new(HashMap::new()),
         residency: Mutex::new(()),
+        recovery: recovery::Recovery::default(),
         shutdown: AtomicBool::new(false),
         shutdown_id: Uuid::new_v4().to_string(),
         shutdown_request: Mutex::new(None),
@@ -1656,11 +1689,7 @@ pub fn serve(repository_root: Option<&Path>, config_path: Option<&Path>) -> Resu
         });
     }
     runtime.restore_agents()?;
-    runtime.recover_session_archives();
-    runtime.adopt_workers();
-    runtime.recover_missing_workers();
-    spawn_scheduler(Arc::clone(&runtime));
-    spawn_idle_sweeper(Arc::clone(&runtime));
+    let recovery = runtime.start_recovery();
 
     while !runtime.shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
@@ -1680,6 +1709,9 @@ pub fn serve(repository_root: Option<&Path>, config_path: Option<&Path>) -> Resu
         }
     }
 
+    recovery
+        .join()
+        .map_err(|_| anyhow!("daemon recovery thread failed"))?;
     let cleanup_errors = runtime.stop_all_workers_checked();
     runtime.write_shutdown_receipt(&cleanup_errors)?;
     if let Some(run_id) = desktop_run {
@@ -1932,112 +1964,14 @@ impl Runtime {
         Ok(())
     }
 
-    fn adopt_workers(self: &Arc<Self>) {
-        let Ok(entries) = fs::read_dir(&self.paths.workers_dir) else {
-            return;
-        };
-        for path in entries.filter_map(Result::ok).map(|entry| entry.path()) {
-            if path.extension().and_then(|value| value.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(descriptor) = read_descriptor(&path) else {
-                continue;
-            };
-            let Ok(residency) =
-                crate::desktop_owner::process_admission(true, &self.shutdown, &self.residency)
-            else {
-                return;
-            };
-            if self
-                .agents
-                .lock()
-                .expect("agents mutex poisoned")
-                .get(&descriptor.agent_id)
-                .is_some_and(|agent| matches!(agent.status.as_str(), "stopped" | "inactive"))
-            {
-                continue;
-            }
-            if self
-                .workers
-                .lock()
-                .expect("workers mutex poisoned")
-                .get(&descriptor.worker_id)
-                .is_some_and(|worker| worker.alive.load(Ordering::SeqCst))
-            {
-                continue;
-            }
-            if descriptor.status != "running" || !process_alive(descriptor.pid) {
-                continue;
-            }
-            if let Ok(worker) = connect_worker(descriptor.clone(), self.database.clone()) {
-                self.workers
-                    .lock()
-                    .expect("workers mutex poisoned")
-                    .insert(descriptor.worker_id.clone(), Arc::clone(&worker));
-                let _ = self.database.upsert_worker(&descriptor, &path);
-                // A registered worker may already be stopping. Never wait on
-                // its lifecycle while holding the residency or agent registry.
-                drop(residency);
-                let summary = worker
-                    .call("session.summary", json!({}), Duration::from_millis(750))
-                    .ok();
-                if let Some(agent) = self
-                    .agents
-                    .lock()
-                    .expect("agents mutex poisoned")
-                    .get_mut(&descriptor.agent_id)
-                    && !matches!(agent.status.as_str(), "stopped" | "inactive")
-                {
-                    agent.status = "idle".into();
-                    agent.session_id = descriptor.session_id.clone();
-                    agent.inactive_reason = None;
-                    if let Some(summary) = summary {
-                        apply_session_summary(agent, &summary);
-                    }
-                    let _ = self.database.upsert_agent(agent);
-                }
-            }
-        }
-    }
-
-    fn recover_missing_workers(self: &Arc<Self>) {
-        let active_worker_ids: Vec<_> = self
-            .workers
-            .lock()
-            .expect("workers mutex poisoned")
-            .iter()
-            .filter(|(_, worker)| worker.alive.load(Ordering::SeqCst))
-            .map(|(id, _)| id.clone())
-            .collect();
-        let agents: Vec<_> = self
-            .agents
-            .lock()
-            .expect("agents mutex poisoned")
-            .values()
-            .filter(|agent| {
-                !active_worker_ids.contains(&agent.worker_id)
-                    && !matches!(agent.status.as_str(), "stopped" | "inactive")
-            })
-            .cloned()
-            .collect();
-        for agent in agents {
-            if let Err(error) = self.hydrate_root(&agent.agent_id) {
-                eprintln!("worker recovery failed for {}: {error:#}", agent.agent_id);
-            }
-        }
-    }
-
     fn create_agent(self: &Arc<Self>, parameters: &Value) -> Result<Value> {
-        if configured_idle_eviction().is_some()
-            && self.workers.lock().expect("workers mutex poisoned").len()
-                >= configured_max_workers()
-        {
+        if configured_idle_eviction().is_some() && self.recovery.full(None) {
             self.sweep_idle_workers_with_threshold(Duration::ZERO, true)?;
         }
         let _residency =
             crate::desktop_owner::process_admission(true, &self.shutdown, &self.residency)?;
         let max_workers = configured_max_workers();
-        if self.workers.lock().expect("workers mutex poisoned").len() >= max_workers {
+        if self.recovery.full(None) {
             bail!("worker quota reached ({max_workers}); stop an agent before creating another")
         }
         let workspace_value = parameters
@@ -2135,7 +2069,13 @@ impl Runtime {
             }
             return Err(error);
         }
+        let root = Arc::new(recovery::Root::default());
+        let transition = root
+            .transition
+            .lock()
+            .expect("root transition mutex poisoned");
         let agent = AgentRecord {
+            recovery: Arc::clone(&root),
             agent_id: agent_id.clone(),
             root_agent_id: agent_id.clone(),
             workspace_id,
@@ -2167,6 +2107,8 @@ impl Runtime {
             .expect("agents mutex poisoned")
             .insert(agent_id.clone(), agent);
 
+        self.recovery.reserve(&worker_id);
+        drop(_residency);
         let mut spawned_pid = None;
         let include_snapshot =
             parameters.get("include_snapshot").and_then(Value::as_bool) != Some(false);
@@ -2192,17 +2134,19 @@ impl Runtime {
                 if self.retain_failed_desktop_start(&descriptor_path, spawned_pid) {
                     return Err(error).context("desktop worker startup UNKNOWN; identity retained and automatic restart blocked");
                 }
+                // Keep the root visible to shutdown until cleanup finishes.
+                terminate_failed_worker_start(&descriptor_path, true, spawned_pid);
+                self.recovery.release(&worker_id);
+                let _ = self
+                    .database
+                    .remove_failed_agent_start(&agent_id, &worker_id);
+                if let Some(path) = &preset_snapshot {
+                    let _ = fs::remove_file(path);
+                }
                 self.agents
                     .lock()
                     .expect("agents mutex poisoned")
                     .remove(&agent_id);
-                let _ = self
-                    .database
-                    .remove_failed_agent_start(&agent_id, &worker_id);
-                terminate_failed_worker_start(&descriptor_path, true, spawned_pid);
-                if let Some(path) = &preset_snapshot {
-                    let _ = fs::remove_file(path);
-                }
                 return Err(error).context("could not start resident worker");
             }
         };
@@ -2224,10 +2168,7 @@ impl Runtime {
             apply_session_summary(current, &summary);
             self.database.upsert_agent(current)?;
         }
-        // Startup owns residency only until the worker is published. Public
-        // inspection can wait on an existing worker's lifecycle or rehydrate
-        // after a crash, neither of which may run under this lock.
-        drop(_residency);
+        drop(transition);
         let mut result = json!({"agent": self.public_agent(&agent_id)?});
         if include_snapshot {
             result["snapshot"] = decorate_snapshot(
@@ -2440,14 +2381,7 @@ impl Runtime {
             if root.status == "stopped" {
                 bail!("agent is archived/stopped and must be explicitly resumed")
             }
-            if let Some(worker) = self
-                .workers
-                .lock()
-                .expect("workers mutex poisoned")
-                .get(&root.worker_id)
-                .filter(|worker| worker.alive.load(Ordering::SeqCst))
-                .cloned()
-            {
+            if let Some(worker) = self.live_worker(&root.worker_id) {
                 return Ok(worker);
             }
             return self.hydrate_root(&root.agent_id);
@@ -2455,7 +2389,7 @@ impl Runtime {
         if let Some((worker, _)) = self.find_child(agent_id)? {
             return Ok(worker);
         }
-        if let Some(root_id) = self.inactive_root_for_child(agent_id) {
+        if let Some(root_id) = self.unloaded_root_for_child(agent_id) {
             self.hydrate_root(&root_id)?;
             if let Some((worker, _)) = self.find_child(agent_id)? {
                 return Ok(worker);
@@ -2464,13 +2398,16 @@ impl Runtime {
         bail!("agent was not found: {agent_id}")
     }
 
-    fn inactive_root_for_child(&self, agent_id: &str) -> Option<String> {
+    fn unloaded_root_for_child(&self, agent_id: &str) -> Option<String> {
         let roots: Vec<_> = self
             .agents
             .lock()
             .expect("agents mutex poisoned")
             .values()
-            .filter(|agent| agent.status == "inactive")
+            .filter(|agent| {
+                agent.status == "inactive"
+                    || (agent.status != "stopped" && self.recovery.reconciling())
+            })
             .cloned()
             .collect();
         roots.into_iter().find_map(|root| {
@@ -2482,149 +2419,9 @@ impl Runtime {
                 .join("children.edn");
             fs::read_to_string(roster)
                 .ok()
-                .filter(|content| content.contains(agent_id))
+                .filter(|content| content.contains(&format!(":id {}", json!(agent_id))))
                 .map(|_| root.agent_id)
         })
-    }
-
-    fn hydrate_root(&self, agent_id: &str) -> Result<Arc<WorkerConnection>> {
-        if configured_idle_eviction().is_some()
-            && self.workers.lock().expect("workers mutex poisoned").len()
-                >= configured_max_workers()
-        {
-            self.sweep_idle_workers_with_threshold(Duration::ZERO, true)?;
-        }
-        let _residency =
-            crate::desktop_owner::process_admission(true, &self.shutdown, &self.residency)?;
-        let agent = self
-            .agents
-            .lock()
-            .expect("agents mutex poisoned")
-            .get(agent_id)
-            .cloned()
-            .with_context(|| format!("agent was not found: {agent_id}"))?;
-        if agent.status == "stopped" {
-            bail!("agent is archived/stopped and must be explicitly resumed")
-        }
-        if let Some(worker) = self
-            .workers
-            .lock()
-            .expect("workers mutex poisoned")
-            .get(&agent.worker_id)
-            .filter(|worker| worker.alive.load(Ordering::SeqCst))
-            .cloned()
-        {
-            return Ok(worker);
-        }
-        let previous_worker = {
-            let mut workers = self.workers.lock().expect("workers mutex poisoned");
-            if self.desktop_owned {
-                workers.get(&agent.worker_id).cloned()
-            } else {
-                workers.remove(&agent.worker_id)
-            }
-        };
-        let resident_count = self
-            .workers
-            .lock()
-            .expect("workers mutex poisoned")
-            .len()
-            .saturating_sub(usize::from(self.desktop_owned && previous_worker.is_some()));
-        if resident_count >= configured_max_workers() {
-            bail!("worker quota reached; no inactive worker could be resumed")
-        }
-        let descriptor_path = self.paths.worker_descriptor(&agent.worker_id);
-        let mut descriptor = read_descriptor(&descriptor_path).with_context(|| {
-            format!(
-                "inactive agent has no resumable worker descriptor: {}",
-                descriptor_path.display()
-            )
-        })?;
-        if self.desktop_owned
-            && let Some(worker) = &previous_worker
-        {
-            retain_worker_identity(&mut descriptor, &worker.descriptor)?;
-        }
-        let mut spawned_pid = None;
-        let startup = (|| -> Result<_> {
-            let connected_descriptor = if descriptor.status == "running"
-                && process_alive(descriptor.pid)
-                && descriptor.socket_path.exists()
-            {
-                descriptor.clone()
-            } else {
-                if self.desktop_owned {
-                    let mut latest = read_descriptor(&descriptor_path)?;
-                    retain_worker_identity(&mut latest, &descriptor)?;
-                    descriptor = latest;
-                }
-                retire_orphaned_worker(&descriptor, self.desktop_owned, &descriptor_path)?;
-                if self.desktop_owned {
-                    self.workers
-                        .lock()
-                        .expect("workers mutex poisoned")
-                        .remove(&agent.worker_id);
-                }
-                if agent.status != "inactive" {
-                    let _ = self
-                        .database
-                        .mark_interrupted_agent_work_uncertain(agent_id);
-                }
-                self.database
-                    .release_workspace_lease(&descriptor.workspace_id, &descriptor.root_agent_id)?;
-                descriptor.generation = descriptor.generation.saturating_add(1);
-                descriptor.pid = None;
-                descriptor.child_pid = None;
-                if self.desktop_owned {
-                    descriptor.child_process_group = None;
-                }
-                descriptor.status = "starting".into();
-                descriptor.socket_path = self.paths.worker_socket(&agent.worker_id);
-                write_descriptor(&descriptor_path, &descriptor)?;
-                spawned_pid = Some(spawn_worker_proxy(&descriptor_path)?);
-                wait_for_worker(&descriptor_path, Duration::from_secs(20))?
-            };
-            let worker = connect_worker(connected_descriptor.clone(), self.database.clone())?;
-            self.database
-                .upsert_worker(&connected_descriptor, &descriptor_path)?;
-            let summary = worker.call("session.summary", json!({}), WORKER_RPC_TIMEOUT)?;
-            Ok((connected_descriptor, worker, summary))
-        })();
-        let (connected_descriptor, worker, summary) = match startup {
-            Ok(started) => started,
-            Err(error) => {
-                if self.retain_failed_desktop_start(&descriptor_path, spawned_pid) {
-                    return Err(error).context("desktop worker hydration UNKNOWN; identity retained and automatic restart blocked");
-                }
-                if spawned_pid.is_some() {
-                    terminate_failed_worker_start(&descriptor_path, false, spawned_pid);
-                }
-                return Err(error).context("could not hydrate resident worker");
-            }
-        };
-        self.workers
-            .lock()
-            .expect("workers mutex poisoned")
-            .insert(agent.worker_id.clone(), Arc::clone(&worker));
-        if let Some(current) = self
-            .agents
-            .lock()
-            .expect("agents mutex poisoned")
-            .get_mut(agent_id)
-        {
-            apply_session_summary(current, &summary);
-            self.database.upsert_agent(current)?;
-        }
-        eprintln!(
-            "{}",
-            json!({
-                "event": "worker_idle_hydrated",
-                "worker_id": agent.worker_id,
-                "agent_id": agent_id,
-                "generation": connected_descriptor.generation,
-            })
-        );
-        Ok(worker)
     }
 
     fn find_child(&self, agent_id: &str) -> Result<Option<(Arc<WorkerConnection>, Value)>> {
@@ -2777,6 +2574,9 @@ impl Runtime {
             let agent = agents
                 .get_mut(&root_agent_id)
                 .context("root agent was not found")?;
+            if agent.status == "stopped" {
+                bail!("agent is archived/stopped and must be explicitly resumed")
+            }
             if agent.controller_client_id.is_none() {
                 agent.controller_client_id = Some(client_id.to_owned());
                 self.database.upsert_agent(agent)?;
@@ -2835,10 +2635,7 @@ impl Runtime {
         let agent = agents
             .get(&root_agent_id)
             .with_context(|| format!("agent was not found: {agent_id}"))?;
-        if agent.controller_client_id.as_deref() != Some(client_id) {
-            bail!("client is an observer; take control before sending mutations")
-        }
-        Ok(())
+        require_controller(agent, client_id)
     }
 
     fn take_control(&self, agent_id: &str, client_id: &str) -> Result<Value> {
@@ -3177,6 +2974,24 @@ impl Runtime {
                 .collect();
             let mut outcomes = Vec::new();
             for worker in workers {
+                let Some(root) = self
+                    .agents
+                    .lock()
+                    .expect("agents mutex poisoned")
+                    .get(&worker.descriptor.root_agent_id)
+                    .map(|a| Arc::clone(&a.recovery))
+                else {
+                    continue;
+                };
+                let Ok(_transition) = root.transition.try_lock() else {
+                    continue;
+                };
+                if !self
+                    .live_worker(&worker.descriptor.worker_id)
+                    .is_some_and(|current| Arc::ptr_eq(&current, &worker))
+                {
+                    continue;
+                }
                 let initial = match worker.lifecycle.try_lock() {
                     Ok(_fence) => match self.inspect_idle_worker(&worker, threshold, true) {
                         Ok(inspection) => inspection,
@@ -3273,6 +3088,7 @@ impl Runtime {
                     .lock()
                     .expect("workers mutex poisoned")
                     .remove(&worker.descriptor.worker_id);
+                self.recovery.release(&worker.descriptor.worker_id);
                 let _ = self.database.release_workspace_lease(
                     &worker.descriptor.workspace_id,
                     &worker.descriptor.root_agent_id,
@@ -3405,6 +3221,16 @@ impl Runtime {
         {
             bail!("client is an observer; take control before archiving this session")
         }
+        // Holding residency here, never wait on an in-flight root transition.
+        let root = agent.as_ref().map(|a| Arc::clone(&a.recovery));
+        let _transition = root
+            .as_ref()
+            .map(|r| {
+                r.transition
+                    .try_lock()
+                    .map_err(|_| anyhow!("session writer is changing state; archive deferred"))
+            })
+            .transpose()?;
         let reserved = connection.execute(
             "INSERT OR IGNORE INTO session_archives(source_path,archive_path,agent_id,status)
              VALUES (?1,?2,?3,'pending')",
@@ -3486,6 +3312,7 @@ impl Runtime {
                 .lock()
                 .expect("workers mutex poisoned")
                 .remove(&current.worker_id);
+            self.recovery.release(&current.worker_id);
             self.database
                 .mark_interrupted_agent_work_uncertain(&current.agent_id)?;
             connection.execute("UPDATE schedules SET status='cancelled',claim=NULL,next_at_ms=NULL,revision=revision+1 WHERE agent_id=?1",
@@ -3574,24 +3401,62 @@ impl Runtime {
         Ok(json!({"archived":true,"session_path":target,"agent_id":agent.map(|a| a.agent_id)}))
     }
 
-    fn stop_agent(&self, agent_id: &str) -> Result<Value> {
-        self.stop_agent_inner(agent_id, false)
-    }
-
-    fn stop_agent_inner(&self, agent_id: &str, preserve_session: bool) -> Result<Value> {
-        let root = self
+    fn stop_agent(&self, command: &PublicCommand) -> Result<Value> {
+        let agent_id = require_agent_id(command)?;
+        let claim = match command.params.get("claim_if_free") {
+            None | Some(Value::Bool(false)) => false,
+            Some(Value::Bool(true))
+                if command.agent_id.is_some() && command.params.get("agent_id").is_none() =>
+            {
+                true
+            }
+            _ => bail!("claim_if_free requires a boolean and one explicit root agent_id"),
+        };
+        if !self
             .agents
             .lock()
             .expect("agents mutex poisoned")
-            .contains_key(agent_id);
-        if !root {
-            let worker = self.worker_for_agent(agent_id)?;
-            return worker.call(
+            .contains_key(agent_id)
+        {
+            if claim {
+                if self.find_child(agent_id)?.is_some()
+                    || self.unloaded_root_for_child(agent_id).is_some()
+                {
+                    return Err(api_error(
+                        "subagent_attach_required",
+                        "attach the child agent before stopping it",
+                    ));
+                }
+                bail!("agent was not found: {agent_id}")
+            }
+            self.assert_controller(agent_id, &command.client_id)?;
+            return self.worker_for_agent(agent_id)?.call(
                 "subagent.stop",
                 json!({"agent_id": agent_id}),
                 Duration::from_secs(3),
             );
         }
+        self.stop_root(
+            agent_id,
+            StopRequest::Client {
+                client_id: &command.client_id,
+                claim_if_free: claim,
+            },
+        )
+    }
+
+    fn stop_root(&self, agent_id: &str, request: StopRequest<'_>) -> Result<Value> {
+        let preserve_session = matches!(request, StopRequest::Shutdown { preserve: true });
+        let root = {
+            let agents = self.agents.lock().expect("agents mutex poisoned");
+            let agent = agents.get(agent_id).context("root agent was not found")?;
+            request.authorize(agent)?;
+            Arc::clone(&agent.recovery)
+        };
+        let _transition = root
+            .transition
+            .lock()
+            .expect("root transition mutex poisoned");
         let (agent, worker, resume_lifecycle) = {
             let _residency = self
                 .residency
@@ -3601,7 +3466,10 @@ impl Runtime {
             // missing or disconnected worker must never be started to stop it.
             let (agent, resume_lifecycle) = {
                 let mut agents = self.agents.lock().expect("agents mutex poisoned");
-                let agent = agents.get_mut(agent_id).context("agent was not found")?;
+                let current = agents.get_mut(agent_id).context("agent was not found")?;
+                // A controller can change while an already admitted start finishes.
+                request.authorize(current)?;
+                let mut agent = current.clone();
                 let resume_lifecycle = (preserve_session && agent.status != "stopped")
                     .then(|| agent.lifecycle.clone());
                 agent.status = "stopped".into();
@@ -3614,8 +3482,9 @@ impl Runtime {
                     }
                     .into(),
                 );
-                self.database.upsert_agent(agent)?;
-                (agent.clone(), resume_lifecycle)
+                self.database.upsert_agent(&agent)?;
+                *current = agent.clone();
+                (agent, resume_lifecycle)
             };
             let worker = self
                 .workers
@@ -3625,14 +3494,6 @@ impl Runtime {
                 .cloned();
             (agent, worker, resume_lifecycle)
         };
-        // No residency/registry lock is held while waiting for an admitted RPC
-        // or retiring its process tree. Hydration now observes the stopped root.
-        let _fence = worker.as_ref().map(|worker| {
-            worker
-                .lifecycle
-                .lock()
-                .expect("worker lifecycle mutex poisoned")
-        });
         let descriptor_path = self.paths.worker_descriptor(&agent.worker_id);
         let descriptor = match read_descriptor(&descriptor_path)
             .or_else(|error| worker.as_ref().map(|w| w.descriptor.clone()).ok_or(error))
@@ -3657,6 +3518,23 @@ impl Runtime {
                 None
             }
         };
+        // An early stop may precede the startup adoption job. Authenticate
+        // the existing proxy for graceful shutdown, never start a replacement.
+        let mut worker = worker;
+        if let Some(descriptor) = &descriptor {
+            recovery::validate_identity(&agent, descriptor)?;
+            if worker.is_none() && descriptor.status == "running" && process_alive(descriptor.pid) {
+                worker = Some(connect_worker(descriptor.clone(), self.database.clone())?);
+            }
+        }
+        // No residency/registry lock is held while waiting for an admitted RPC
+        // or retiring its process tree. Hydration now observes the stopped root.
+        let _fence = worker.as_ref().map(|worker| {
+            worker
+                .lifecycle
+                .lock()
+                .expect("worker lifecycle mutex poisoned")
+        });
         let result = worker
             .as_ref()
             .filter(|worker| worker.alive.load(Ordering::SeqCst))
@@ -3707,6 +3585,7 @@ impl Runtime {
             .lock()
             .expect("workers mutex poisoned")
             .remove(&agent.worker_id);
+        self.recovery.release(&agent.worker_id);
         if let Some(agent) = self
             .agents
             .lock()
@@ -3758,9 +3637,10 @@ impl Runtime {
                 .as_ref()
                 .is_some_and(|request| request.preserve_sessions);
         let agent_ids: Vec<_> = {
-            // Do not hold residency across stop_agent (it takes that lock).
+            // Do not hold residency across stop_root (it takes that lock).
             // Once shutdown=true, later starters fail under this same gate;
-            // earlier worker/helper starts finish before this snapshot.
+            // admitted starts are visible in this snapshot. Each stop then
+            // waits on its own root transition through publication or cleanup.
             let _drained = crate::desktop_owner::drain_processes(true, &self.residency);
             self.agents
                 .lock()
@@ -3772,9 +3652,12 @@ impl Runtime {
         let mut errors = Vec::new();
         for agent_id in agent_ids {
             if self
-                .stop_agent_inner(
+                .stop_root(
                     &agent_id,
-                    preserve_sessions && !self.desktop_startup_unknown.load(Ordering::SeqCst),
+                    StopRequest::Shutdown {
+                        preserve: preserve_sessions
+                            && !self.desktop_startup_unknown.load(Ordering::SeqCst),
+                    },
                 )
                 .is_err()
             {
@@ -3934,7 +3817,7 @@ fn handle_client(runtime: Arc<Runtime>, stream: UnixStream) -> Result<()> {
             )?;
             continue;
         }
-        if command.client_id.is_empty() {
+        if command.client_id.trim().is_empty() {
             write_value(
                 &writer,
                 &wire::error_response(&command.request_id, "client_id is required", Value::Null),
@@ -3957,6 +3840,9 @@ fn handle_client(runtime: Arc<Runtime>, stream: UnixStream) -> Result<()> {
         }
         stable_client_id.get_or_insert_with(|| command.client_id.clone());
 
+        if command.method != "daemon.hello" {
+            runtime.recovery.prepared.wait();
+        }
         let journal = if wire::mutation(&command.method) {
             match runtime.database.begin_command(&command) {
                 Ok(entry) => Some(entry),
@@ -4096,7 +3982,7 @@ fn dispatch(
                 "durable.messaging.v1", "session.lifecycle.v1",
                 "worker.idle-eviction.v1", "database.backup.v1",
                 "agent.preset-selection.v1", "preset.discovery.v1", "command.status.v1",
-                "daemon.shutdown-preserve.v1"
+                "daemon.shutdown-preserve.v1", "agent.stop-claim-if-free.v1"
             ]
         })),
         "daemon.status" => Ok(json!({
@@ -4124,8 +4010,7 @@ fn dispatch(
         }
         "daemon.update" => {
             let purged_expired_leases = runtime.database.purge_expired_leases()?;
-            runtime.adopt_workers();
-            runtime.recover_missing_workers();
+            runtime.recover_workers(false);
             let idle_sweep = runtime.sweep_idle_workers()?;
             Ok(json!({
                 "updated": true,
@@ -4177,11 +4062,7 @@ fn dispatch(
             let agent_id = require_agent_id(command)?;
             runtime.take_control(agent_id, &command.client_id)
         }
-        "agent.stop" => {
-            let agent_id = require_agent_id(command)?;
-            runtime.assert_controller(agent_id, &command.client_id)?;
-            runtime.stop_agent(agent_id)
-        }
+        "agent.stop" => runtime.stop_agent(command),
         "session.archive" => {
             let source = command
                 .params
@@ -5315,6 +5196,9 @@ fn connect_worker(
     if registration.get("type").and_then(Value::as_str) != Some("worker.register")
         || registration.get("worker_id").and_then(Value::as_str)
             != Some(descriptor.worker_id.as_str())
+        || registration["agent_id"] != descriptor.agent_id
+        || registration["generation"] != descriptor.generation
+        || registration["pid"].as_u64() != descriptor.pid.map(u64::from)
     {
         bail!("worker registration did not match descriptor")
     }
@@ -5978,6 +5862,13 @@ fn chunk_text(value: &str, max_chars: usize) -> Vec<String> {
         chunks.push(current);
     }
     chunks
+}
+
+fn require_controller(agent: &AgentRecord, client_id: &str) -> Result<()> {
+    if agent.controller_client_id.as_deref() != Some(client_id) {
+        bail!("client is an observer; take control before sending mutations")
+    }
+    Ok(())
 }
 
 fn require_agent_id(command: &PublicCommand) -> Result<&str> {
