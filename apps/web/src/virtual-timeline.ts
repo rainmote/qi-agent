@@ -55,3 +55,27 @@ export function restoreAnchor(layout: TimelineLayout, anchor: ScrollAnchor | nul
   const height = layout.offsets[index + 1] - layout.offsets[index];
   return layout.offsets[index] + Math.min(anchor.offset, height - 1);
 }
+
+/** A tail height change must not rebuild the history offsets or ID map. */
+export function joinedLayout(history: TimelineLayout, tail: TimelineLayout) {
+  const split = history.ids.length;
+  const count = split + tail.ids.length;
+  const inTail = (top: number) => tail.ids.length > 0 && (top >= history.total || !split);
+  const at = (top: number) => inTail(top) ? split + rowAt(tail, top - history.total) : rowAt(history, top);
+  return {
+    total: history.total + tail.total,
+    count,
+    has: (id: string) => history.index.has(id) || tail.index.has(id),
+    offset: (index: number) => index <= split ? history.offsets[index] : history.total + tail.offsets[index - split],
+    range(top: number, height: number, overscan = 600) {
+      return { start: at(Math.max(0, top - overscan)), end: Math.min(count, at(top + height + overscan) + 1) };
+    },
+    capture(top: number) {
+      return inTail(top) ? captureAnchor(tail, top - history.total) : captureAnchor(history, top);
+    },
+    restore(anchor: ScrollAnchor | null) {
+      const relative = restoreAnchor(tail, anchor);
+      return relative === null ? restoreAnchor(history, anchor) : history.total + relative;
+    },
+  };
+}
