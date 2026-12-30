@@ -123,10 +123,42 @@ test("two tabs keep simultaneous same-ID sends, streams and equal command IDs is
     })));
     assert.deepEqual(durable, markers.map(marker => [marker]));
     assert.deepEqual(submissions, [1, 1]);
+    // Observe dispatch on the two real connections. Forward every RPC to the daemon.
+    const reloads = [0, 0];
+    workers.forEach((worker, i) => {
+      const call = worker.call.bind(worker);
+      worker.call = (...args) => {
+        if (args[0] === "provider.settings.reload") reloads[i]++;
+        return call(...args);
+      };
+    });
+    const retry = async (sessionIds: unknown[]) => {
+      const response = await context.request.post(`${base}/api/providers/reload`, { data: { sessionIds } });
+      const body = await response.json();
+      assert.equal(response.status(), 200, JSON.stringify(body.error));
+      return body.result;
+    };
+    const targets = workspaces.map(w => ({ workspaceId: w.id, sessionId: "same" }));
+    const bOnly = await retry([targets[1], targets[1]]);
+    assert.deepEqual(reloads, [0, 1]);
+    assert.deepEqual(bOnly.appliedTargets, [targets[1]]);
+    assert.deepEqual(bOnly.failures, []);
+    const ambiguous = await retry(["same"]);
+    assert.deepEqual(ambiguous.applied, []);
+    assert.equal(ambiguous.failures[0].code, "ambiguous_session");
+    assert.deepEqual(reloads, [0, 1]);
+    assert.deepEqual((await retry([targets[0]])).appliedTargets, [targets[0]]);
+    assert.deepEqual(reloads, [1, 1]);
     await tabs[0].close();
     await until(async () => workers[0].idle, "closing one tab should release just its own client");
     assert.equal(workers[1].idle, false);
     await workers[0].close();
+    const offline = await retry([targets[0]]);
+    assert.deepEqual(offline.applied, []);
+    assert.equal(offline.failures[0].workspaceId, workspaces[0].id);
+    assert.equal((await retry(["same"])).failures[0].code, "ambiguous_session");
+    assert.deepEqual(reloads, [1, 1]);
+    console.log(JSON.stringify({ providerReloads: reloads, bOnly: bOnly.appliedTargets, unscoped: ambiguous.failures[0].code }));
     assert.deepEqual(await receipts(), admissions);
     const recovered = await host.sessions.worker("same", workspaces[0].id, true);
     assert.notEqual(recovered, workers[0]);

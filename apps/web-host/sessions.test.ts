@@ -626,6 +626,98 @@ test("shutdown after archiving the last session uses a daemon control connection
   }
 });
 
+test("provider retry isolates same-ID workers, preserves scoped failures and never hydrates a missing target", async () => {
+  const value = await fixture(), other = join(value.root, "other");
+  const roots = [value.workspace, other], calls: string[] = [];
+  let failB = true, created = 0;
+  const manager = new SessionManager(value.registry, value.root, {}, root => {
+    created++;
+    return new FakeWorker({ session_id: "same" }, async method => {
+      if (method !== "provider.settings.reload") return {};
+      calls.push(root);
+      if (root === other && failB) throw new Error("B timeout");
+      return { warnings: ["fixture warning"] };
+    });
+  });
+  try {
+    for (const root of roots) {
+      const dir = join(root, ".qi-agent", "sessions");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "same.jsonl"), JSON.stringify({ type: "session/start", data: { session_id: "same" } }) + "\n");
+    }
+    const a = { workspaceId: value.workspaceId, sessionId: "same" };
+    const b = { workspaceId: (await value.registry.add(other)).id, sessionId: "same" };
+    const first = await manager.open("same", true, a.workspaceId);
+    await manager.open("same", true, b.workspaceId);
+    const global = await manager.reloadProviderSettings();
+    assert.deepEqual(calls.splice(0), roots);
+    assert.deepEqual(global.applied, ["same"]);
+    assert.deepEqual(global.appliedTargets, [a]);
+    assert.deepEqual(global.failures, [{ ...b, sessionName: "same", message: "B timeout" }]);
+    assert.deepEqual(global.warnings, [{ ...a, sessionName: "same", message: "fixture warning" }]);
+    failB = false;
+    const retry = await manager.reloadProviderSettings(global.failures.map(({ workspaceId, sessionId }) => ({ workspaceId: workspaceId!, sessionId })));
+    assert.deepEqual(calls.splice(0), [other]);
+    assert.deepEqual(retry.appliedTargets, [b]);
+    assert.equal(retry.warnings?.[0].workspaceId, b.workspaceId);
+    assert.deepEqual(retry.failures, []);
+    const both = await manager.reloadProviderSettings([a, b, a]);
+    assert.deepEqual(calls.splice(0).sort(), [...roots].sort());
+    assert.deepEqual(both.appliedTargets, [a, b]);
+    for (const detached of [false, true]) {
+      if (detached) first.worker.emit("exit");
+      const rejected = await manager.reloadProviderSettings(["same", "same"]);
+      assert.deepEqual(rejected.applied, []);
+      assert.equal(rejected.failures.length, 1);
+      assert.equal(rejected.failures[0].code, "ambiguous_session");
+      assert.equal(rejected.failures[0].workspaceId, undefined);
+      assert.deepEqual(calls, []);
+    }
+    const missing = await manager.reloadProviderSettings([a, { ...b, workspaceId: "unknown" }]);
+    assert.deepEqual(missing.failures.map(f => f.workspaceId), [a.workspaceId, "unknown"]);
+    assert.deepEqual(calls, []);
+    assert.equal(created, 2);
+    assert.deepEqual((await manager.reloadProviderSettings([b])).appliedTargets, [b]);
+    assert.deepEqual(calls.splice(0), [other]);
+    await value.registry.remove(b.workspaceId);
+    assert.equal((await manager.reloadProviderSettings([b])).failures[0].workspaceId, b.workspaceId);
+    assert.deepEqual(calls, []);
+    assert.equal(created, 2);
+  } finally { await manager.closeAll(); await rm(value.root, { recursive: true, force: true }); }
+});
+
+test("provider retry does not credit a replacement worker after revocation during reload", async () => {
+  const value = await fixture(), target = { workspaceId: value.workspaceId, sessionId: "unique" };
+  const path = join(value.workspace, ".qi-agent", "sessions", "one.jsonl");
+  let release!: () => void, enter!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const called = new Promise<void>(resolve => { enter = resolve; });
+  let attempts = 0;
+  const manager = new SessionManager(value.registry, value.root, {}, () => new FakeWorker({ session_id: "unique" }, async method => {
+    if (method === "provider.settings.reload") { attempts++; enter(); await gate; }
+    return {};
+  }));
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify({ type: "session/start", data: { session_id: "unique" } }) + "\n");
+    await manager.open("unique", true, target.workspaceId);
+    const pending = manager.reloadProviderSettings(["unique"]);
+    await called;
+    await value.registry.remove(target.workspaceId);
+    await value.registry.add(value.workspace);
+    await manager.open("unique", true, target.workspaceId);
+    release();
+    const result = await pending;
+    assert.deepEqual(result.applied, []);
+    assert.equal(result.failures[0].workspaceId, target.workspaceId);
+    assert.equal(attempts, 1);
+    const next = await manager.reloadProviderSettings(["unique", target, "unique"]);
+    assert.deepEqual(next.applied, ["unique"]);
+    assert.deepEqual(next.appliedTargets, [target]);
+    assert.equal(attempts, 2);
+  } finally { release(); await manager.closeAll(); await rm(value.root, { recursive: true, force: true }); }
+});
+
 test("provider reload reports partial failures and retries only selected sessions", async () => {
   const value = await fixture();
   const calls: string[] = [];

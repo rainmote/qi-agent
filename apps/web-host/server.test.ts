@@ -818,7 +818,7 @@ test("web host increments the port until one is available", async () => {
 
 test("provider save exposes reload failures and retry does not resave credentials", async () => {
   const fixture = await streamFixture();
-  const calls: Array<readonly string[] | undefined> = [];
+  const calls: Array<Parameters<typeof fixture.host.sessions.reloadProviderSettings>[0]> = [];
   fixture.host.sessions.reloadProviderSettings = async (ids) => {
     calls.push(ids);
     return { scope: "open-web-sessions", applied: ids ? ["failed"] : [], failures: ids ? []
@@ -838,6 +838,33 @@ test("provider save exposes reload failures and retry does not resave credential
     assert.deepEqual(retried.result.applied, ["failed"]);
     assert.deepEqual(calls, [undefined, ["failed"]]);
     assert.equal((await post("/api/providers/reload", { sessionIds: "invalid" })).status, 400);
+  } finally { await fixture.close(); }
+});
+
+test("provider retry accepts scoped and legacy IDs and validates the entire batch before dispatch", async () => {
+  const fixture = await streamFixture();
+  const calls: Array<Parameters<typeof fixture.host.sessions.reloadProviderSettings>[0]> = [];
+  fixture.host.sessions.reloadProviderSettings = async ids => {
+    calls.push(ids);
+    return { scope: "open-web-sessions", applied: [], failures: [] };
+  };
+  const post = (body: unknown) => fetch(`${fixture.base}/api/providers/reload`, {
+    method: "POST", headers: { Authorization: "Bearer stream-test", "Content-Type": "application/json", Origin: fixture.base },
+    body: JSON.stringify(body),
+  });
+  try {
+    const workspaceId = fixture.host.workspaces.list()[0].id, target = { sessionId: "same", workspaceId };
+    assert.equal((await post({ sessionIds: [target, "unique"] })).status, 200);
+    assert.equal((await post({ sessionIds: ["same"], workspaceId })).status, 200);
+    assert.deepEqual(calls, [[target, "unique"], [target]]);
+    for (const bad of [null, {}, [], "", " ", "x".repeat(257), { sessionId: "same" }, { workspaceId },
+      { ...target, workspaceId: null }, { ...target, workspaceId: " " }, { ...target, workspaceId: "a".repeat(257) },
+      { ...target, sessionId: 1 }, { ...target, sessionId: "" }, { ...target, sessionId: "z".repeat(257) }]) {
+      assert.equal((await post({ sessionIds: [target, bad] })).status, 400, JSON.stringify(bad));
+    }
+    for (const invalid of [{}, { sessionIds: Array(257).fill(target) }, { sessionIds: ["same"], workspaceId: null },
+      { sessionIds: [target], workspaceId: "conflicting" }]) assert.equal((await post(invalid)).status, 400);
+    assert.equal(calls.length, 2, "a malformed scope must never fall back to a legacy ID or partial dispatch");
   } finally { await fixture.close(); }
 });
 
