@@ -29,6 +29,8 @@ import { draftDisabledReason, recoverDraft } from "./draft-recovery";
 import type { DurableEvent } from "./types";
 import { useSessionEvents } from "./use-session-events";
 import { useSessionRuntime } from "./use-session-runtime";
+import { useProviderReload } from "./use-provider-reload";
+import { wasReloaded } from "./provider-reload";
 import { fromSnapshot, prependHistory, staleSnapshot, type Projection } from "./projection";
 import { Timeline } from "./Timeline";
 import { prepareDraft, turnRequest } from "./session-submission";
@@ -284,6 +286,22 @@ export function App() {
   }, [workbench, workspaceId]);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const providerViewCurrent = captureOperation();
+  const providerReload = useProviderReload(bootstrap, async (current, receipt) => {
+    const source = activeSession || draftSession;
+    // model.list can reconnect a detached worker. Only refresh the view that
+    // received this update, never a failed target or a same-ID neighbour.
+    if (!source || !providerViewCurrent() || (receipt && !wasReloaded(receipt, source))) return;
+    const modelCurrent = modelScope.current.capture();
+    const next = await api.rpc<{ current: ModelEntry | null; providers: ModelEntry[] }>(source.id, "model.list", {}, source.workspaceId);
+    if (!current() || !providerViewCurrent() || !modelCurrent()) return;
+    setModels(next);
+    const selected = next.providers.find(entry => entry.id === pendingModel) || next.current;
+    setPendingModel(selected?.id || null);
+    if (selected?.id !== pendingModel || !selected?.["thinking-levels"]?.includes(pendingThinking || "")) {
+      setPendingThinking(selected?.["thinking-level"] || null);
+    }
+  });
   const [settingsInitialFocus, setSettingsInitialFocus] = useState<string>();
   useEffect(() => { if (!settingsOpen) setSettingsInitialFocus(undefined); }, [settingsOpen]);
   const [shortcutsOpen, setShortcutsOpen] = useState(false), shortcutsReturnToSettings = useRef(false);
@@ -1504,20 +1522,7 @@ export function App() {
         if (needsFullAccessConfirmation(mode)) { setReturnToSettings(true); setSettingsOpen(false); }
         requestPolicy(mode);
       }}
-      onProvidersChanged={async () => {
-        const current = captureOperation();
-        const modelCurrent = modelScope.current.capture();
-        const source = activeSession || draftSession;
-        if (!source) return;
-        const next = await api.rpc<{ current: ModelEntry | null; providers: ModelEntry[] }>(source.id, "model.list", {}, source.workspaceId);
-        if (!current() || !modelCurrent()) return;
-        setModels(next);
-        const selected = next.providers.find(entry => entry.id === pendingModel) || next.current;
-        setPendingModel(selected?.id || null);
-        if (selected?.id !== pendingModel || !selected?.["thinking-levels"]?.includes(pendingThinking || "")) {
-          setPendingThinking(selected?.["thinking-level"] || null);
-        }
-      }}
+      providerReload={providerReload}
       onAddWorkspace={() => { setSettingsOpen(false); setWorkspaceDialogOpen(true); }} onRemoveWorkspace={removeWorkspace} />}
     {shortcutsOpen && <ShortcutReference onClose={closeShortcuts} context={{ workspace: !!workspaceId, session: !!activeSession, busy, codeView: preferences.codeView }} />}
     {workspaceDialogOpen && <WorkspaceDialog key={desktopWorkspacePath || "manual"} initialPath={desktopWorkspacePath || activeWorkspace?.path} onClose={() => setWorkspaceDialogOpen(false)} onSelect={addWorkspace} />}

@@ -3,7 +3,9 @@ import { useEffect, useMemo, useState } from "react";
 import { api } from "./api";
 import { Icon } from "./icons";
 import type { ProviderInput, ProviderModelSettings, ProviderPreset, ProviderProtocol,
-  ProviderSettings, ProviderReloadResult } from "./types";
+  ProviderSettings, ProviderReloadIssue, ProviderReloadResult, Workspace } from "./types";
+import { reloadKey, reloadSelectors } from "./provider-reload";
+import type { ProviderReloadState } from "./use-provider-reload";
 
 type ProviderDraft = ProviderInput;
 type Editor = {
@@ -224,25 +226,30 @@ function ProviderEditor({ editor, presets, onEditor, onSaved }: {
   </div>;
 }
 
-export function ProviderReloadNotice({ report, retrying, onRetry }: {
-  report: ProviderReloadResult; retrying: boolean; onRetry: () => void;
+export function ProviderReloadNotice({ report, retrying, onRetry, workspaces, canRetry = reloadSelectors(report).length > 0 }: {
+  report: ProviderReloadResult; retrying: boolean; onRetry: () => void; workspaces?: Workspace[]; canRetry?: boolean;
 }) {
+  const issue = (row: ProviderReloadIssue, index: number) => {
+    const workspace = workspaces?.find(w => w.id === row.workspaceId);
+    return <li key={`${reloadKey(row)}-${index}`}>
+      {row.workspaceId && <span title={workspace?.path}>{workspace?.name || row.workspaceId} / </span>}
+      <strong>{row.sessionName}</strong>：{row.message}</li>;
+  };
   return <div className="provider-reload-notice" role="status">
     <p>{report.failures.length ? t("配置已保存，{0} 个 Web 会话尚未生效。", report.failures.length)
       : report.applied.length ? t("配置已保存，已更新 {0} 个 Web 会话。", report.applied.length)
         : t("配置已保存，将在新打开的 Web 会话中加载。")}</p>
-    {!!report.warnings?.length && <ul>{report.warnings.map((warning, index) =>
-      <li key={`${warning.sessionId}-${index}`}><strong>{warning.sessionName}</strong>：{warning.message}</li>)}</ul>}
+    {!!report.warnings?.length && <ul>{report.warnings.map(issue)}</ul>}
     {report.failures.length > 0 && <>
-      <ul>{report.failures.map((failure) => <li key={failure.sessionId}>
-        <strong>{failure.sessionName}</strong>：{failure.message}</li>)}</ul>
-      <button type="button" className="button ghost" disabled={retrying} onClick={onRetry}>
+      <ul>{report.failures.map(issue)}</ul>
+      {canRetry ? <button type="button" className="button ghost" disabled={retrying} onClick={onRetry}>
         {retrying ? t("正在重试…") : t("重试未生效会话")}</button>
+        : <p>{t("无法确认会话所属的工作区。请核对项目和会话后再更新配置。")}</p>}
     </>}
   </div>;
 }
 
-export function ProviderSettingsPanel({ onChanged }: { onChanged?: () => Promise<void> | void }) {
+export function ProviderSettingsPanel({ reload }: { reload: ProviderReloadState }) {
   const [providers, setProviders] = useState<ProviderSettings[]>([]);
   const [presets, setPresets] = useState<ProviderPreset[]>([]);
   const [editor, setEditor] = useState<Editor | null>(null);
@@ -257,25 +264,9 @@ export function ProviderSettingsPanel({ onChanged }: { onChanged?: () => Promise
     finally { setLoading(false); }
   };
   useEffect(() => { void load(); }, []);
-  const [reload, setReload] = useState<ProviderReloadResult | null>(null);
-  const [retrying, setRetrying] = useState(false);
   const activeProvider = useMemo(() => editor?.kind === "edit" ? editor.draft.id : null, [editor]);
   const saved = async (report?: ProviderReloadResult) => {
-    if (report) setReload(report);
-    await load();
-    // Persistence already succeeded; a disconnected active view must not turn
-    // this into a misleading "save failed" result or hide the retry report.
-    try { await onChanged?.(); }
-    catch { setError(t("配置已保存，但当前页面信息未刷新，请重新打开会话。")); }
-  };
-  const retry = async () => {
-    if (!reload || retrying) return;
-    setRetrying(true); setError(null);
-    try {
-      const result = await api.reloadProviders(reload.failures.map((failure) => failure.sessionId));
-      await saved({ ...result, applied: [...new Set([...reload.applied, ...result.applied])] });
-    } catch (value) { setError(value instanceof Error ? value.message : t("无法重新加载配置")); }
-    finally { setRetrying(false); }
+    await Promise.all([reload.saved(report), load()]);
   };
   const firstPreset = presets[0];
   return <section className="provider-settings-panel">
@@ -283,7 +274,9 @@ export function ProviderSettingsPanel({ onChanged }: { onChanged?: () => Promise
     <p className="provider-settings-copy">{t("API 提供方使用 API Key；ChatGPT 订阅会自动读取本机 Codex 登录状态。")}</p>
     {loading && !providers.length && <div className="settings-empty">{t("正在读取提供方…")}</div>}
     {error && <p className="form-error">{error}</p>}
-    {reload && <ProviderReloadNotice report={reload} retrying={retrying} onRetry={() => void retry()} />}
+    {reload.error && <p className="form-error">{reload.error}</p>}
+    {reload.report && <ProviderReloadNotice report={reload.report} retrying={reload.retrying} canRetry={reload.canRetry}
+      workspaces={reload.workspaces} onRetry={() => void reload.retry()} />}
     <div className="provider-list" role="list">
       {providers.map((provider) => <div className={`provider-card ${activeProvider === provider.id ? "editing" : ""}`}
         role="listitem" key={provider.id}>

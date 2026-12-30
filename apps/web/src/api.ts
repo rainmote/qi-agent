@@ -3,7 +3,7 @@ import type { ReviewResult } from "../../web-host/git-review";
 import { mutation } from "../../shared/methods";
 import { uiText as t } from "./i18n";
 import type { AttachmentRef, ChangeSet, FileListing, FilePreview } from "../../web-host/workspace-files";
-import type { DurableEvent, AgentPresetSummary, HostEvent, ProviderInput, ProviderModelSettings, ProviderPreset, ProviderSettings, ProviderReloadResult,
+import type { DurableEvent, AgentPresetSummary, HostEvent, ProviderInput, ProviderModelSettings, ProviderPreset, ProviderSettings, ProviderReloadResult, ProviderReloadSelector,
   SessionSnapshot, SessionSummary, Workspace } from "./types";
 
 interface ApiEnvelope<T> {
@@ -223,7 +223,7 @@ export const api = {
     }),
   removeProvider: (id: string) => request<{ removed: boolean; reload: ProviderReloadResult }>(
     `/api/providers/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  reloadProviders: (sessionIds: string[]) => request<ProviderReloadResult>("/api/providers/reload", {
+  reloadProviders: (sessionIds: ProviderReloadSelector[]) => request<ProviderReloadResult>("/api/providers/reload", {
     method: "POST", body: JSON.stringify({ sessionIds }),
   }),
   discoverProviderModels: (input: { providerId?: string; baseUrl?: string; apiKey?: string }) =>

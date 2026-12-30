@@ -727,6 +727,7 @@ export const english: Record<string, string> = {
   "配置已保存，将在新打开的 Web 会话中加载。": "Saved; new Web sessions will load this configuration.",
   "正在重试…": "Retrying…",
   "重试未生效会话": "Retry unapplied sessions",
+  "无法确认会话所属的工作区。请核对项目和会话后再更新配置。": "The workspace could not be identified. Check the project and session before updating settings.",
   "无法读取提供方": "Could not load providers",
   "配置已保存，但当前页面信息未刷新，请重新打开会话。": "Configuration saved, but this page did not refresh. Reopen the session.",
   "无法重新加载配置": "Could not reload configuration",
