@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -73,8 +74,11 @@ test('headless controller checkpoints phases and distinguishes failed and absent
     if (MODE === 'process') process.exitCode = 2;
     if (MODE === 'incomplete') cases.pop();
     writeFileSync(join(dir, 'one.png'), 'fixture');
-    const receipt = { engine:'webkit', headless:true, browserVersion:'fixture',
+    const receipt = { engine:'webkit', suite:'composer', headless:true, browserVersion:'fixture',
+      sourceSha: process.env.QI_AGENT_UI_SOURCE_SHA, invocationId: process.env.QI_AGENT_UI_INVOCATION_ID,
+      runId: process.env.GITHUB_RUN_ID, runAttempt: process.env.GITHUB_RUN_ATTEMPT,
       status: MODE === 'assertion' ? 'FAIL' : 'PASS', errors:[], interrupted:false, cleanup:{browser:'closed'}, cases };
+    if (MODE === 'stale-child') receipt.invocationId = 'previous';
     if (MODE === 'suite-close') receipt.cleanup.browser = 'Error: failed to close';
     if (MODE === 'page-close') Object.assign(cases[0], { status: 'FAIL', cleanupError: 'Page close failed' });
     if (MODE === 'child-interrupt') receipt.interrupted = true;
@@ -87,11 +91,13 @@ test('headless controller checkpoints phases and distinguishes failed and absent
       receipt.status = 'FAIL'; process.exitCode = 1;
     }
     writeFileSync(join(dir, 'result.json'), JSON.stringify(receipt));`);
-  const env = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', QI_AGENT_PLAYWRIGHT_MODULE: join(root, 'playwright.mjs') };
+  const env = { PATH: process.env.PATH, HOME: root, GIT_CONFIG_NOSYSTEM: '1', GITHUB_RUN_ID: '7341', GITHUB_RUN_ATTEMPT: '2',
+    QI_AGENT_PLAYWRIGHT_MODULE: join(root, 'playwright.mjs') };
   const git = (...args) => execFileSync('git', args, { cwd: root, env });
   git('init', '-q'); git('add', '.');
   git('-c', 'user.name=fixture', '-c', 'user.email=test@invalid.local', 'commit', '-qm', 'fixture');
-  for (const [mode, kind] of Object.entries({ ok: undefined, 'final-interrupt': 'interrupted', launch: 'infrastructure', missing: 'missing_receipt',
+  for (const [mode, kind] of Object.entries({ 'stale-child': 'invalid_receipt', ok: undefined, 'final-interrupt': 'interrupted',
+    launch: 'infrastructure', missing: 'missing_receipt',
     malformed: 'invalid_receipt', incomplete: 'invalid_receipt', assertion: 'assertion', timeout: 'timeout',
     'child-timeout': 'timeout', process: 'process', interrupt: 'interrupted', 'suite-close': 'cleanup', 'page-close': 'cleanup',
     'child-interrupt': 'interrupted', 'connect-timeout': 'timeout', 'browser-page-error': 'browser',
@@ -121,6 +127,13 @@ test('headless controller checkpoints phases and distinguishes failed and absent
       assert.equal(checkpoint.groups[0].status, 'RUNNING');
       assert.equal(checkpoint.phases.at(-1).name, 'webkit/composer/run');
       assert.match(readFileSync(join(folder, group.log), 'utf8'), /fixture started/);
+    }
+    if (mode === 'ok') {
+      const bytes = readFileSync(join(folder, group.result));
+      assert.equal(group.resultSha256, createHash('sha256').update(bytes).digest('hex'));
+      const result = JSON.parse(bytes);
+      assert.ok(report.invocationId);
+      for (const field of ['sourceSha', 'invocationId', 'runId', 'runAttempt']) assert.equal(result[field], report[field]);
     }
     if (mode === 'timeout') assert.equal(group.timedOut, true);
     if (mode === 'save-failure' || mode === 'ok') {

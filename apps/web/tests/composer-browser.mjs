@@ -7,7 +7,9 @@ const output = resolve(process.env.QI_AGENT_BROWSER_ARTIFACTS);
 await mkdir(output, { recursive: false });
 import { composerSpecs as specs } from './ui-cases.mjs';
 
-const report = { status: 'RUNNING', engine: process.env.QI_AGENT_BROWSER_ENGINE || 'chromium',
+const report = { status: 'RUNNING', engine: process.env.QI_AGENT_BROWSER_ENGINE || 'chromium', suite: 'composer',
+  sourceSha: process.env.QI_AGENT_UI_SOURCE_SHA, invocationId: process.env.QI_AGENT_UI_INVOCATION_ID,
+  runId: process.env.GITHUB_RUN_ID ?? null, runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
   headless: true, scope: 'Core Preview production UI with offline API fixture',
   startedAt: new Date().toISOString(), cases: specs.map(spec => ({ ...spec, status: 'NOT_RUN' })), errors: [], cleanup: {} };
 const save = () => writeFile(resolve(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');

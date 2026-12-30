@@ -26,12 +26,13 @@ const selectedSuites = values.suite === 'all' ? Object.keys(suites) : [values.su
 const timeout = Number(values['timeout-ms']);
 assert(Number.isInteger(timeout) && timeout >= 1000 && timeout <= 180000, 'timeout-ms must be 1000..180000');
 const source = await realpath(resolve(values['source-root'] || resolve(import.meta.dirname, '../../..')));
-const output = resolve(values.artifacts || resolve(source, 'out/web-headless'), new Date().toISOString().replaceAll(':', '-') + '-' + randomUUID());
+const invocationId = randomUUID();
+const output = resolve(values.artifacts || resolve(source, 'out/web-headless'), new Date().toISOString().replaceAll(':', '-') + '-' + invocationId);
 await mkdir(output, { recursive: true });
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
 const engines = values.browser === 'all' ? ['chromium', 'webkit'] : [values.browser];
 const report = { status: 'RUNNING', startedAt: new Date().toISOString(), source,
-  runId: process.env.GITHUB_RUN_ID ?? null, runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
+  invocationId, runId: process.env.GITHUB_RUN_ID ?? null, runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
   platform: { os: platform(), release: release(), arch: arch(), node: process.version },
   profile: 'offline-api-fixture; no real model/LCU calls', output,
   phases: [], groups: engines.flatMap(engine => selectedSuites.map(suite => ({ engine, suite, status: 'NOT_RUN' }))), staticErrors: [], cleanup: {} };
@@ -149,7 +150,7 @@ async function runGroup(group, url) {
     child = spawn(process.execPath, [resolve(import.meta.dirname, suites[group.suite].script)], {
       cwd: source, detached: process.platform !== 'win32', stdio: ['ignore', 'pipe', 'pipe'],
       env: { ...process.env, QI_AGENT_WEB_TEST_URL: url, QI_AGENT_BROWSER_ENGINE: group.engine,
-        QI_AGENT_BROWSER_ARTIFACTS: folder,
+        QI_AGENT_BROWSER_ARTIFACTS: folder, QI_AGENT_UI_SOURCE_SHA: report.sourceSha, QI_AGENT_UI_INVOCATION_ID: invocationId,
         QI_AGENT_PLAYWRIGHT_MODULE: playwrightPath, QI_AGENT_BROWSER_WS_ENDPOINT: owner.wsEndpoint() },
     });
     currentChild = child;
@@ -171,14 +172,19 @@ async function runGroup(group, url) {
     group.exit = exit;
     await beginPhase(`${prefix}/receipt`);
     let bytes;
-    try { bytes = await readFile(resolve(folder, 'result.json'), 'utf8'); }
+    try { bytes = await readFile(resolve(folder, 'result.json')); }
     catch (error) {
       if (error.code === 'ENOENT') failureKind = 'missing_receipt';
       throw error;
     }
     failureKind = 'invalid_receipt';
-    const result = JSON.parse(bytes);
     group.result = `${group.engine}/${group.suite}/result.json`;
+    group.resultSha256 = sha(bytes);
+    const result = JSON.parse(bytes.toString('utf8'));
+    for (const key of ['sourceSha', 'invocationId', 'runId', 'runAttempt']) {
+      assert.equal(result[key], report[key], `Wrong child receipt identity: ${key}`);
+    }
+    assert.equal(result.suite, group.suite, 'Wrong child receipt identity: suite');
     group.browserVersion = result.browserVersion;
     group.counts = { total: result.cases.length, passed: result.cases.filter(row => row.status === 'PASS').length,
       failed: result.cases.filter(row => row.status === 'FAIL').length, notRun: result.cases.filter(row => row.status === 'NOT_RUN').length };

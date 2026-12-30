@@ -9,7 +9,8 @@ import { suites } from '../../apps/web/tests/ui-cases.mjs';
 import { validateUIResult } from '../../apps/web/tests/ui-results.mjs';
 
 const read = async file => JSON.parse(await readFile(file, 'utf8'));
-const digest = async file => createHash('sha256').update(await readFile(file)).digest('hex');
+const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
+const digest = async file => sha256(await readFile(file));
 const checkout = resolve(import.meta.dirname, '../..');
 async function fingerprints(root, files) {
   const result = {};
@@ -55,6 +56,7 @@ export async function checkUIEvidence(root, engine, sha, env = process.env) {
   assert.equal(report.sourceSha, sha, 'Wrong UI source');
   assert.equal(report.runId, runId, 'Wrong UI run');
   assert.equal(report.runAttempt, attempt, 'Wrong UI attempt');
+  assert.match(report.invocationId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/, 'Missing UI invocation ID');
   assert.equal(report.dirty, false, 'Dirty UI source');
   assert.equal(report.build, 'CORE_PREVIEW_PRODUCTION');
   assert.deepEqual(report.targetSource, { sha, dirty: false, edition: 'core-preview' });
@@ -82,7 +84,15 @@ export async function checkUIEvidence(root, engine, sha, env = process.env) {
     assert.equal(group.logSha256, await digest(resolve(output, group.log)));
     assert.equal(group.result, `${engine}/${suite}/result.json`);
     const folder = resolve(output, engine, suite);
-    const receipt = await read(resolve(folder, 'result.json'));
+    // Hash and validate a single read so replacing the file between reads cannot
+    // pair the digest from one invocation with the results from another.
+    const bytes = await readFile(resolve(folder, 'result.json'));
+    assert.equal(group.resultSha256, sha256(bytes), 'Wrong child receipt digest');
+    const receipt = JSON.parse(bytes.toString('utf8'));
+    for (const key of ['sourceSha', 'invocationId', 'runId', 'runAttempt']) {
+      assert.equal(receipt[key], report[key], `Wrong child receipt identity: ${key}`);
+    }
+    assert.equal(receipt.suite, suite, 'Wrong child receipt identity: suite');
     rejectFailures(receipt);
     assert.equal(group.browserVersion, receipt.browserVersion);
     const counts = await validateUIResult(receipt, { engine, suite, folder });
