@@ -26,7 +26,7 @@ test("only recover the original user's message and same-project files in the sou
   assert.equal(failedSubmissionDraft({ ...operation, params: { ...payload, options: { "continuation-of": "run" } } }, session), null);
 });
 
-for (const outcome of ["failed", "pending", "uncertain", "disconnect", "status-offline", "already-failed", "navigated"]) {
+for (const outcome of ["failed", "pending", "uncertain", "disconnect", "status-offline", "already-failed", "navigated", "gateway", "malformed"]) {
   test(`manual retry preserves the captured submission and settles only conclusive failures (${outcome})`, async t => {
     const storage = new Map<string, string>();
     const previous = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
@@ -48,6 +48,8 @@ for (const outcome of ["failed", "pending", "uncertain", "disconnect", "status-o
       }
       bodies.push(String(init.body));
       if (bodies.length === 1 || outcome === "disconnect") throw new TypeError("lost response");
+      if (outcome === "gateway") return Response.json({ ok: false, error: { message: "upstream timeout" } }, { status: 504 });
+      if (outcome === "malformed") return Response.json({ message: "missing envelope" });
       return Response.json({ ok: false, error: { message: outcome, data: { status: outcome } } }, { status: 400 });
     });
     await assert.rejects(api.rpc("same", "turn.submit", payload, workspace), uncertainOperation);
