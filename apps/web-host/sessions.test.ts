@@ -114,6 +114,90 @@ test("duplicate IDs reject unscoped recovery and resolve receipts by the request
   }
 });
 
+test("one blocked open or exit cannot block or detach the same session ID in a second project", async () => {
+  const value = await fixture();
+  const other = join(value.root, "other");
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const reloads: string[] = [];
+  const manager = new SessionManager(value.registry, value.root, {}, root => {
+    const worker = new FakeWorker({ session_id: "same" }, async method => {
+      if (method === "provider.settings.reload") reloads.push(root);
+      return { session_id: "same" };
+    });
+    if (root === value.workspace) worker.start = async () => { enter(); await gate; return worker.startResult; };
+    return worker;
+  });
+  try {
+    for (const root of [value.workspace, other]) {
+      const dir = join(root, ".qi-agent", "sessions");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "same.jsonl"), JSON.stringify({ type: "session/start", data: { session_id: "same" } }) + "\n");
+    }
+    const b = await value.registry.add(other);
+    const first = manager.open("same", true, value.workspaceId);
+    await entered;
+    const second = manager.open("same", true, b.id);
+    const early = await Promise.race([second, new Promise<null>(resolve => setTimeout(() => resolve(null), 1000).unref())]);
+    release();
+    const [a] = await Promise.allSettled([first, second]);
+    assert.ok(early, "B must open while A is blocked");
+    assert.equal(a.status, "fulfilled");
+    if (a.status !== "fulfilled") throw a.reason;
+    assert.notEqual(early.worker, a.value.worker);
+    assert.equal((await manager.open("same", true, b.id)).worker, early.worker);
+    await assert.rejects(manager.worker("same"), /ambiguous/i);
+    assert.equal((await manager.reloadProviderSettings(["same"])).failures.length, 1);
+    assert.deepEqual(reloads, []);
+    await manager.reloadProviderSettings();
+    assert.deepEqual(reloads.sort(), [value.workspace, other].sort());
+    a.value.worker.emit("exit");
+    assert.equal(await manager.worker("same", b.id), early.worker);
+    const next = await manager.worker("same", value.workspaceId, true);
+    assert.notEqual(next, a.value.worker);
+    await value.registry.remove(b.id);
+    assert.equal(await manager.worker("same", value.workspaceId), next);
+    await assert.rejects(manager.worker("same", b.id, true));
+  } finally { release(); await manager.closeAll(); await rm(value.root, { recursive: true, force: true }); }
+});
+
+test("same-ID archives have independent durable retry targets and never guess a project", async () => {
+  const value = await fixture(), other = join(value.root, "other");
+  const archived: string[] = [];
+  const create = () => new SessionManager(value.registry, value.root, {}, (root, path) =>
+    new FakeWorker({ session_id: "same" }, async (method, params) => {
+      if (method !== "session.archive") return { session_id: "same" };
+      assert.equal(params?.session_path, path);
+      const target = String(params?.archive_path);
+      assert.equal(target, join(root, ".qi-agent", "archive", "sessions", "same.jsonl"));
+      if (!archived.includes(root)) { await mkdir(dirname(target), { recursive: true }); await rename(path, target); }
+      archived.push(root);
+      return { archived: true, session_path: target };
+    })));
+  let manager = create();
+  try {
+    for (const root of [value.workspace, other]) {
+      const dir = join(root, ".qi-agent", "sessions");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "same.jsonl"), JSON.stringify({ type: "session/start", data: { session_id: "same" } }) + "\n");
+    }
+    const b = await value.registry.add(other);
+    const a = await manager.open("same", true, value.workspaceId);
+    await manager.open("same", true, b.id);
+    await manager.archive("same", b.id);
+    assert.equal(await manager.worker("same", value.workspaceId), a.worker);
+    await assert.rejects(manager.archive("same"), /ambiguous/i);
+    await manager.archive("same", value.workspaceId);
+    await manager.closeAll();
+    manager = create();
+    await assert.rejects(manager.archive("same"), /ambiguous/i);
+    await manager.archive("same", b.id);
+    await manager.archive("same", value.workspaceId);
+    assert.deepEqual(archived, [other, value.workspace, other, value.workspace]);
+  } finally { await manager.closeAll(); await rm(value.root, { recursive: true, force: true }); }
+});
+
 test("catalog keeps legacy .bb-agent sessions visible", async () => {
   const value = await fixture();
   const directory = join(value.workspace, ".bb-agent", "sessions");
