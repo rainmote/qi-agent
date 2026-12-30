@@ -501,6 +501,79 @@ async function checkDuplicateId(page, controls, { base, workspaceId, sessions, s
   assert.equal(await second.locator('.active').count(), 0);
 }
 
+async function checkProviderReload(page, controls, { base, workspaceId, sessions, snapshot, settle }) {
+  const a = { workspaceId, sessionId: 'A' }, b = { workspaceId: 'bbbbbbbbbbbbbbbb', sessionId: 'A' };
+  controls.workspaces = [a, b].map(({ workspaceId: id }, index) => ({ id, name: '项目' + index, path: '/mock/' + index }));
+  controls.sessions = controls.workspaces.map(({ id, name }) => ({ ...sessions[0], workspaceId: id, name: name + '会话' }));
+  const opens = [], posts = [], scope = 'open-web-sessions';
+  const issue = (target, message) => ({ ...target, sessionName: '同名会话', message });
+  const done = (target, message) => ({ scope, applied: ['A'], appliedTargets: [target], failures: [], warnings: [issue(target, message)] });
+  let saves = 0, creates = 0;
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/sessions' && request.method() === 'POST') creates++;
+  });
+  await page.route('**/api/sessions/A/open*', route => {
+    const id = new URL(route.request().url()).searchParams.get('workspace');
+    opens.push(id);
+    const session = controls.sessions.find(row => row.workspaceId === id);
+    return route.fulfill({ json: { ok: true, result: { session, snapshot: snapshot('A') } } });
+  });
+  await page.route('**/api/providers', route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    const reload = ++saves === 1 ? { ...done(a, '甲警告'), failures: [issue(b, '乙首次失败')] }
+      : { scope, applied: [], failures: [issue({ sessionId: 'A' }, '旧版同号'),
+        issue({ sessionId: 'unknown', code: 'ambiguous_session' }, '来源不明'), issue(b, '乙单独重试')] };
+    return route.fulfill({ json: { ok: true, result: { reload } } });
+  });
+  await page.route('**/api/providers/reload', route => {
+    posts.push([route.request().method(), route.request().postDataJSON()]);
+    const result = posts.length === 1 ? { scope, applied: [], appliedTargets: [], failures: [issue(b, '乙仍未生效')] }
+      : done(b, '乙警告');
+    return route.fulfill({ json: { ok: true, result } });
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const panel = async () => {
+    await button('设置').click();
+    await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await button('模型').click();
+    await button('编辑 Mock Provider (mock-provider)').waitFor();
+  };
+  const save = async () => { await button('编辑 Mock Provider (mock-provider)').click(); await button('保存').click(); };
+  const notice = page.locator('.provider-reload-notice');
+  const retry = async count => {
+    const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/providers/reload');
+    await button('重试未生效会话').click();
+    await response;
+    assert.deepEqual(posts, Array(count).fill(['POST', { sessionIds: [b] }]), 'only the original failed workspace can be retried');
+  };
+  await page.goto(`${base}/#workspace=${b.workspaceId}&session=A`);
+  await page.locator('.session-header-title button').filter({ hasText: '项目1会话' }).waitFor();
+  await panel(); await save();
+  await notice.filter({ hasText: '乙首次失败' }).waitFor();
+  await retry(1);
+  await notice.filter({ hasText: '乙仍未生效' }).waitFor();
+  await button('关闭设置').click();
+  await page.locator(`[data-workspace-id="${workspaceId}"] .session-link`).click();
+  await page.locator('.session-header-title button').filter({ hasText: '项目0会话' }).waitFor();
+  await panel();
+  assert.match(await notice.innerText(), /乙仍未生效/);
+  await retry(2);
+  await notice.getByText('配置已保存，已更新 2 个 Web 会话。', { exact: true }).waitFor();
+  assert.match(await notice.innerText(), /甲警告/);
+  assert.match(await notice.innerText(), /乙警告/);
+  assert.equal(saves, 1);
+  await save(); await notice.filter({ hasText: '乙单独重试' }).waitFor();
+  await retry(3);
+  await notice.filter({ hasText: '乙警告' }).waitFor();
+  await settle(page);
+  assert.match(await notice.innerText(), /旧版同号/);
+  assert.match(await notice.innerText(), /来源不明/);
+  assert.doesNotMatch(await notice.innerText(), /乙单独重试/);
+  assert.equal(await notice.locator('button:enabled').count(), 0);
+  assert.deepEqual(opens, [b.workspaceId, workspaceId]);
+  assert.deepEqual([saves, posts.length, creates, controls.submissions.length], [2, 3, 0, 0]);
+}
+
 async function checkRememberedModel(page, controls, { base, sessions, snapshot, fixture, deferred, settle }) {
   const catalog = ['North', 'South'].map(name => ({
     id: name.toLowerCase() + '--shared', provider: 'openai-compatible', model: 'shared',
@@ -655,8 +728,9 @@ try {
         localStorage.setItem('qi-agent.transcript-view', 'compact');
         localStorage.setItem('qi-agent.theme', theme || 'dark');
       }, row.theme);
-      if (row.id === 'runtime-context-order' || row.id.startsWith('progressive-') || row.id === 'composer-retry-recovery' || row.id === 'remember-provider-model' || row.id.startsWith('sidebar-projects-')) {
-        if (row.id === 'runtime-context-order') await checkContextOrder(page, module);
+      if (row.id === 'provider-reload-workspaces' || row.id === 'runtime-context-order' || row.id.startsWith('progressive-') || row.id === 'composer-retry-recovery' || row.id === 'remember-provider-model' || row.id.startsWith('sidebar-projects-')) {
+        if (row.id === 'provider-reload-workspaces') await checkProviderReload(page, controls, module);
+        else if (row.id === 'runtime-context-order') await checkContextOrder(page, module);
         else if (row.id === 'progressive-routing') await checkProgressiveRouting(page, controls, module);
         else if (row.id === 'progressive-retry-mobile') await checkProgressiveRetry(page, controls, module);
         else if (row.id === 'progressive-ten-projects') await checkStartupTiming(page, controls, module, row);
@@ -851,8 +925,8 @@ try {
   }
   report.errors.push(...errors);
   assert(!interrupted, 'Run interrupted');
-  assert.equal(report.cases.length, 24);
-  assert(report.cases.every(row => row.status === 'PASS'), 'All 24 scenarios must pass');
+  assert.equal(report.cases.length, 25);
+  assert(report.cases.every(row => row.status === 'PASS'), 'All 25 scenarios must pass');
   assert.deepEqual(report.errors, []);
   report.status = 'PASS';
 } catch (error) { report.status = 'FAIL'; report.error = String(error.stack || error); }

@@ -1,5 +1,10 @@
 // Reviewed UI case catalog. IDs and assertion names are part of acceptance.
 export const composerSpecs = [
+  { id: 'provider-reload-workspaces', width: 1280, height: 840, assertions: [
+    'reload preserves the failed workspace and session', 'pending report survives switching same-ID workspaces',
+    'successes and warnings stay distinct across projects', 'ambiguous legacy failures remain visible without dispatch',
+    'retry does not open, create, submit or save again',
+  ] },
   { id: 'runtime-context-order', width: 1250, height: 810, assertions: [
     'new context arrives while previous read is delayed', 'old response cannot replace newer context',
     'stale view remains detached after reopening', 'one scoped stream remains active',
