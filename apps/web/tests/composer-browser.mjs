@@ -432,7 +432,8 @@ async function checkContextIdle(page, _controls, { base, gate, settle }) {
       await held.get(idle).seen.promise;
       if (seq === 3) { await finish(idle); await finish(message); }
       else { await finish(message); await finish(idle); }
-      assert.match(await label.innerText(), new RegExp(`${message}%`), 'idle fill must not displace the authoritative message refresh');
+      const shown = await label.innerText();
+      assert.match(shown, new RegExp(`${message}%`), `message expected ${message}% after idle, displayed ${shown}`);
     }
     assert.deepEqual(order, []);
   } finally { for (const wait of held.values()) wait.release.resolve(); }
@@ -670,8 +671,9 @@ async function checkRetryRecovery(page, controls, { base, workspaceId, open, set
     await retry.click(); await held.seen.promise;
     await open(page, 'A');
     held.release.resolve(); await held.done.promise; await settle(page);
-    assert.equal(await input.inputValue(), '');
-    assert.equal(await page.locator('.attachment-list').count(), 0);
+    assert.equal(await input.inputValue(), original, 'A keeps its earlier draft while B is being retried');
+    assert.ok(await button('移除 draft.txt').isEnabled());
+    assert.equal(await button('移除 late.txt').count(), 0);
     await open(page, 'B'); await settle(page);
     assert.deepEqual({ text: await input.inputValue(), unobstructed }, { text: '只归还给会话B', unobstructed: true },
       'restore in the originating session and leave the send button clickable');
