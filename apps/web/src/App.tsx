@@ -5,7 +5,7 @@ import { ComposerStats } from "./ComposerStats";
 import { uiText as t } from "./i18n";
 import { desktopDirectory } from "./desktop-directory";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { uncertainOperation, type PendingOperation, api, type Bootstrap } from "./api";
+import { uncertainOperation, api, type Bootstrap } from "./api";
 import { availableChoice, isModelEntry, modelLabel, readModelChoice, saveModelChoice } from "./model-choice";
 import { RequestScope } from "./request-scope";
 import { BrandMark } from "./BrandMark";
@@ -24,7 +24,8 @@ import { draftDisabledReason, recoverDraft } from "./draft-recovery";
 import type { DurableEvent } from "./types";
 import { applyHostEvent, fromSnapshot, prependHistory, staleSnapshot, type Projection } from "./projection";
 import { Timeline } from "./Timeline";
-import { continuableRun, isContinuationRequest } from "./run-continuation";
+import { useSubmissionRecovery } from "./use-submission-recovery";
+import { continuableRun } from "./run-continuation";
 import { RunOverview } from "./RunOverview";
 import { SubagentMenu, SubagentPanel } from "./SubagentPanel";
 import { collapseTiming, foldedReplies, transcriptView, type CollapseTiming, type FoldedReplies, type TranscriptView } from "./transcript-display";
@@ -34,7 +35,7 @@ import { DesktopBrowser } from "./DesktopBrowser";
 import { TerminalPanel } from "./TerminalPanel";
 import { officeCancellationEvent } from "./office-result";
 import { corePreview } from "./desktop-edition";
-import { ComposerAttachments, ComposerReferences, type AttachmentRef } from "./ComposerAttachments";
+import { ComposerAttachments, ComposerReferences } from "./ComposerAttachments";
 import { AutomationPanel } from "./AutomationPanel";
 import { OrchestrationPanel } from "./OrchestrationPanel";
 import { PluginPanel } from "./PluginPanel";
@@ -251,17 +252,11 @@ export function App() {
   const [busy, setBusy] = useState(false);
   const continuationInFlight = useRef(false);
   const continuedRuns = useRef(new Set<string>());
-  const [pendingOperation, setPendingOperation] = useState<PendingOperation | null>(null);
+  const { composer, setComposer, attachments, setAttachments, restoredText, pendingOperation,
+    setPendingOperation, operationMissing, reconcile } = useSubmissionRecovery(activeSession || draftSession);
   const [officeCancellationBusy, setOfficeCancellationBusy] = useState(false);
   useEffect(() => { setOfficeCancellationBusy(false); }, [pendingOperation?.commandId]);
-  const [operationMissing, setOperationMissing] = useState(false);
   const openingCursor = useRef<string | undefined>(undefined);
-  const [composer, setComposer] = useState("");
-  const restoredText = useRef<string | null>(null);
-  useLayoutEffect(() => {
-    if (composer !== restoredText.current) restoredText.current = null;
-  }, [composer]);
-  const [attachments, setAttachments] = useState<AttachmentRef[]>([]);
   const [uploading, setUploading] = useState(false);
   const [workbench, setWorkbench] = useState<"files" | "browser" | "terminal" | "automation" | "plugins" | "orchestration" | null>(null);
   const [browserNewTabSerial, setBrowserNewTabSerial] = useState(0);
@@ -419,7 +414,6 @@ export function App() {
     const session = activeIdentity.current;
     if (uncertainOperation(error) && session) {
       setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
-      setOperationMissing(false);
     }
     flashNotice(error instanceof Error ? error.message : t("操作失败"), 5_000);
   }, [flashNotice]);
@@ -521,7 +515,6 @@ export function App() {
     setFailedCatalog(null);
     openingCursor.current = eventCursor;
     setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
-    setOperationMissing(false);
     viewScope.current.advance();
     setViewRevision((revision) => revision + 1);
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
@@ -706,7 +699,7 @@ export function App() {
     setSessionMenu(null);
     setPendingPreset(defaultPresetId(presets) || "standard");
     activeIdentity.current = null;
-    setPendingOperation(null); setOperationMissing(false);
+    setPendingOperation(null);
     setActiveSession(null); setDraftSession(null); setProjection(null); setConnected(false); setSubagents(null); setContextStatus(null);
     setWorkspaceId(targetWorkspace);
     writeNavigation(targetWorkspace, null, navigation);
@@ -824,7 +817,6 @@ export function App() {
     void api.retireIfCleared(operation).then(result => {
       if (current && result.status === "retired") {
         setPendingOperation(api.pendingOperation(operation.sessionId, operation.workspaceId));
-        setOperationMissing(false);
       }
     }).catch(() => { /* Offline: retain the manual check and retry the read on reconnect. */ });
     return () => { current = false; };
@@ -944,19 +936,18 @@ export function App() {
         if (message.startsWith("/computer")) await loadRuntime(session);
         const trustStatus = await api.rpc<import("./types").ProjectTrust>(session.id, "trust.status", {}, session.workspaceId);
         if (current()) trust.setStatus(trustStatus);
-      } else if (delivery === "steer") {
-        await api.rpc(session.id, "turn.steer", { message: content }, session.workspaceId);
-        if (current()) flashNotice(t("已接收，下一模型请求前生效"));
-      } else if (running) {
-        await api.rpc(session.id, "turn.follow-up", { message: content }, session.workspaceId);
       } else {
-        await api.rpc(session.id, "turn.submit", { message: content }, session.workspaceId);
+        const method = delivery === "steer" ? "turn.steer" : running ? "turn.follow-up" : "turn.submit";
+        await api.rpc(session.id, method, { message: content }, session.workspaceId, expanded === composer ? undefined : composer);
+        if (current() && delivery === "steer") flashNotice(t("已接收，下一模型请求前生效"));
       }
     } catch (error) { if (current()) {
-      if (!messageSubmitted || !uncertainOperation(error)) { setComposer(message); setAttachments(selectedAttachments); }
+      if (!messageSubmitted || !uncertainOperation(error)) {
+        if (messageSubmitted) restoredText.current = composer;
+        setComposer(composer); setAttachments(selectedAttachments);
+      }
       if (uncertainOperation(error) && session) {
         setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
-        setOperationMissing(false);
       }
       showError(error);
     } }
@@ -1006,7 +997,6 @@ export function App() {
       if (current()) flashNotice(t("已请求继续生成"));
     } catch (error) {
       if (current()) {
-        if (uncertainOperation(error)) setOperationMissing(false);
         showError(error);
       }
     } finally {
@@ -1021,35 +1011,10 @@ export function App() {
     const current = captureOperation();
     setBusy(true);
     try {
-      let confirmedResult: unknown;
-      if (retry) {
-        confirmedResult = await api.retryOperation(operation.sessionId, operation.workspaceId);
-        if (!current()) return;
-        setPendingOperation(null); setOperationMissing(false);
-        flashNotice(t("已核对并完成提交"));
-      } else {
-        const result = await api.operationStatus(operation.sessionId, operation.workspaceId);
-        if (!current()) return;
-        setOperationMissing(!operation.params.resend && result.status === "not_found");
-        if (result.status === "retired") {
-          setPendingOperation(api.pendingOperation(operation.sessionId, operation.workspaceId));
-          flashNotice(t("旧重送已归档，不会重试。可发送新消息。"));
-        } else if (result.status === "completed" || result.status === "failed") {
-          setPendingOperation(null);
-          if (result.status === "completed") confirmedResult = result.result;
-          if (result.status === "failed" && !isContinuationRequest(operation.params)
-            && ["turn.submit", "turn.steer", "turn.follow-up"].includes(operation.method)) {
-            const content = operation.params.message;
-            const text = typeof content === "string" ? content : Array.isArray(content)
-              ? content.filter(block => block?.type === "text" && typeof block.text === "string").map(block => block.text).join("\n") : "";
-            const files = Array.isArray(content) ? content.filter(block => block?.type === "attachment" && block.workspaceId === workspaceId).slice(0, 8) as AttachmentRef[] : [];
-            setComposer(value => value || text); setAttachments(value => value.length ? value : files);
-          }
-          flashNotice(operation.params.resend ? t("已核对重送接纳记录，请查看运行结果") : result.status === "completed" ? t("已确认原操作完成，无需重复提交")
-            : result.error?.message || t("已确认原操作失败，请检查后再操作"), 8_000);
-        } else flashNotice(result.status === "pending" ? t("仍在等待执行结果，请稍后再次核对")
-          : t("尚未找到接纳记录，可使用原提交编号重试"), 8_000);
-      }
+      const receipt = await reconcile(retry, current);
+      if (!current() || !receipt) return;
+      flashNotice(receipt.notice, 8_000);
+      const confirmedResult = receipt.result;
       if (operation.method === "model.select" && isModelEntry(confirmedResult)) {
         rememberModel(confirmedResult);
         const catalog = await api.rpc<SessionSnapshot["models"]>(operation.sessionId, "model.list", {}, operation.workspaceId);
@@ -1100,7 +1065,7 @@ export function App() {
       if (current()) {
         stopInFlight.current = false; setStopping(false); setStopRequestPending(false);
         if (uncertainOperation(error)) {
-          setPendingOperation(api.pendingOperation(id, activeSession.workspaceId)); setOperationMissing(false);
+          setPendingOperation(api.pendingOperation(id, activeSession.workspaceId));
         }
         setStopError(error instanceof Error ? error.message : t("停止失败，请重试。"));
         showError(error);
@@ -1265,7 +1230,7 @@ export function App() {
     catch (error) { if (current()) showError(error); }
     finally {
       if (current()) {
-        setPendingOperation(api.pendingOperation(session.id, session.workspaceId)); setOperationMissing(false);
+        setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
         if (fromSettings) { setSettingsInitialFocus("[data-trust-trigger]"); setSettingsOpen(true); }
       }
     }
