@@ -139,11 +139,12 @@ test("one blocked open or exit cannot block or detach the same session ID in a s
     const first = manager.open("same", true, value.workspaceId);
     await entered;
     const second = manager.open("same", true, b.id);
-    const early = await Promise.race([second, new Promise<null>(resolve => setTimeout(() => resolve(null), 1000).unref())]);
+    let timer!: NodeJS.Timeout;
+    const early = await Promise.race([second, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 1000); })]);
+    clearTimeout(timer);
     release();
     const [a] = await Promise.allSettled([first, second]);
     assert.ok(early, "B must open while A is blocked");
-    assert.equal(a.status, "fulfilled");
     if (a.status !== "fulfilled") throw a.reason;
     assert.notEqual(early.worker, a.value.worker);
     assert.equal((await manager.open("same", true, b.id)).worker, early.worker);
@@ -174,7 +175,7 @@ test("same-ID archives have independent durable retry targets and never guess a 
       if (!archived.includes(root)) { await mkdir(dirname(target), { recursive: true }); await rename(path, target); }
       archived.push(root);
       return { archived: true, session_path: target };
-    })));
+    }));
   let manager = create();
   try {
     for (const root of [value.workspace, other]) {
