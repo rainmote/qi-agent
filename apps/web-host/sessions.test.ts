@@ -446,6 +446,29 @@ test("archive retries after a lost acknowledgement and host restart, and prevent
   }
 });
 
+test("an archive retry after restart cannot dispatch to a replacement with the same logical ID", async () => {
+  const value = await fixture(), path = join(value.workspace, ".qi-agent", "sessions", "retry.jsonl");
+  const content = JSON.stringify({ type: "session/start", data: { session_id: "retry" } }) + "\n";
+  let dispatches = 0;
+  const create = () => new SessionManager(value.registry, value.root, {}, () => new FakeWorker({}, async () => {
+    dispatches++;
+    throw new Error("writer still running");
+  }));
+  let manager = create();
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, content);
+    await assert.rejects(manager.archive("retry", value.workspaceId), /writer still running/);
+    await manager.closeAll();
+    const replacement = join(value.root, "replacement");
+    await writeFile(replacement, content);
+    await rename(replacement, path);
+    manager = create();
+    await assert.rejects(manager.archive("retry", value.workspaceId), /identity|replaced/i);
+    assert.equal(dispatches, 1);
+  } finally { await manager.closeAll(); await rm(value.root, { recursive: true, force: true }); }
+});
+
 test("persisted archive retries cannot bypass workspace boundaries or target a replaced session", async () => {
   const value = await fixture();
   const path = join(value.workspace, ".qi-agent", "sessions", "replaced.jsonl");

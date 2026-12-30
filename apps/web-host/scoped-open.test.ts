@@ -19,7 +19,9 @@ async function fixture() {
   const workers: string[] = [];
   const manager = new SessionManager(registry, root, {}, (_, path) => {
     workers.push(path);
-    return Object.assign(new EventEmitter(), { start: async () => ({}), call: async () => ({}), close: async () => {} });
+    return Object.assign(new EventEmitter(), {
+      start: async () => ({}), call: async () => ({}), callDaemon: async () => ({}), close: async () => {},
+    });
   });
   const open = () => manager.open("target", true, workspace.id);
   const cleanup = async () => { await manager.closeAll(); await rm(root, { recursive: true, force: true }); };
@@ -99,6 +101,67 @@ test("a warm scoped index rechecks both directories, rejects duplicates and disc
     assert.equal((await f.open()).summary.path, moved);
     await writeFile(moved, start("replacement"));
     await assert.rejects(f.open());
+  } finally { await f.cleanup(); }
+});
+
+for (const change of ["unfinished header", "invalidation during scan"]) {
+  test(`a ${change} cannot hide a second matching transcript from the index`, async () => {
+    const f = await fixture(), sibling = join(f.directory, "other.jsonl");
+    try {
+      await writeFile(join(f.directory, "one.jsonl"), start("target"));
+      const catalog = f.manager.catalog, describe = catalog.describe.bind(catalog);
+      if (change === "unfinished header") {
+        await writeFile(sibling, start("target").slice(0, -3));
+        await f.manager.list(f.workspace);
+        await appendFile(sibling, start("target").slice(-3));
+      } else {
+        await writeFile(sibling, start("other"));
+        catalog.describe = async (path, id) => {
+          const row = await describe(path, id);
+          if (path === sibling) {
+            catalog.describe = describe;
+            await writeFile(sibling, start("target"));
+            catalog.invalidate(sibling);
+          }
+          return row;
+        };
+        await f.manager.list(f.workspace);
+      }
+      await assert.rejects(f.open(), /ambiguous/i);
+      assert.deepEqual(f.workers, []);
+    } finally { await f.cleanup(); }
+  });
+}
+
+test("a duplicate appearing during a snapshot blocks reopen and cached RPC lookup", async () => {
+  const f = await fixture();
+  try {
+    await writeFile(join(f.directory, "one.jsonl"), start("target"));
+    const { worker } = await f.open();
+    worker.snapshot = async () => {
+      await writeFile(join(f.directory, "other.jsonl"), start("target"));
+      return { snapshot: {} };
+    };
+    await assert.rejects(f.open(), /ambiguous/i);
+    await assert.rejects(f.manager.worker("target"), /ambiguous/i);
+    await assert.rejects(f.manager.worker("target", f.workspace.id, true), /ambiguous/i);
+    assert.equal(f.workers.length, 1);
+  } finally { await f.cleanup(); }
+});
+
+test("cached RPC and receipt lookups reject replacement before dispatch, even after detach", async () => {
+  const f = await fixture(), path = join(f.directory, "one.jsonl"), replacement = join(f.root, "new");
+  try {
+    await writeFile(path, start("target"));
+    const { worker } = await f.open();
+    await writeFile(replacement, start("target"));
+    await rename(replacement, path);
+    await assert.rejects(f.manager.worker("target", f.workspace.id, true), /identity/i);
+    await assert.rejects(f.manager.commandStatus("target", "command-id", f.workspace.id), /identity/i);
+    worker.emit("exit");
+    await assert.rejects(f.manager.commandStatus("target", "command-id", f.workspace.id), /identity/i);
+    await assert.rejects(f.manager.worker("target", f.workspace.id, true), /identity/i);
+    assert.deepEqual(f.workers, [path]);
   } finally { await f.cleanup(); }
 });
 
