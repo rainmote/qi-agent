@@ -48,7 +48,7 @@ export class SessionManager {
   #closed = false;
   #unsubscribeWorkspace: () => void;
   #open = new Map<string, OpenSession & { identity: string }>();
-  #detached = new Map<string, { workspaceId: string; path: string; identity: string }>();
+  #detached = new Map<string, { id: string; workspaceId: string; path: string; identity: string }>();
   #workspaceEpochs = new Map<string, number>();
   #starting = new Map<AgentWorker, string>();
   #sessionOperations = new Map<string, Promise<unknown>>();
@@ -239,7 +239,7 @@ export class SessionManager {
     open.worker.once("exit", () => {
       if (this.#open.get(key)?.worker !== open.worker) return;
       this.#open.delete(key);
-      if (!this.#closed) this.#detached.set(key, { workspaceId, path, identity });
+      if (!this.#closed) this.#detached.set(key, { id, workspaceId, path, identity });
     });
   }
 
@@ -508,14 +508,19 @@ export class SessionManager {
   }
 
   async archive(id: string, workspaceId?: string): Promise<{ archived: boolean }> {
-    if (workspaceId === undefined && this.workspaces.list().length > 1) {
+    if (workspaceId === undefined) {
+      // Even a removed project's receipt can be the intended retry. Never
+      // redirect it to the last allowlisted workspace just because it is alone.
       await this.loadArchiveTargets();
       const choices = new Set([...this.#archiveTargets.values()].filter(entry => entry.id === id).map(entry => entry.workspaceId));
-      for (const row of await this.listAll()) if (row.id === id) choices.add(row.workspaceId);
+      const roots = this.workspaces.list();
+      if (roots.length === 1) choices.add(roots[0].id);
+      else for (const row of await this.listAll()) if (row.id === id) choices.add(row.workspaceId);
       if (choices.size > 1) throw new Error("Ambiguous session ID, specify a workspace");
       workspaceId = choices.values().next().value;
+      if (!workspaceId) throw new Error("Session was not found in an allowlisted workspace");
     }
-    const target = workspaceId ?? await this.resolveWorkspace(id);
+    const target = workspaceId;
     return this.withSessionOperation(target, id, key => this.archiveUnlocked(id, target, key));
   }
 
@@ -679,8 +684,14 @@ export class SessionManager {
     const selected = sessionIds ? new Set(sessionIds) : null;
     const open = [...this.#open.values()];
     const ambiguous = new Set<string>();
-    if (selected) for (const id of selected) {
-      if (open.filter(entry => entry.summary.id === id).length > 1) ambiguous.add(id);
+    if (selected) {
+      // The retry payload contains only IDs. A failed worker may have
+      // disconnected while another workspace's namesake is still running.
+      const seen = new Set([...this.#detached.values()].map(entry => entry.id));
+      for (const { summary: { id } } of open) {
+        if (seen.has(id)) ambiguous.add(id);
+        seen.add(id);
+      }
     }
     const entries = open.filter(({ summary }) => !selected || (selected.has(summary.id) && !ambiguous.has(summary.id)));
     const results = await Promise.allSettled(entries.map(({ worker }) =>
