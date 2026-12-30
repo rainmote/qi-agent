@@ -354,7 +354,11 @@ async function checkRetryRecovery(page, controls, { base, workspaceId, open, set
   await input.fill('只归还给会话B');
   await page.getByLabel('选择附件').setInputFiles({ name: 'late.txt', mimeType: 'text/plain', buffer: Buffer.from('late') });
   await button('移除 late.txt').waitFor();
-  await button('发送消息').click(); await check.click();
+  const unobstructed = await button('发送消息').evaluate(button => {
+    const rect = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  });
+  await input.press('Enter'); await check.click();
   const held = gate('rejected');
   await page.route('**/api/sessions/B/rpc*', async route => {
     const command = route.request().postDataJSON();
@@ -371,7 +375,8 @@ async function checkRetryRecovery(page, controls, { base, workspaceId, open, set
     assert.equal(await input.inputValue(), '');
     assert.equal(await page.locator('.attachment-list').count(), 0);
     await open(page, 'B'); await settle(page);
-    assert.equal(await input.inputValue(), '只归还给会话B', 'late rejection restores only in the originating session');
+    assert.deepEqual({ text: await input.inputValue(), unobstructed }, { text: '只归还给会话B', unobstructed: true },
+      'restore in the originating session and leave the send button clickable');
     assert.ok(await button('移除 late.txt').isEnabled());
     assert.equal(await check.count(), 0);
     assert.deepEqual(controls.submissions[5], controls.submissions[4]);
