@@ -28,6 +28,15 @@ async function expandGroups(page) {
     if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
   }
 }
+async function notify(page, ...events) {
+  await page.evaluate(events => {
+    const source = window.sources.findLast(s => !s.closed && s.url.includes('/events?'));
+    for (const [event, data] of events) source.dispatchEvent(new MessageEvent('worker', {
+      data: JSON.stringify({ type: 'event', event, data }),
+    }));
+  }, events);
+}
+
 async function dispatch(page, events, phase = 'idle') {
   await page.evaluate(({ events, phase }) => {
     const source = window.sources.findLast(source => !source.closed);
@@ -391,6 +400,25 @@ try {
         check('default detailed', await page.locator('.virtualized-timeline').getAttribute('data-transcript-view') === 'detailed');
         check('live process flat', await page.locator('.process-group').count() === 0);
         check('all seven calls accessible once', await page.locator('.tool-batch-row').count() === 7);
+        const partial = (revision, content) => ['agent/state', { phase: 'model', revision,
+          'run-id': 'ui-run', 'partial-assistant': content }];
+        const input = page.locator('.composer-editor textarea');
+        await input.fill('保留草稿');
+        await notify(page, partial(4, '最新预览'), partial(3, '迟到的预览'));
+        await page.getByText('最新预览', { exact: true }).waitFor();
+        assert.equal(await page.getByText('迟到的预览').count(), 0);
+        assert(await input.evaluate(node => node === document.activeElement));
+        await notify(page, partial(5, '审批前'), ['interaction/request', {
+          id: 'gate', revision: 1, title: '待确认', message: '浏览器测试', items: [{ value: 'allow', label: '允许' }],
+        }]);
+        await page.locator('.approval-panel').waitFor();
+        await notify(page, ['interaction/resolved', { id: 'gate', revision: 2 }], partial(6, '错误前'),
+          ['remote/run-result', { ok: false, error: { message: '模拟请求失败' } }]);
+        await page.locator('.timeline .inline-error').filter({ hasText: '模拟请求失败' }).waitFor();
+        await dispatch(page, [{ id: 'clear-stream', seq: events.length + 1, type: 'session/clear', data: {} }]);
+        await settle(page);
+        assert.equal(await page.locator('[data-row-id="__live-stream__"]').count(), 0, 'clear cancels pending text');
+        assert.equal(await input.inputValue(), '保留草稿');
       } else if (row.kind === 'failure') {
         check('failure retained in turn', /1 失败/.test(await page.locator('.turn-process-toggle').innerText()));
         await expandTurn(page);
@@ -408,9 +436,20 @@ try {
       } else if (row.kind === 'focus') {
         const tool = page.locator('.tool-batch-row').last();
         await tool.focus(); const handle = await tool.elementHandle();
+        const partial = revision => ['agent/state', { phase: 'model', revision, 'run-id': 'ui-run',
+          'partial-assistant': '临时正文' + revision, 'partial-reasoning': '临时思考' }];
+        await notify(page, partial(4));
+        await page.getByText('临时正文4', { exact: true }).waitFor();
+        assert(await handle.evaluate(node => node === document.activeElement));
         const completed = transcript();
+        await notify(page, partial(5));
+        // dispatch's revision 3 is stale. The durable terminal alone retires the tail.
         await dispatch(page, completed.slice(events.length));
         await page.locator('.run-outcome').waitFor(); await settle(page);
+        assert.equal(await page.getByText(/临时正文/).count(), 0, 'terminal retires the pending frame');
+        assert.equal(await page.locator('.message-assistant').filter({ hasText: answer }).count(), 1);
+        await notify(page, ['agent/state', { phase: 'idle', revision: 6 }]);
+        await settle(page);
         check('focused control survives settlement', await handle.evaluate(node => node.isConnected && node === document.activeElement));
         await page.keyboard.press('Enter'); await page.locator('.tool-details').waitFor();
         const outer = page.locator('.turn-process-toggle'); await outer.click(); await outer.click();
