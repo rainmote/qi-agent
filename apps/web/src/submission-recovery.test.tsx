@@ -16,7 +16,9 @@ test("only recover the original user's message and same-project files in the sou
   for (const method of ["turn.submit", "turn.follow-up", "turn.steer"]) {
     assert.deepEqual(failedSubmissionDraft({ ...operation, method }, session), { text: "draft", files: [file] });
   }
-  assert.deepEqual(failedSubmissionDraft({ ...operation, draftText: "@file" }, session), { text: "@file", files: [file] });
+  const frozen = '@file:"note.md"\n[User-selected source]\nfrozen text';
+  assert.deepEqual(failedSubmissionDraft({ ...operation, params: { message: [{ type: "text", text: frozen }, file] } }, session),
+    { text: frozen, files: [file] });
   assert.equal(failedSubmissionDraft(operation, { ...session, id: "other" }), null);
   assert.equal(failedSubmissionDraft(operation, { ...session, workspaceId: "aaaaaaaaaaaaaaaa" }), null);
   assert.equal(failedSubmissionDraft({ ...operation, method: "legacy" }, session), null);
@@ -48,10 +50,10 @@ for (const outcome of ["failed", "pending", "uncertain", "disconnect", "status-o
       if (bodies.length === 1 || outcome === "disconnect") throw new TypeError("lost response");
       return Response.json({ ok: false, error: { message: outcome, data: { status: outcome } } }, { status: 400 });
     });
-    await assert.rejects(api.rpc("same", "turn.submit", payload, workspace, "editor only"), uncertainOperation);
+    await assert.rejects(api.rpc("same", "turn.submit", payload, workspace), uncertainOperation);
     const first = api.pendingOperation("same", workspace)!;
-    assert.equal(first.draftText, "editor only");
-    assert.equal(JSON.parse(bodies[0]).draftText, undefined);
+    assert.deepEqual(JSON.parse(bodies[0]), first);
+    assert.deepEqual(first.params, payload);
     assert.equal((await api.operationStatus("same", workspace)).status, "not_found");
     assert.equal(bodies.length, 1);
     const conclusive = outcome === "failed" || outcome === "already-failed";
