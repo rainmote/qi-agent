@@ -558,6 +558,84 @@ async function checkAdmission(page, controls, { base, workspaceId, open, settle 
   assert.equal(controls.uploads.length, 3); assert.deepEqual(controls.submissions, []);
 }
 
+async function checkTurnNavigation(page, controls, { base, workspaceId, sessions, snapshot, deferred, settle }, { turnReceipt, navigation }) {
+  const switched = navigation === 'switched' || navigation === 'namesake';
+  const target = navigation === 'namesake' ? { ...sessions[0], workspaceId: 'bbbbbbbbbbbbbbbb', name: '同号会话' } : sessions[1];
+  if (navigation === 'namesake') {
+    controls.workspaces = [workspaceId, target.workspaceId].map((id, i) => ({ id, name: `项目${i}`, path: `/mock/${i}` }));
+    controls.sessions = [...sessions, target];
+  }
+  const input = page.locator('.session-view .composer textarea');
+  const check = page.getByRole('button', { name: '核对结果', exact: true });
+  const send = page.getByRole('button', { name: '发送消息', exact: true });
+  const upload = page.getByLabel('选择附件');
+  const reply = deferred(), opening = deferred(), opens = [], queries = [];
+  const isTurn = request => request.url().includes('/rpc?') && request.postDataJSON()?.method === 'turn.submit';
+  const targetPath = `/api/sessions/${target.id}/open?workspace=${target.workspaceId}`;
+  controls.operationStatus = 'pending';
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith('/open')) opens.push(url.pathname + url.search);
+    if (url.pathname.includes('/operations/')) queries.push([request.method(), url.pathname, url.searchParams.get('workspace')]);
+  });
+  await page.route('**/api/sessions/A/rpc*', async route => {
+    if (!isTurn(route.request())) return route.fallback();
+    controls.submissions.push(route.request().postDataJSON());
+    await reply.promise;
+    return route.fulfill(turnReceipt === '504' ? { status: 504, json: { ok: false, error: { message: 'Gateway timeout' } } }
+      : { status: 200, json: { ok: true } });
+  });
+  await page.route(url => url.pathname + url.search === targetPath, async route => {
+    await opening.promise;
+    return route.fulfill(switched ? { json: { ok: true, result: { session: target, snapshot: snapshot(target.id) } } }
+      : { status: 404, json: { ok: false, error: { message: 'fixture rejected' } } });
+  });
+  const releaseReply = async () => {
+    const response = page.waitForResponse(r => isTurn(r.request()));
+    reply.resolve();
+    await (await response).finished(); await settle(page);
+  };
+  try {
+    await page.goto(`${base}/#workspace=${workspaceId}&session=A`);
+    await input.fill('原始正文'); await attach(page, 'review.txt');
+    const [post] = await Promise.all([page.waitForRequest(isTurn), input.press('Enter')]);
+    const first = post.postDataJSON();
+    assert.ok(first.commandId); assert.equal(first.workspaceId, workspaceId); assert.equal(first.sessionId, 'A');
+    assert.equal(first.params.message[0].text, '原始正文'); assert.equal(first.params.message[1].id, 'fixture-upload-1');
+    assert.deepEqual(await readJournal(page, workspaceId, 'A'), first);
+    await Promise.all([page.waitForRequest(r => r.url().endsWith(targetPath)),
+      page.locator('.session-link').filter({ hasText: target.name }).click()]);
+    if (navigation === 'reply-first') await releaseReply();
+    opening.resolve();
+    if (switched) {
+      await page.locator('.session-header-title button').filter({ hasText: target.name }).waitFor();
+      assert.equal(await input.inputValue(), ''); await input.fill('目标会话草稿');
+    } else await page.locator('[data-retry="open"]').filter({ hasText: 'fixture rejected' }).waitFor();
+    if (navigation !== 'reply-first') await releaseReply();
+    await page.locator('.composer[aria-busy=false]').waitFor();
+    assert.deepEqual(await readJournal(page, workspaceId, 'A'), first);
+    assert.deepEqual(queries, []);
+    if (switched) {
+      assert.equal(await readJournal(page, target.workspaceId, target.id), null);
+      assert.equal(await input.inputValue(), '目标会话草稿'); assert.equal(await check.count(), 0);
+      assert.ok(await send.isEnabled()); assert.ok(await upload.isEnabled());
+    } else {
+      assert.equal(new URL(page.url()).hash, `#workspace=${workspaceId}&session=A`);
+      await input.fill('保留新草稿'); await settle(page);
+      assert.deepEqual({ canCheck: await check.isVisible(), sendDisabled: await send.isDisabled(), uploadDisabled: await upload.isDisabled() },
+        { canCheck: true, sendDisabled: true, uploadDisabled: true });
+      await input.press('Enter'); await settle(page); assert.deepEqual(queries, []);
+      await check.click(); await page.locator('.composer[aria-busy=false]').waitFor(); await settle(page);
+      assert.deepEqual(queries, [['GET', `/api/sessions/A/operations/${first.commandId}`, workspaceId]]);
+      assert.deepEqual(await readJournal(page, workspaceId, 'A'), first);
+      assert.equal(await input.inputValue(), '保留新草稿'); assert.ok(await check.isEnabled()); assert.ok(await send.isDisabled());
+      assert.equal(await page.getByRole('button', { name: '使用原编号重试' }).count(), 0);
+    }
+    assert.deepEqual(opens, [`/api/sessions/A/open?workspace=${workspaceId}`, targetPath]);
+    assert.deepEqual(controls.submissions, [first]); assert.equal(controls.uploads.length, 1);
+  } finally { reply.resolve(); opening.resolve(); }
+}
+
 async function checkContextOrder(page, { base, gate, settle, open, workspaceId }) {
   const trigger = page.locator('.session-run-summary .context-trigger');
   const old = gate('old'), detached = gate('detached');
@@ -1010,6 +1088,7 @@ try {
     ['composer-first-rejection', checkFirstRejection], ['composer-scoped-drafts', checkScopedDrafts],
     ['composer-dispatch-guard', checkDispatchGuard], ['composer-first-snapshot', checkFirstSnapshot],
     ['composer-unknown-admission', checkAdmission], ['runtime-context-idle', checkContextIdle],
+    ...specs.filter(spec => spec.turnReceipt).map(spec => [spec.id, checkTurnNavigation]),
     ['progressive-empty-workspace', checkEmptyWorkspace], ['provider-reload-workspaces', checkProviderReload],
     ['runtime-context-order', (page, _, module) => checkContextOrder(page, module)],
     ['progressive-draft-mode', checkDraftMode], ['progressive-routing', checkProgressiveRouting],
@@ -1230,8 +1309,8 @@ try {
   }
   report.errors.push(...errors);
   assert(!interrupted, 'Run interrupted');
-  assert.equal(report.cases.length, 33);
-  assert(report.cases.every(row => row.status === 'PASS'), 'All 33 scenarios must pass');
+  assert.equal(report.cases.length, 41);
+  assert(report.cases.every(row => row.status === 'PASS'), 'All 41 scenarios must pass');
   assert.deepEqual(report.errors, []);
   report.status = 'PASS';
 } catch (error) { report.status = 'FAIL'; report.error = String(error.stack || error); }
