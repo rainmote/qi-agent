@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "./sessions.js";
 import { readChatGptLogin, type ChatGptLogin } from "./chatgpt-catalog.js";
-import type { HostEvent } from "./types.js";
+import type { HostEvent, ProviderReloadSelector } from "./types.js";
 import { ProviderRegistry, type ProviderSettings } from "./providers.js";
 import { WorkspaceRegistry } from "./workspaces.js";
 import type { AgentWorker } from "./worker.js";
@@ -18,7 +18,7 @@ import { WorkspaceFiles } from "./workspace-files.js";
 import { TurnFiles } from "./turn-files.js";
 import { CodingCandidates, type CodingCandidateConfig } from "./coding-candidates.js";
 import { mutation } from "../shared/methods.js";
-import { readSessionReference, resolveReferences } from "./workspace-references.js";
+import { resolveReferences } from "./workspace-references.js";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const defaultStaticRoot = join(repositoryRoot, "apps", "web", "dist");
@@ -144,6 +144,25 @@ async function body(request: IncomingMessage, limit = 1_000_000): Promise<Record
     throw new Error("JSON body must be an object");
   }
   return parsed as Record<string, unknown>;
+}
+
+function providerReloadSelectors({ sessionIds, workspaceId }: Record<string, unknown>): ProviderReloadSelector[] {
+  const validId = (value: unknown): value is string =>
+    typeof value === "string" && value.length <= 256 && value.trim().length > 0;
+  if (!Array.isArray(sessionIds) || sessionIds.length > 256)
+    throw new Error("sessionIds must be an array of at most 256 reload targets");
+  if (workspaceId !== undefined && !validId(workspaceId)) throw new Error("Invalid workspaceId");
+  // Validate the whole batch before calling any worker. A malformed object
+  // must never be downgraded to an unscoped retry.
+  return sessionIds.map((target: unknown) => {
+    if (validId(target)) return workspaceId === undefined ? target : { workspaceId, sessionId: target };
+    if (!target || typeof target !== "object" || Array.isArray(target)
+      || !("workspaceId" in target) || !validId(target.workspaceId)
+      || !("sessionId" in target) || !validId(target.sessionId)
+      || (workspaceId !== undefined && workspaceId !== target.workspaceId))
+      throw new Error("Each reload target must be a session ID or a matching workspaceId and sessionId pair");
+    return { workspaceId: target.workspaceId, sessionId: target.sessionId };
+  });
 }
 
 function hasToken(request: IncomingMessage, token: string): boolean {
@@ -430,9 +449,10 @@ export async function startWebHost(options: WebHostOptions = {}) {
 
       if (url.pathname === "/api/bootstrap" && request.method === "GET") {
         const roots = workspaces.list();
+        const progressive = url.searchParams.get("progressive") === "1";
         const catalogs = await Promise.all(roots.map(async (workspace) => ({
           workspaceId: workspace.id,
-          sessions: await sessions.list(workspace),
+          sessions: progressive ? [] : await sessions.list(workspace),
         })));
         return json(response, 200, {
           ok: true,
@@ -458,13 +478,8 @@ export async function startWebHost(options: WebHostOptions = {}) {
         return json(response, 200, { ok: true, result: await refreshCatalog() });
       }
       if (url.pathname === "/api/providers/reload" && request.method === "POST") {
-        const input = await body(request);
-        if (!Array.isArray(input.sessionIds) || input.sessionIds.length > 256
-          || !input.sessionIds.every((id) => typeof id === "string" && id.length > 0 && id.length <= 256)) {
-          throw new Error("sessionIds must be an array of at most 256 session IDs");
-        }
-        return json(response, 200, { ok: true,
-          result: await sessions.reloadProviderSettings(input.sessionIds as string[]) });
+        const targets = providerReloadSelectors(await body(request));
+        return json(response, 200, { ok: true, result: await sessions.reloadProviderSettings(targets) });
       }
       if (url.pathname === "/api/providers/discover" && request.method === "POST") {
         const input = await body(request);
@@ -556,11 +571,9 @@ export async function startWebHost(options: WebHostOptions = {}) {
         if (request.method === "POST" && action === "resolve-references") {
           const input = await body(request);
           if (typeof input.message !== "string") throw new Error("Reference message must be text");
-          const result = await resolveReferences(files, workspaceId, input.message, async (id) => {
-            const catalog = await sessions.list(workspace);
-            const summary = catalog.find(item => item.id === id);
-            if (!summary) throw new Error("Referenced session does not belong to this workspace");
-            check(); return readSessionReference(workspaces, summary);
+          const result = await resolveReferences(files, workspaceId, input.message, id => {
+            check();
+            return sessions.reference(id, workspaceId);
           });
           check(); return json(response, 200, { ok: true, result });
         }
@@ -631,7 +644,10 @@ export async function startWebHost(options: WebHostOptions = {}) {
       if (operationMatch && request.method === "GET") {
         const id = decodeURIComponent(operationMatch[1]), commandId = operationMatch[2];
         const target = workspaceId ?? await sessions.resolveWorkspace(id);
+        const valid = workspaces.lease(target);
         const result = await sessions.commandStatus(id, commandId, target) as { status: string; result?: unknown };
+        if (!workspaceId && target !== await sessions.resolveWorkspace(id)) throw new Error("Ambiguous session ID");
+        valid();
         if (result.status === "completed") turnFiles.admit(target, id, commandId, result.result);
         else if (result.status === "failed") await turnFiles.reject(target, id, commandId);
         return json(response, 200, { ok: true, result });
@@ -688,12 +704,22 @@ export async function startWebHost(options: WebHostOptions = {}) {
             && Buffer.byteLength(JSON.stringify(params.message ?? "")) > 256 * 1024) throw new Error("Message references and text exceed 256 KiB");
           const worker = await sessions.worker(id, workspaceId, input.method !== "session.events");
           const workspace = workspaces.list().find(item => item.path === worker.workspaceRoot);
-          if (workspace && mutation(input.method)) await candidates?.claim(workspace.id, id);
+          if (!workspace || (workspaceId && workspace.id !== workspaceId)) throw new Error("RPC workspace is not permitted");
+          const valid = workspaces.lease(workspace.id);
+          const revalidate = async () => {
+            valid();
+            if (await sessions.worker(id, workspaceId, false, worker) !== worker)
+              throw new Error("Session disconnected during preflight");
+            valid();
+          };
           let turnId: string | undefined;
-          if (input.method === "turn.submit") {
-            if (!workspace) throw new Error("Turn workspace is not permitted");
-            turnId = typeof input.commandId === "string" ? input.commandId : `web-${randomUUID()}`;
-            await turnFiles.begin(worker, workspace.id, id, turnId);
+          if (mutation(input.method)) {
+            await candidates?.claim(workspace.id, id);
+            valid();
+            if (input.method === "turn.submit") {
+              turnId = typeof input.commandId === "string" ? input.commandId : `web-${randomUUID()}`;
+              await turnFiles.begin(worker, workspace.id, id, turnId, revalidate);
+            } else await revalidate();
           }
           try {
             const result = await worker.call(input.method, params, 30_000, input.commandId as string | undefined);

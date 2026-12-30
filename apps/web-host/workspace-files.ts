@@ -206,12 +206,18 @@ export class WorkspaceFiles {
     check(); return { workspaceId, files, partial };
   }
 
-  async beginTurn(workspaceId: string, turnId: string, sessionId?: string): Promise<boolean> {
+  async beginTurn(workspaceId: string, turnId: string, sessionId?: string,
+    created?: (rollback: () => Promise<void>) => void): Promise<boolean> {
     validId(turnId);
     try { await this.changes(workspaceId, turnId); return false; } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     const before = await this.snapshot(workspaceId); await ensurePrivateDirectory(this.snapshotDirectory);
-    try { await writeFile(join(this.snapshotDirectory, `${workspaceId}-${turnId}.before.json`), JSON.stringify({ ...before, ...(sessionId ? { sessionId } : {}) }), { mode: 0o600, flag: "wx" }); }
-    catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
+    const path = join(this.snapshotDirectory, `${workspaceId}-${turnId}.before.json`);
+    try {
+      await writeFile(path, JSON.stringify({ ...before, ...(sessionId ? { sessionId } : {}) }), { mode: 0o600, flag: "wx" });
+      // A failed preflight may remove only its own Host snapshot, including
+      // after revocation. Never delete a pre-existing unresolved command.
+      created?.(() => rm(path, { force: true }));
+    } catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
     return true;
   }
 

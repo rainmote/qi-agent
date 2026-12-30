@@ -55,9 +55,18 @@ export interface EventReplay {
   events: HostEvent[];
 }
 
+export interface ProviderReloadTarget {
+  workspaceId: string;
+  sessionId: string;
+}
+
+export type ProviderReloadSelector = string | ProviderReloadTarget;
+
 export interface ProviderReloadResult {
   scope: "open-web-sessions";
   applied: string[];
-  failures: Array<{ sessionId: string; sessionName: string; message: string }>;
-  warnings?: Array<{ sessionId: string; sessionName: string; message: string }>;
+  appliedTargets?: ProviderReloadTarget[];
+  failures: Array<{ workspaceId?: string; sessionId: string; sessionName: string; message: string;
+    code?: "ambiguous_session" | "session_not_open" }>;
+  warnings?: Array<ProviderReloadTarget & { sessionName: string; message: string }>;
 }
