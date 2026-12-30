@@ -10,6 +10,9 @@ const job = id => ci.split(`\n  ${id}:\n`)[1].split(/\n  [\w-]+:\n/)[0];
 test('Linux and the isolated maintenance command both run interaction and all three review scenarios', () => {
   const check = JSON.parse(read('maintenance/checks.json')).web_checks.find(item => item.id === 'daemon-web-e2e');
   assert.deepEqual(check.argv, ['npm', 'run', 'test:web-e2e']);
+  const container = read('.github/workflows/maintenance-container.yml');
+  assert.equal(container.match(/- '\.github\/scripts\/web-e2e-report\.mjs'/g)?.length, 2);
+  assert.match(container, /github.event.pull_request.head.repo.full_name == github.repository/);
   const run = scripts['test:web-e2e:built'] ?? scripts['test:web-e2e'];
   assert.match(run, /interaction-e2e\.test\.ts/);
   assert.match(run, /review-e2e\.test\.ts/);
