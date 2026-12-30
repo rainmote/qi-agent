@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { api, uncertainOperation } from "./api";
-import { failedSubmissionDraft, switchEditor } from "./use-submission-recovery";
+import { failedSubmissionDraft, pendingAfterReceipt, switchEditor } from "./use-submission-recovery";
 
 const workspace = "1234567890abcdef";
 const payload = { message: [{ type: "text", text: "draft" }, {
@@ -42,6 +42,22 @@ test("move a new draft once and keep ordinary drafts scoped across same-ID conve
   assert.equal(back.draft, draft);
   assert.equal(switchEditor(back, "other", "same").draft, other);
   assert.deepEqual(switchEditor(back, workspace).draft, blank);
+});
+
+test("an uncertain first receipt exposes only its own journal in the still active session", () => {
+  const source = { workspaceId: workspace, id: "A" };
+  const sent = { workspaceId: workspace, sessionId: "A", commandId: "first", method: "turn.submit", params: payload };
+  const stored = structuredClone(sent);
+  const newer = { ...stored, commandId: "next" };
+  assert.equal(pendingAfterReceipt(null, sent, stored, source), stored);
+  for (const other of [null, { ...source, id: "B" }, { ...source, workspaceId: "bbbbbbbbbbbbbbbb" }]) {
+    assert.equal(pendingAfterReceipt(null, sent, stored, other), null);
+  }
+  assert.equal(pendingAfterReceipt(null, sent, null, source), null);
+  assert.equal(pendingAfterReceipt(null, sent, newer, source), null);
+  assert.equal(pendingAfterReceipt(newer, sent, stored, source), newer);
+  assert.equal(pendingAfterReceipt(newer, sent, null, source), newer);
+  assert.equal(pendingAfterReceipt(stored, sent, null, source), null);
 });
 
 function journal(t: TestContext) {

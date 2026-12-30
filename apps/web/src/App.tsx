@@ -214,7 +214,7 @@ export function App() {
   const continuationInFlight = useRef(false);
   const continuedRuns = useRef(new Set<string>());
   const { composer, setComposer, attachments, setAttachments, selectEditor, submitTurn, pendingOperation,
-    setPendingOperation, operationMissing, reconcile, restoreFailure } = useSubmissionRecovery(activeSession || draftSession);
+    setPendingOperation, operationMissing, reconcile, restoreFailure } = useSubmissionRecovery(activeSession || draftSession, activeIdentity);
   const [officeCancellationBusy, setOfficeCancellationBusy] = useState(false);
   useEffect(() => { setOfficeCancellationBusy(false); }, [pendingOperation?.commandId]);
   const openingCursor = useRef<string | undefined>(undefined);

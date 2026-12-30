@@ -18,6 +18,13 @@ export const composerSpecs = [
     'missing, null and empty receipts keep the original journal', 'reload and malformed completion never resubmit',
     'only fresh manual retry reuses the exact frozen operation',
   ] },
+  ...['504', 'missing-result'].flatMap(turnReceipt => ['open-failed', 'reply-first', 'switched', 'namesake'].map(navigation => ({
+    id: `composer-${turnReceipt}-${navigation}`, width: 1250, height: 810, turnReceipt, navigation,
+    assertions: ['original command, message and attachment stay journaled', 'one upload and one submit without reopening the source',
+      ...(navigation === 'switched' || navigation === 'namesake'
+        ? ['destination draft stays editable and sendable without a foreign lock']
+        : ['failed open keeps the source locked with a new draft', 'manual check uses the original scoped command without replay'])],
+  }))),
   { id: 'runtime-context-idle', width: 1250, height: 810, assertions: [
     'idle fill cannot cancel a message refresh', 'late idle fill cannot replace a message refresh',
   ] },

@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState, type SetStateAction } from "react";
+import { useCallback, useLayoutEffect, useRef, useState, type RefObject, type SetStateAction } from "react";
 import { api, isMessageTurn, uncertainOperation, type OperationStatus, type PendingOperation } from "./api";
 import type { SessionIdentity } from "./session-directory";
 import type { turnRequest } from "./session-submission";
@@ -54,7 +54,16 @@ function sameOperation(a: PendingOperation | null, b: PendingOperation) {
   return a?.commandId === b.commandId && a.workspaceId === b.workspaceId && a.sessionId === b.sessionId;
 }
 
-export function useSubmissionRecovery(session: SessionSummary | null) {
+export function pendingAfterReceipt(visible: PendingOperation | null, operation: PendingOperation,
+  remaining: PendingOperation | null, active: SessionIdentity | null) {
+  // Reopening the source during a POST may already have exposed its journal.
+  if (visible) return sameOperation(visible, operation) ? remaining : visible;
+  // A failed open invalidates the send's navigation token but leaves the source active.
+  if (active?.id !== operation.sessionId || active.workspaceId !== operation.workspaceId) return null;
+  return sameOperation(remaining, operation) ? remaining : null;
+}
+
+export function useSubmissionRecovery(session: SessionSummary | null, active: RefObject<SessionIdentity | null>) {
   const [editor, setEditor] = useState<Editor>(() => ({ key: "", draft: empty, saved: new Map() }));
   const { text: composer, files: attachments } = editor.draft;
   const selectEditor = useCallback((workspaceId: string | null, sessionId?: string, fromDraft = false) => {
@@ -94,11 +103,10 @@ export function useSubmissionRecovery(session: SessionSummary | null) {
     if (!composer && !attachments.length) restoreFailure();
   }, [failure, pendingOperation, composer, attachments, restoreFailure]);
 
-  // Returning to a session during its outstanding POST can display that
-  // journal again. Only the corresponding command may update that lock.
   const syncJournal = (operation: PendingOperation) => {
     const remaining = api.pendingOperation(operation.sessionId, operation.workspaceId);
-    setPending(previous => sameOperation(previous, operation) ? remaining : previous);
+    const selected = active.current;
+    setPending(previous => pendingAfterReceipt(previous, operation, remaining, selected));
     return remaining;
   };
 
