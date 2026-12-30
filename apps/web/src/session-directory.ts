@@ -49,7 +49,7 @@ export function readNavigation(data: Directory, hash: string) {
   const catalog = data.catalogs.find(entry => entry.workspaceId === workspaceId);
   const wanted = route.get("session");
   const explicitDraft = route.has("workspace") && !wanted;
-  const foreign = !!requested && requested !== workspaceId;
+  const foreign = requested !== null && requested !== workspaceId;
   const session = foreign || explicitDraft ? undefined : catalog?.sessions.find(entry =>
     entry.workspaceId === workspaceId && (!wanted || entry.id === wanted));
   const pending = !foreign && !explicitDraft && !session && !!catalog && catalog.state !== "ready";

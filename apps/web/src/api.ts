@@ -86,11 +86,26 @@ function clearOperation(operation: PendingOperation) {
     sessionStorage.removeItem(storageKey(operation.sessionId, workspace));
   }
 }
-function checkChildReceipt(operation: PendingOperation, result: unknown) {
-  if (operation.method !== "subagent.followup") return;
-  const receipt = result as { accepted?: boolean; message_id?: string } | null;
-  if (receipt?.accepted !== true || !receipt.message_id || receipt.message_id !== operation.params.message_id)
-    throw unknownOutcome(operation);
+const validId = (id: unknown) => typeof id === "string" && id.trim().length > 0;
+
+// Both a direct response and a completed lookup need evidence of admission.
+// Older hosts report only accepted, while queued turns return the queue item.
+function checkReceipt(operation: PendingOperation, result: unknown) {
+  const receipt = result as { accepted?: unknown; request_id?: unknown; message_id?: unknown; id?: unknown } | null;
+  switch (operation.method) {
+    case "turn.submit":
+      if (receipt?.accepted !== true || (receipt.request_id !== undefined && !validId(receipt.request_id)))
+        throw unknownOutcome(operation);
+      break;
+    case "turn.steer":
+    case "turn.follow-up":
+      if (receipt?.accepted !== true && !(receipt?.accepted === undefined && validId(receipt?.id)))
+        throw unknownOutcome(operation);
+      break;
+    case "subagent.followup":
+      if (receipt?.accepted !== true || !receipt.message_id || receipt.message_id !== operation.params.message_id)
+        throw unknownOutcome(operation);
+  }
 }
 
 async function submitOperation<T>(operation: PendingOperation): Promise<T> {
@@ -99,7 +114,7 @@ async function submitOperation<T>(operation: PendingOperation): Promise<T> {
     const result = await request<T>(`/api/sessions/${encodeURIComponent(operation.sessionId)}/rpc${workspaceQuery(operation.workspaceId)}`, {
       method: "POST", body: JSON.stringify(operation),
     }, isMessageTurn(operation.method));
-    checkChildReceipt(operation, result);
+    checkReceipt(operation, result);
     if (operation.params.resend) {
       const receipt = result as { accepted?: boolean; "run-id"?: string; resend?: unknown };
       if (receipt?.accepted !== true || !receipt["run-id"]
@@ -173,8 +188,9 @@ async function operationStatus(id: string, workspaceId?: string): Promise<Operat
   if (operation.params.resend) return reconcileResend(operation);
   const result = await request<OperationStatus>(
     `/api/sessions/${encodeURIComponent(id)}/operations/${encodeURIComponent(operation.commandId)}${workspaceQuery(workspaceId)}`);
+  if (!result || !["completed", "failed", "pending", "not_found"].includes(result.status)) throw unknownOutcome(operation);
   if (operation.method === "legacy" && result.status === "not_found") return { status: "pending" };
-  if (result.status === "completed") checkChildReceipt(operation, result.result);
+  if (result.status === "completed") checkReceipt(operation, result.result);
   if (result.status === "completed" || result.status === "failed") clearOperation(operation);
   return result;
 }
