@@ -15,14 +15,14 @@ npm run test:ui
 ```bash
 # 开发时只调试多工具显示；提交前仍需完整 test:ui
 npm run test:ui:transcript
-# 单引擎诊断 / CI 矩阵入口
+# 单引擎诊断（含类型检查、UI 单元和回执负例）
 npm run test:ui -- --browser webkit --artifacts /absolute/ui-evidence
 # 只运行浏览器部分，或使用已打包资源
 npm run test:web-headless
 npm run test:web-headless -- --suite composer --ui-root /absolute/production-assets
 ```
 
-单引擎或单套件通过只代表所选范围，不代表完整 UI 验收。默认 `--suite all --browser all`，每个浏览器必须执行 **18 个输入区与导航场景 + 1 个 MCP 场景 + 30 个对话过程场景，双引擎共 98 个场景**。每个引擎、每套场景限时 180 秒；无自动重试。
+单引擎或单套件通过只代表所选范围，不代表完整 UI 验收。默认 `--suite all --browser all`，每个浏览器必须执行 `ui-cases.mjs` 的完整场景清单。原有 **19 个输入区、导航和 MCP 场景 + 30 个对话过程场景** 全部保留。与 App 新增 5 个输入区场景组合后，每引擎为 24 + 30，双引擎共 108 个场景。每个引擎、每套场景限时 180 秒；无自动重试。
 
 ## 用例目录
 
@@ -75,10 +75,18 @@ npm run test:web-headless -- --suite composer --ui-root /absolute/production-ass
 
 ## CI 与维护门禁
 
-所有 PR 和 main CI 都执行 UI 检查，不按路径跳过。Linux Chromium、macOS WebKit 分别运行完整 UI 入口，`always()` 上传原始日志、截图和失败 trace，保留 7 天。
+所有 PR 和 main CI 都执行 UI 检查，不按路径跳过。`Test (ubuntu-24.04)` 统一运行类型检查、UI 单元、回执负例和 CI 脚本离线测试。两个 `Headless UI` job 分别用 Linux Chromium、macOS WebKit 执行 `test:web-headless`，各自构建 Core Preview 并跑完两套全部场景。`test:ui` 仍是完整本地入口。
+
+runner 开始执行后先写 `runner.txt`，记录源码、run、attempt 和 UTC 时间。控制器在各阶段切换时原子替换总回执，记录起止时间和单调时钟耗时，套件日志随输出写入。`RUNNING`、`NOT_RUN` 只能用于定位中断。`failureKind` 区分启动等基础设施问题、构建、断言、浏览器错误、超时、中断、子进程异常、缺失或无效回执及清理失败。每个套件单独报告，总回执给出首个失败原因。CI 核对当前环境的 `GITHUB_SHA`、`GITHUB_RUN_ID`、`GITHUB_RUN_ATTEMPT` 与 `runner.txt` 和总回执的一致性，拒绝同 SHA 的旧 attempt。按实际文件重算控制器、profile、锁文件、构建配置、资源与日志指纹，并核对干净源码、构建方式、完整两套子回执、场景、截图、退出与清理状态。浏览器清理和服务器关闭前也会保存阶段，保存失败仍须执行清理并返回非零。候选内校验用于发现不完整或矛盾的证据，最终验收须由独立审查方核对组合提交与实际运行。`always()` 按 attempt 分开上传日志、截图和失败 trace，保留 7 天。没有 runner 接管时不会生成本地证据，须核对 GitHub job 和 check-run annotations。
 
 稳定检查名 **`UI Gate`** 同时依赖 `Test` 和 `Headless UI` 的完整矩阵；失败、跳过或取消任一依赖都会阻止通过。发布检查另明确要求两个浏览器 job 和 `UI Gate` 都属于同一源码提交、同一次 CI attempt 且成功。维护任务修改页面时也须按 `AGENTS.md` 执行完整 UI 入口，并由后续 CI 提供同一提交的证据；历史基线容器检查不因本次新增命令而改写。
 
 仓库分支保护应将 `UI Gate` 设为必需检查。工作流和发布检查代码不能自动配置远端分支保护；本变更不修改 GitHub 规则。验收器、维护规则及发布链改动须单独审查，候选不得借新规则激活、合入或发布自身。
 
-受管审阅离线端到端测试在 `npm run test:web-e2e` 构建后执行 `node_modules/.bin/tsx --test apps/web/tests/review-e2e.test.ts`。使用临时合同、双工作区会话、真实 daemon、离线 worker、Chromium 与回环 GitHub 模拟服务，移除授权文件后验证页面自行清除评论。真实平台需另行授权。
+Linux CI 的八组生产浏览器回归与 `test:web-e2e:built` 复用同一次普通 Web 生产构建，后者还复用 `test:web` 构建的锁定版 daemon。维护容器的 `daemon-web-e2e` 和本地仍使用 `npm run test:web-e2e` 自行构建。共用入口显式绑定 `apps/tui-rs/target/debug/qi-agent`，防止已有 release 或外部 `QI_AGENT_BIN` 改变验证对象。Clippy 和构建均要求 `--locked`。
+
+### 组合验收
+
+CI 候选依赖 Host 提供的 `apps/web/tests/workspace-twins-e2e.test.ts`，须与 Host 和 App 候选在同一个干净组合提交上验证。缺文件应直接失败。先记录各候选 SHA、组合 SHA 与 tree，运行 `npm run test:ui`、生产构建与 `npm run test:web-browser:ci`、`npm run test:web-e2e`，再按 CI 单引擎入口核对回执。维护镜像另须对同一组合源码运行 `daemon-web-e2e`。单支或其他提交的通过记录不能替代组合验收。
+
+生产 E2E 串行执行 `interaction-e2e.test.ts` 父项及 21 个指定子场景、`review-e2e.test.ts` 的 original、ordered display、bilingual consent 和双标签页同 ID 隔离测试，共 26 项。TAP 报告器核对测试文件、名称、父级和唯一通过，拒绝缺项、重复、错源、失败以及包括空字符串在内的跳过和待办标记。审阅测试使用临时合同、真实 daemon、离线 worker、Chromium 与回环 GitHub 模拟服务，移除授权文件后验证页面自行清除评论。真实平台需另行授权。
