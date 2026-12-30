@@ -18,7 +18,7 @@ import { WorkspaceFiles } from "./workspace-files.js";
 import { TurnFiles } from "./turn-files.js";
 import { CodingCandidates, type CodingCandidateConfig } from "./coding-candidates.js";
 import { mutation } from "../shared/methods.js";
-import { readSessionReference, resolveReferences } from "./workspace-references.js";
+import { resolveReferences } from "./workspace-references.js";
 
 const repositoryRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const defaultStaticRoot = join(repositoryRoot, "apps", "web", "dist");
@@ -571,11 +571,9 @@ export async function startWebHost(options: WebHostOptions = {}) {
         if (request.method === "POST" && action === "resolve-references") {
           const input = await body(request);
           if (typeof input.message !== "string") throw new Error("Reference message must be text");
-          const result = await resolveReferences(files, workspaceId, input.message, async (id) => {
-            const catalog = await sessions.list(workspace);
-            const summary = catalog.find(item => item.id === id);
-            if (!summary) throw new Error("Referenced session does not belong to this workspace");
-            check(); return readSessionReference(workspaces, summary);
+          const result = await resolveReferences(files, workspaceId, input.message, id => {
+            check();
+            return sessions.reference(id, workspaceId);
           });
           check(); return json(response, 200, { ok: true, result });
         }
@@ -646,7 +644,10 @@ export async function startWebHost(options: WebHostOptions = {}) {
       if (operationMatch && request.method === "GET") {
         const id = decodeURIComponent(operationMatch[1]), commandId = operationMatch[2];
         const target = workspaceId ?? await sessions.resolveWorkspace(id);
+        const valid = workspaces.lease(target);
         const result = await sessions.commandStatus(id, commandId, target) as { status: string; result?: unknown };
+        if (!workspaceId && target !== await sessions.resolveWorkspace(id)) throw new Error("Ambiguous session ID");
+        valid();
         if (result.status === "completed") turnFiles.admit(target, id, commandId, result.result);
         else if (result.status === "failed") await turnFiles.reject(target, id, commandId);
         return json(response, 200, { ok: true, result });
@@ -703,12 +704,22 @@ export async function startWebHost(options: WebHostOptions = {}) {
             && Buffer.byteLength(JSON.stringify(params.message ?? "")) > 256 * 1024) throw new Error("Message references and text exceed 256 KiB");
           const worker = await sessions.worker(id, workspaceId, input.method !== "session.events");
           const workspace = workspaces.list().find(item => item.path === worker.workspaceRoot);
-          if (workspace && mutation(input.method)) await candidates?.claim(workspace.id, id);
+          if (!workspace || (workspaceId && workspace.id !== workspaceId)) throw new Error("RPC workspace is not permitted");
+          const valid = workspaces.lease(workspace.id);
+          const revalidate = async () => {
+            valid();
+            if (await sessions.worker(id, workspaceId, false, worker) !== worker)
+              throw new Error("Session disconnected during preflight");
+            valid();
+          };
           let turnId: string | undefined;
-          if (input.method === "turn.submit") {
-            if (!workspace) throw new Error("Turn workspace is not permitted");
-            turnId = typeof input.commandId === "string" ? input.commandId : `web-${randomUUID()}`;
-            await turnFiles.begin(worker, workspace.id, id, turnId);
+          if (mutation(input.method)) {
+            await candidates?.claim(workspace.id, id);
+            valid();
+            if (input.method === "turn.submit") {
+              turnId = typeof input.commandId === "string" ? input.commandId : `web-${randomUUID()}`;
+              await turnFiles.begin(worker, workspace.id, id, turnId, revalidate);
+            } else await revalidate();
           }
           try {
             const result = await worker.call(input.method, params, 30_000, input.commandId as string | undefined);

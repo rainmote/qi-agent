@@ -2,6 +2,7 @@ import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, readdir, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { SessionSummary, Workspace } from "./types.js";
+import { TranscriptWatches } from "./transcript-watches.js";
 
 interface SessionMetadata {
   id: string | null;
@@ -98,7 +99,7 @@ export class SessionCatalog {
   readonly concurrency: number;
   #entries = new Map<string, CatalogEntry>();
   #ids = new Map<string, Set<string>>();
-  #stamps = new Map<string, string>();
+  #indexes = new Map<string, { watches?: TranscriptWatches; ready: boolean }>();
   #describing = new Map<string, Promise<SessionSummary | null>>();
   #listing = new Map<string, Promise<SessionSummary[]>>();
   #invalidated = new Map<string, number>();
@@ -109,7 +110,7 @@ export class SessionCatalog {
     bytesRead: 0, parsedLines: 0, peakConcurrentReads: 0,
   };
 
-  constructor(concurrency = 8) {
+  constructor(concurrency = 8, private readonly observe?: (rows: SessionSummary[]) => Promise<void>) {
     if (!Number.isInteger(concurrency) || concurrency < 1) {
       throw new Error("Catalog concurrency must be a positive integer");
     }
@@ -133,30 +134,49 @@ export class SessionCatalog {
     return (await listing).map((summary) => ({ ...summary }));
   }
 
-  async find(id: string, workspaces: Workspace[]): Promise<SessionSummary | null> {
-    const matches = await Promise.all(workspaces.map(workspace => this.findScoped(id, workspace)));
+  release(workspaceId?: string) {
+    for (const [id, index] of this.#indexes) {
+      if (workspaceId !== undefined && workspaceId !== id) continue;
+      index.watches?.close();
+      this.#indexes.delete(id);
+      this.#listing.delete(id);
+    }
+  }
+
+  async find(id: string, workspaces: Workspace[], fresh = false): Promise<SessionSummary | null> {
+    const matches = await Promise.all(workspaces.map(workspace => this.findScoped(id, workspace, fresh)));
     const found = matches.filter((row): row is SessionSummary => row !== null);
     if (found.length > 1) throw new Error("Ambiguous session ID, specify a workspace");
     return found[0] ?? null;
   }
 
-  private async findScoped(id: string, workspace: Workspace): Promise<SessionSummary | null> {
+  private async findScoped(id: string, workspace: Workspace, fresh: boolean): Promise<SessionSummary | null> {
     const key = sessionKey(workspace.id, id);
-    // Only a complete scan proves uniqueness. A describe() at creation or
-    // startup can populate the path cache without discovering a second file.
-    const stamp = this.#stamps.get(workspace.id);
-    if (stamp && !this.#listing.has(workspace.id) && stamp === await directoryStamp(workspace)) {
+    const index = this.#indexes.get(workspace.id), watches = index?.watches;
+    if (!fresh && index?.ready && watches?.complete && watches.directoryStamp === await directoryStamp(workspace)) {
       const paths = this.#ids.get(key);
       if (paths?.size === 1) {
         const path = paths.values().next().value!;
-        const row = await this.describe(path, workspace.id);
-        if (row?.id === id && stamp === await directoryStamp(workspace)
-          && this.#stamps.get(workspace.id) === stamp) {
+        await watches.drain();
+        // A change to the target itself is covered by describe(). Any other
+        // change may introduce a second owner, even via an appended fork.
+        if (watches.dirty.size === 0 || (watches.dirty.size === 1 && watches.dirty.has(path))) {
+          const version = watches.version;
+          const row = await this.describe(path, workspace.id);
+          const stamp = await directoryStamp(workspace);
+          await watches.drain();
           const current = this.#ids.get(key);
-          if (current?.size === 1 && current.has(path)) return row;
+          if (row?.id === id && stamp === watches.directoryStamp && version === watches.version
+            && index.ready && index.watches === watches && watches.complete && current?.size === 1 && current.has(path)) {
+            watches.dirty.clear();
+            return row;
+          }
         }
       }
     }
+    // A pre-dispatch check must not join a listing started before the wait.
+    if (fresh && this.#listing.has(workspace.id)) await this.#listing.get(workspace.id);
+    if (index && index !== this.#indexes.get(workspace.id)) throw new Error("Workspace access was revoked");
     const rows = (await this.list(workspace)).filter(row => row.id === id);
     if (rows.length > 1) throw new Error("Ambiguous session ID in this workspace");
     return rows[0] ?? null;
@@ -184,7 +204,10 @@ export class SessionCatalog {
 
   invalidate(path: string): void {
     const entry = this.#entries.get(path);
-    if (entry) this.#stamps.delete(entry.workspaceId);
+    if (entry) {
+      const index = this.#indexes.get(entry.workspaceId);
+      if (index) index.ready = false;
+    }
     this.#invalidated.set(path, (this.#invalidated.get(path) || 0) + 1);
     this.removeEntry(path);
   }
@@ -206,7 +229,12 @@ export class SessionCatalog {
   }
 
   private async scan(workspace: Workspace, attempt = 0): Promise<SessionSummary[]> {
-    this.#stamps.delete(workspace.id);
+    const index = this.#indexes.get(workspace.id) ?? { ready: false, watches: undefined };
+    index.ready = false;
+    this.#indexes.set(workspace.id, index);
+    const check = () => {
+      if (this.#indexes.get(workspace.id) !== index) throw new Error("Workspace access was revoked");
+    };
     const stamp = await directoryStamp(workspace);
     const directories = sessionDirectories(workspace);
     const files = (await Promise.all(directories.map((directory) => this.limited(async () => {
@@ -222,22 +250,54 @@ export class SessionCatalog {
         throw error;
       }
     })))).flat();
+    check();
+    let watches = index.watches;
+    if (!watches?.covers(files) || watches.directoryStamp !== stamp) {
+      watches?.close();
+      index.watches = watches = new TranscriptWatches(stamp);
+      await watches.subscribe(files);
+      check();
+    }
+    // Don't certify an older read that was already in flight at subscription.
+    const pending = files.flatMap(path => this.#describing.get(path) ?? []);
+    if (pending.length) await Promise.all(pending);
+    await watches.drain();
+    check();
+    const version = watches.version;
     const present = new Set(files);
     for (const [path, entry] of this.#entries) {
       if (entry.workspaceId === workspace.id && !present.has(path)) this.invalidate(path);
     }
     const summaries = await Promise.all(files.map((path) => this.describe(path, workspace.id)));
-    // Invalidation can race an in-flight describe without changing the directory.
-    // Only certify rows which are still represented by the same index entries.
-    if (stamp !== await directoryStamp(workspace) || files.some((path, index) =>
-      this.#entries.get(path)?.visibleMetadata.id !== (summaries[index]?.id ?? null))) {
+    const rows = summaries.filter((summary): summary is SessionSummary => summary !== null);
+    check();
+    await this.observe?.(rows);
+    // Without a complete subscription even a sibling already visited in this
+    // scan can change before the last read finishes. Verify its version again.
+    const stable = watches.complete || (await Promise.all(files.map(path => this.limited(async () => {
+      const entry = this.#entries.get(path);
+      if (!entry) return false;
+      try {
+        const info = await lstat(path, { bigint: true });
+        return info.isFile() && sameVersion(entry.fingerprint, fingerprint(info));
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw error;
+      }
+    })))).every(Boolean);
+    const after = await directoryStamp(workspace);
+    await watches.drain();
+    check();
+    if (!stable || stamp !== after || version !== watches.version || files.some((path, i) =>
+      this.#entries.get(path)?.visibleMetadata.id !== (summaries[i]?.id ?? null))) {
       if (attempt < 2) return this.scan(workspace, attempt + 1);
       throw new Error("Session directory changed while scanning");
     }
     // A writer can finish an empty or partial header by appending to an existing
     // file. Until every file has an ID, a directory stamp cannot prove uniqueness.
-    if (summaries.every(row => row !== null)) this.#stamps.set(workspace.id, stamp);
-    return summaries.filter((summary): summary is SessionSummary => summary !== null);
+    watches.dirty.clear();
+    index.ready = watches.complete && summaries.every(row => row !== null);
+    return rows;
   }
 
   private async limited<T>(operation: () => Promise<T>): Promise<T> {
