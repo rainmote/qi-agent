@@ -174,10 +174,15 @@ node maintenance/run.mjs review-record --state /absolute/private/maintenance-sta
 只有已获授权的运维人员可以从独立、可信、已审查的脚本副本运行下面的命令。使用已有的 `GH_TOKEN`，不从待测分支加载代码。工作流不调用此命令，也不提供写权限。默认仅查询元数据，不读取日志。
 
 ```sh
+# main
 node .github/scripts/retry-capacity.mjs --run RUN_ID --job JOB_ID --sha EXACT_MAIN_SHA
+# 同仓 PR，--sha 为 PR head，--base 为 main 的当前提交
+node .github/scripts/retry-capacity.mjs --pr PR_NUMBER --run RUN_ID --job JOB_ID --sha EXACT_HEAD_SHA --base EXACT_BASE_SHA
 ```
 
-命令只接受 `rainmote/qi-agent` 当前 main SHA 最新的 `ci.yml` 首次 push 运行。要求任务矩阵完整，目标 `macos-15` 任务没有 runner 和步骤，GitHub Actions 对应 check-run 同时明确报告多次未接管与 ARM64 容量受限。其余任务必须成功，仅允许 main 原定跳过的三个传输任务以及依赖目标的 `UI Gate` 在检查依赖结果时失败。缺证据、断言失败、超时、普通取消、PR、并发变化或已有第二次 attempt 都拒绝。
+仅接受 `rainmote/qi-agent` 的 `ci.yml` 最新匹配运行、首次 attempt。main 模式要求当前 main 的 push，三个制品传输任务按预期跳过。PR 模式要求 `pull_request` 事件。同仓、开放、可合并的 PR 必须唯一关联本次运行，仓库 ID、名称、两端分支和提交与当前引用一致。运行和检查绑定 head，合并测试源码另以 `refs/pull/N/merge`、PR 的 `merge_commit_sha` 和按序的 base、head 两个父提交核对。只查询元数据，不加载 PR 代码、日志或制品。producer 和 v8 必须成功，v4 仅 PR 13 必须成功，其余 PR 要求跳过。
+
+两种模式都要求完整矩阵和唯一未执行的 `macos-15` 目标，runner ID 为零、名称为空、步骤为空，对应 GitHub Actions check-run 同时明确报告多次未接管与 ARM64 容量受限。其余非传输任务必须成功，仅当目标是 Test 或 WebKit 时要求 `UI Gate` 只在检查依赖结果时失败。fork、`pull_request_target`、冲突、过期、分页不完整、身份不明、断言失败、超时、普通取消和混合失败均拒绝。
 
 仅在明确获准重跑时追加 `--apply`。在同一台受信任运维机上保持单写入者，避免同时操作 GitHub 界面。脚本独占创建 `~/.local/state/qi-agent/ci-capacity/RUN_ID.jsonl`，复查后只提交一次完整运行重跑请求，以便同一 attempt 覆盖全部必需任务。跨主机操作和最终读取到请求送达间的竞态不受本地锁保护。若出现已有记录、响应丢失或中断，保留记录并核对平台 attempt，禁止盲目重放。`REQUESTED` 仅表示请求已获接收，原始取消记录保留，后续仍须按正常门禁验收。
 

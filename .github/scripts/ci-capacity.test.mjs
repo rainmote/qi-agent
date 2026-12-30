@@ -40,8 +40,95 @@ function fixture(directory) {
     assert.ok(url.startsWith(base) && routes.has(url.slice(base.length)), url);
     return structuredClone(routes.get(url.slice(base.length)));
   };
-  return { workflow, run, target, jobs, gate, check, annotations, listing, head, posts, request, directory };
+  return { workflow, run, target, jobs, gate, check, annotations, listing, head, posts, request, directory, routes };
 }
+
+const baseSha = 'b'.repeat(40), mergeSha = 'c'.repeat(40);
+function pullFixture(directory, pr = 80) {
+  const f = fixture(directory);
+  const repository = () => ({ id: 9, full_name: repo, fork: false });
+  const ref = 'opt2/ci';
+  const binding = { id: 111, number: pr, head: { ref, sha, repo: { id: 9 } }, base: { ref: 'main', sha: baseSha, repo: { id: 9 } } };
+  const pull = { ...structuredClone(binding), state: 'open', merged: false, mergeable: true, merge_commit_sha: mergeSha };
+  pull.head.repo = repository(); pull.base.repo = repository();
+  Object.assign(f.run, { event: 'pull_request', head_branch: ref, repository: repository(), head_repository: repository(), pull_requests: [binding] });
+  for (const job of f.jobs) if (job.name.startsWith('Artifact') && (pr === 13 || !job.name.includes('v4'))) job.conclusion = 'success';
+  f.head.object.sha = baseSha;
+  const merge = { sha: mergeSha, parents: [{ sha: baseSha }, { sha }] };
+  const mergeRef = { object: { sha: mergeSha } }, branch = { object: { sha } };
+  f.routes.delete(`/actions/workflows/3/runs?head_sha=${sha}&branch=main&per_page=100`);
+  f.routes.set(`/actions/workflows/3/runs?head_sha=${sha}&event=pull_request&per_page=100`, f.listing);
+  f.routes.set(`/pulls/${pr}`, pull);
+  f.routes.set(`/git/ref/heads/${ref}`, branch);
+  f.routes.set(`/git/ref/pull/${pr}/merge`, mergeRef);
+  f.routes.set(`/git/commits/${mergeSha}`, merge);
+  return { ...f, pull, binding, merge, mergeRef, branch, args: { ...input, pr, baseSha } };
+}
+
+test('same-repository PRs bind current refs, merge parents, the event and the exact transport matrix', async t => {
+  for (const number of [80, 13]) {
+    const f = pullFixture(await scratch(t), number);
+    const dry = await retryCapacity({ ...f.args, apply: false }, f);
+    assert.equal(dry.status, 'ELIGIBLE');
+    assert.equal(dry.mergeSha, mergeSha);
+    assert.equal(dry.pr, number);
+    assert.equal(dry.sha, sha);
+    assert.equal(dry.baseSha, baseSha);
+    assert.deepEqual(f.posts, []);
+    assert.equal((await retryCapacity(f.args, f)).status, 'REQUESTED');
+    await assert.rejects(retryCapacity(f.args, f), { code: 'EEXIST' });
+    assert.deepEqual(f.posts, [`${base}/actions/runs/${runId}/rerun`]);
+  }
+});
+
+test('non-boolean apply and incomplete explicit PR options never dispatch', async t => {
+  const dir = await scratch(t);
+  for (const patch of [{ apply: 'false' }, { apply: 'true' }, { apply: 1 }, { apply: null }, { pr: 80 }, { baseSha }, { pr: 0, baseSha }]) {
+    const f = fixture(dir);
+    await assert.rejects(retryCapacity({ ...input, ...patch }, f));
+    assert.deepEqual(f.posts, []);
+  }
+});
+
+test('reject ambiguous PR provenance, stale refs, missing pages, mixed failures and fork events', async t => {
+  const dir = await scratch(t);
+  for (const mutate of [f => f.run.event = 'pull_request_target', f => f.pull.state = 'closed', f => f.pull.merged = true,
+    f => f.pull.mergeable = null, f => f.pull.number++, f => f.pull.head.repo.fork = true, f => f.pull.base.repo.id++,
+    f => f.pull.head.repo.full_name = 'other/qi-agent', f => f.run.head_repository.id++, f => f.run.repository.id++,
+    f => f.binding.head.repo.id++, f => f.binding.base.repo.id++, f => f.binding.base.sha = mergeSha, f => f.pull.head.sha = mergeSha,
+    f => f.pull.base.ref = 'other', f => f.branch.object.sha = mergeSha, f => f.head.object.sha = mergeSha,
+    f => f.mergeRef.object.sha = sha, f => f.merge.parents.reverse(), f => f.merge.parents.push({ sha }),
+    f => f.binding.head.ref = 'wrong', f => f.run.head_sha = mergeSha, f => f.run.pull_requests.push(f.binding),
+    f => f.run.pull_requests = [], f => f.listing.total_count++, f => f.run.run_attempt++, f => f.target.steps.push({}),
+    f => { f.listing.total_count++; f.listing.workflow_runs.push({ ...f.run, id: runId + 1 }); },
+    f => f.jobs.at(-3).conclusion = 'skipped', f => f.jobs.at(-2).conclusion = 'success', f => f.jobs.at(-1).conclusion = 'failure',
+    f => f.jobs[2].conclusion = 'cancelled', f => f.annotations.pop()]) {
+    const f = pullFixture(dir);
+    mutate(f);
+    await assert.rejects(retryCapacity(f.args, f), undefined, String(mutate));
+    assert.deepEqual(f.posts, []);
+  }
+  const special = pullFixture(dir, 13);
+  special.jobs.at(-2).conclusion = 'skipped';
+  await assert.rejects(retryCapacity(special.args, special));
+  assert.deepEqual(await readdir(dir), []);
+});
+
+test('a changed PR at recheck aborts, an unknown PR response cannot be replayed', async t => {
+  for (const lost of [false, true]) {
+    const f = pullFixture(await scratch(t));
+    const request = async (method, url) => {
+      const response = await f.request(method, url);
+      if (!lost && url.endsWith('/pulls/80')) f.pull.head.sha = mergeSha;
+      if (method === 'POST') throw Error('response lost');
+      return response;
+    };
+    await assert.rejects(retryCapacity(f.args, { ...f, request }));
+    f.pull.head.sha = sha;
+    await assert.rejects(retryCapacity(f.args, f), { code: 'EEXIST' });
+    assert.equal(f.posts.length, lost ? 1 : 0);
+  }
+});
 
 async function scratch(t) {
   const folder = await mkdtemp(join(tmpdir(), 'qi-ci-operator-'));
