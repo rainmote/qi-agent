@@ -6,7 +6,7 @@ import type { ProviderReloadResult, SessionSummary, Workspace, WorkerMessage } f
 import type { WorkspaceRegistry } from "./workspaces.js";
 import { AgentWorker, type DaemonEnvironment } from "./worker.js";
 import { ensurePrivateDirectory, writePrivateFileAtomically } from "./storage.js";
-import { SessionCatalog } from "./session-catalog.js";
+import { SessionCatalog, sessionKey } from "./session-catalog.js";
 import { waitForDaemonShutdown } from "./shutdown.js";
 
 interface OpenSession {
@@ -48,6 +48,7 @@ export class SessionManager {
   #closed = false;
   #unsubscribeWorkspace: () => void;
   #open = new Map<string, OpenSession & { identity: string }>();
+  #detached = new Map<string, { workspaceId: string; path: string; identity: string }>();
   #workspaceEpochs = new Map<string, number>();
   #starting = new Map<AgentWorker, string>();
   #sessionOperations = new Map<string, Promise<unknown>>();
@@ -138,14 +139,19 @@ export class SessionManager {
       this.#archiveTargetsLoaded = (async () => {
         const loaded = new Map<string, ArchiveTarget>();
         try {
+          type Target = Omit<ArchiveTarget, "id">;
           const parsed = JSON.parse(await readFile(
             join(this.workspaces.stateDirectory, "session-archive-targets.json"), "utf8",
-          )) as { targets?: Record<string, Omit<ArchiveTarget, "id">> };
-          for (const [id, target] of Object.entries(parsed.targets || {})) {
-            if (!target || typeof target.workspaceId !== "string" || typeof target.path !== "string") {
-              throw new Error("Session archive state contains an invalid target");
+          )) as { targets?: Record<string, Target | Target[]> };
+          for (const [id, value] of Object.entries(parsed.targets || {})) {
+            // Older hosts stored one object per id. Only collisions need a list.
+            const targets = Array.isArray(value) ? value : [value];
+            if (!targets.length) throw new Error("Session archive state contains an invalid target");
+            for (const target of targets) {
+              if (!target || typeof target.workspaceId !== "string" || typeof target.path !== "string"
+                || loaded.has(sessionKey(target.workspaceId, id))) throw new Error("Session archive state contains an invalid target");
+              loaded.set(sessionKey(target.workspaceId, id), { id, workspaceId: target.workspaceId, path: target.path });
             }
-            loaded.set(id, { id, workspaceId: target.workspaceId, path: target.path });
           }
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -161,11 +167,15 @@ export class SessionManager {
 
   private async saveArchiveTargets(): Promise<void> {
     this.#archiveTargetWrites = this.#archiveTargetWrites.catch(() => undefined).then(async () => {
-      await writePrivateFileAtomically(
-        join(this.workspaces.stateDirectory, "session-archive-targets.json"),
-        `${JSON.stringify({ targets: Object.fromEntries([...this.#archiveTargets]
-          .map(([id, target]) => [id, { workspaceId: target.workspaceId, path: target.path }])) }, null, 2)}\n`,
-      );
+      const byId = new Map<string, Omit<ArchiveTarget, "id">[]>();
+      for (const { id, workspaceId, path } of this.#archiveTargets.values()) {
+        const rows = byId.get(id) || [];
+        rows.push({ workspaceId, path });
+        byId.set(id, rows);
+      }
+      const targets = Object.fromEntries([...byId].map(([id, rows]) => [id, rows.length === 1 ? rows[0] : rows]));
+      await writePrivateFileAtomically(join(this.workspaces.stateDirectory, "session-archive-targets.json"),
+        `${JSON.stringify({ targets }, null, 2)}\n`);
     });
     await this.#archiveTargetWrites;
   }
@@ -203,30 +213,39 @@ export class SessionManager {
     };
   }
 
-  private async find(id: string): Promise<SessionSummary | null> {
-    await this.loadProfiles();
-    const summary = await this.catalog.find(id, this.workspaces.list());
-    return summary ? this.withProfile(summary) : null;
-  }
-
-  private withSessionOperation<T>(id: string, operation: () => Promise<T>): Promise<T> {
-    const previous = this.#sessionOperations.get(id) || Promise.resolve();
-    const next = previous.catch(() => undefined).then(operation);
-    this.#sessionOperations.set(id, next);
+  private withSessionOperation<T>(workspaceId: string, id: string, operation: (key: string) => Promise<T>): Promise<T> {
+    const key = sessionKey(workspaceId, id);
+    const valid = this.lease(workspaceId);
+    const previous = this.#sessionOperations.get(key) || Promise.resolve();
+    const next = previous.catch(() => undefined).then(() => { valid(); return operation(key); });
+    this.#sessionOperations.set(key, next);
     void next.finally(() => {
-      if (this.#sessionOperations.get(id) === next) this.#sessionOperations.delete(id);
+      if (this.#sessionOperations.get(key) === next) this.#sessionOperations.delete(key);
     }).catch(() => undefined);
     return next;
   }
 
   private track(open: OpenSession): void {
-    const id = open.summary.id;
+    const { workspaceId, id, path } = open.summary;
+    const key = sessionKey(workspaceId, id), identity = this.catalog.fileIdentity(path);
     open.worker.authorize?.();
+    if (this.#open.has(key)) throw new Error("Session already open in this workspace");
     this.#starting.delete(open.worker);
-    this.#open.set(id, { ...open, identity: this.catalog.fileIdentity(open.summary.path) });
+    this.#detached.delete(key);
+    this.#open.set(key, { ...open, identity });
     open.worker.once("exit", () => {
-      if (this.#open.get(id)?.worker === open.worker) this.#open.delete(id);
+      if (this.#open.get(key)?.worker !== open.worker) return;
+      this.#open.delete(key);
+      if (!this.#closed) this.#detached.set(key, { workspaceId, path, identity });
     });
+  }
+
+  // Only an explicit open may add another project to a live collision. A
+  // reconnect can recover its own prior binding, never borrow the other one.
+  private checkImplicitTarget(key: string, id: string) {
+    if (!this.#open.has(key) && !this.#detached.has(key)
+      && [...this.#open.values()].some(open => open.summary.id === id))
+      throw new Error("Open the session in this workspace first");
   }
 
   async listAll(): Promise<SessionSummary[]> {
@@ -333,27 +352,20 @@ export class SessionManager {
   }
 
   async open(id: string, paged = false, workspaceId?: string): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
-    return this.withSessionOperation(id, async () => {
-      if (workspaceId === undefined && this.workspaces.list().length > 1) workspaceId = await this.resolveWorkspace(id);
-      if (workspaceId !== undefined) {
-        const valid = this.lease(workspaceId);
-        const target = await this.scopedSession(id, workspaceId);
-        const existing = this.#open.get(id)?.summary;
-        if (existing && (existing.workspaceId !== workspaceId || existing.path !== target.path))
-          throw new Error("Session is no longer available in this workspace");
-        valid();
-        const opened = await this.openUnlocked(id, paged, target);
-        valid();
-        return opened;
-      }
-      return this.openUnlocked(id, paged);
-    });
+    const target = workspaceId ?? await this.resolveWorkspace(id);
+    return this.withSessionOperation(target, id, key => this.openUnlocked(id, paged, target, key));
   }
 
-  private async openUnlocked(id: string, paged = false, scoped?: SessionSummary): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
-    const existing = this.#open.get(id);
+  private async openUnlocked(id: string, paged: boolean, workspaceId: string, key: string, reconnect = false): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
+    const valid = this.lease(workspaceId);
+    const summary = await this.scopedSession(id, workspaceId);
+    valid();
+    const existing = this.#open.get(key);
+    const detached = reconnect && this.#detached.get(key);
+    if (detached && (detached.path !== summary.path || detached.identity !== this.catalog.fileIdentity(summary.path)))
+      throw new Error("Session transcript identity changed");
     if (existing) {
-      this.workspaces.get(existing.summary.workspaceId);
+      if (existing.summary.path !== summary.path) throw new Error("Session transcript identity changed");
       existing.worker.authorize?.();
       if (existing.identity !== this.catalog.fileIdentity(existing.summary.path)) throw new Error("Session transcript identity changed");
       const snapshot = await this.snapshot(existing.worker, paged);
@@ -366,11 +378,8 @@ export class SessionManager {
       existing.summary = this.withProfile(refreshed);
       return { summary: existing.summary, worker: existing.worker, ...snapshot };
     }
-    const summary = scoped ?? await this.find(id);
-    if (!summary) throw new Error("Session was not found in an allowlisted workspace");
     const identity = this.catalog.fileIdentity(summary.path);
-    const workspace = this.workspaces.get(summary.workspaceId);
-    const valid = this.lease(workspace.id);
+    const workspace = this.workspaces.get(workspaceId);
     const worker = this.workerFactory(workspace.path, summary.path, this.repositoryRoot,
       this.daemonEnvironment, summary.presetId) as AgentWorker;
     this.#daemonWorkspace = workspace;
@@ -400,7 +409,11 @@ export class SessionManager {
   async fork(id: string, name?: string, paged = false, at?: unknown, workspaceId?: string): Promise<OpenSession & { snapshot: unknown; eventCursor?: string }> {
     if (at !== undefined && (!at || typeof at !== "object" || !("session_id" in at) || at.session_id !== id))
       throw new Error("Invalid fork source");
-    const source = await this.open(id, paged, workspaceId);
+    const target = workspaceId ?? await this.resolveWorkspace(id);
+    const source = await this.withSessionOperation(target, id, key => {
+      this.checkImplicitTarget(key, id);
+      return this.openUnlocked(id, paged, target, key, true);
+    });
     const valid = this.lease(source.summary.workspaceId);
     const destination = join(dirname(source.summary.path),
       `${new Date().toISOString().replace(/[-:]/g, "").slice(0, 15)}-${randomUUID().slice(0, 8)}.jsonl`);
@@ -451,20 +464,14 @@ export class SessionManager {
   }
 
   async worker(id: string, workspaceId?: string, allowScopedOpen = false): Promise<AgentWorker> {
-    return this.withSessionOperation(id, async () => {
-      if (workspaceId === undefined && this.workspaces.list().length > 1) {
-        workspaceId = await this.resolveWorkspace(id);
-        allowScopedOpen = true;
+    const target = workspaceId ?? await this.resolveWorkspace(id);
+    return this.withSessionOperation(target, id, async key => {
+      const existing = this.#open.get(key);
+      if (!existing) {
+        if (workspaceId !== undefined && !allowScopedOpen) throw new Error("Review requires an open session in this workspace");
+        this.checkImplicitTarget(key, id);
+        return (await this.openUnlocked(id, true, target, key, true)).worker;
       }
-      const existing = this.#open.get(id);
-      if (!existing && workspaceId && allowScopedOpen) {
-        const target = await this.scopedSession(id, workspaceId);
-        return (await this.openUnlocked(id, true, target)).worker;
-      }
-      if (workspaceId !== undefined && existing?.summary.workspaceId !== workspaceId)
-        throw new Error("Review requires an open session in this workspace");
-      if (!existing) return (await this.openUnlocked(id, true)).worker;
-      this.workspaces.get(existing.summary.workspaceId);
       existing.worker.authorize?.();
       return existing.worker;
     });
@@ -485,21 +492,28 @@ export class SessionManager {
   }
 
   async archive(id: string, workspaceId?: string): Promise<{ archived: boolean }> {
-    return this.withSessionOperation(id, () => this.archiveUnlocked(id, workspaceId));
+    if (workspaceId === undefined && this.workspaces.list().length > 1) {
+      await this.loadArchiveTargets();
+      const choices = new Set([...this.#archiveTargets.values()].filter(entry => entry.id === id).map(entry => entry.workspaceId));
+      for (const row of await this.listAll()) if (row.id === id) choices.add(row.workspaceId);
+      if (choices.size > 1) throw new Error("Ambiguous session ID, specify a workspace");
+      workspaceId = choices.values().next().value;
+    }
+    const target = workspaceId ?? await this.resolveWorkspace(id);
+    return this.withSessionOperation(target, id, key => this.archiveUnlocked(id, target, key));
   }
 
-  private async archiveUnlocked(id: string, workspaceId?: string): Promise<{ archived: boolean }> {
+  private async archiveUnlocked(id: string, workspaceId: string, key: string): Promise<{ archived: boolean }> {
+    const valid = this.lease(workspaceId);
     await Promise.all([this.loadProfiles(), this.loadArchiveTargets()]);
-    const open = this.#open.get(id);
-    const known = this.#archiveTargets.get(id) || open?.summary;
-    if (workspaceId === undefined && this.workspaces.list().length > 1 && !this.#archiveTargets.has(id))
-      workspaceId = await this.resolveWorkspace(id);
-    if (workspaceId && ((known && known.workspaceId !== workspaceId) || (open && open.summary.workspaceId !== workspaceId)))
-      throw new Error("Session is no longer available in this workspace");
-    const summary = known || (workspaceId ? await this.scopedSession(id, workspaceId) : await this.find(id));
-    if (!summary) throw new Error("Session was not found in an allowlisted workspace");
+    valid();
+    const open = this.#open.get(key);
+    const known = this.#archiveTargets.get(key);
+    if (!known) this.checkImplicitTarget(key, id);
+    const summary = known || await this.scopedSession(id, workspaceId);
+    if (open && open.summary.path !== summary.path) throw new Error("Session transcript identity changed");
     const workspace = this.workspaces.get(summary.workspaceId);
-    const valid = this.lease(workspace.id);
+    valid();
     if (![".qi-agent", ".bb-agent"].some((root) =>
       dirname(summary.path) === join(workspace.path, root, "sessions"))
       || !summary.path.endsWith(".jsonl")) {
@@ -519,7 +533,8 @@ export class SessionManager {
         throw new Error("Session archive source must be a real allowlisted file");
       }
       const current = await this.catalog.describe(summary.path, summary.workspaceId);
-      if (!current || current.id !== id) {
+      const attached = open || this.#detached.get(key);
+      if (!current || current.id !== id || (attached && attached.identity !== this.catalog.fileIdentity(summary.path))) {
         throw new Error("Session archive source was replaced by a different or invalid session");
       }
     }
@@ -543,14 +558,14 @@ export class SessionManager {
         throw error;
       }
     }
-    if (!this.#archiveTargets.has(id)) {
-      this.#archiveTargets.set(id, { id, workspaceId: summary.workspaceId, path: summary.path });
+    if (!this.#archiveTargets.has(key)) {
+      this.#archiveTargets.set(key, { id, workspaceId: summary.workspaceId, path: summary.path });
       try {
         // This stores retry identity only. The daemon remains the authority
         // for archived state, writer shutdown and recovering the file move.
         await this.saveArchiveTargets();
       } catch (error) {
-        this.#archiveTargets.delete(id);
+        this.#archiveTargets.delete(key);
         throw error;
       }
     }
@@ -566,8 +581,9 @@ export class SessionManager {
         throw new Error("Daemon did not confirm the session archive destination");
       }
       this.catalog.invalidate(summary.path);
+      this.#detached.delete(key);
       if (open) {
-        this.#open.delete(id);
+        this.#open.delete(key);
         await open.worker.close();
       }
       if (this.#profiles.delete(summary.path)) {
@@ -596,6 +612,7 @@ export class SessionManager {
     for (const worker of workers) worker.revoke?.();
     await Promise.allSettled([...workers].map((worker) => worker.close()));
     this.#open.clear();
+    this.#detached.clear();
     this.#starting.clear();
   }
 
@@ -628,7 +645,8 @@ export class SessionManager {
       .filter(([, open]) => open.summary.workspaceId === workspaceId);
     const workers = new Set([...entries.map(([, open]) => open.worker),
       ...[...this.#starting].filter(([, id]) => id === workspaceId).map(([worker]) => worker)]);
-    for (const [id] of entries) this.#open.delete(id);
+    for (const [key] of entries) this.#open.delete(key);
+    for (const [key, prior] of this.#detached) if (prior.workspaceId === workspaceId) this.#detached.delete(key);
     for (const worker of workers) {
       worker.revoke?.();
       this.#starting.delete(worker);
@@ -638,7 +656,12 @@ export class SessionManager {
 
   async reloadProviderSettings(sessionIds?: readonly string[]): Promise<ProviderReloadResult> {
     const selected = sessionIds ? new Set(sessionIds) : null;
-    const entries = [...this.#open.values()].filter(({ summary }) => !selected || selected.has(summary.id));
+    const open = [...this.#open.values()];
+    const ambiguous = new Set<string>();
+    if (selected) for (const id of selected) {
+      if (open.filter(entry => entry.summary.id === id).length > 1) ambiguous.add(id);
+    }
+    const entries = open.filter(({ summary }) => !selected || (selected.has(summary.id) && !ambiguous.has(summary.id)));
     const results = await Promise.allSettled(entries.map(({ worker }) =>
       worker.call("provider.settings.reload", {}, 10_000)));
     const report: ProviderReloadResult = { scope: "open-web-sessions", applied: [], failures: [] };
@@ -658,7 +681,8 @@ export class SessionManager {
     });
     // Do not silently report a closed/missing requested session as updated.
     if (selected) for (const id of selected) {
-      if (!entries.some(({ summary }) => summary.id === id)) report.failures.push({
+      if (ambiguous.has(id)) report.failures.push({ sessionId: id, sessionName: id, message: "多个工作区存在同一会话编号，请刷新全部会话" });
+      else if (!entries.some(({ summary }) => summary.id === id)) report.failures.push({
         sessionId: id, sessionName: id, message: "会话已断开，请重新打开后重试", });
     }
     return report;
