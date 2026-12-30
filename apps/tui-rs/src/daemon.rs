@@ -3343,8 +3343,11 @@ impl Runtime {
         {
             bail!("client is an observer; take control before archiving this session")
         }
-        if agent.as_ref().is_some_and(|a| a.status == "stopping") {
-            bail!("agent stop is pending reconciliation; archive deferred")
+        if agent
+            .as_ref()
+            .is_some_and(|a| matches!(a.status.as_str(), "stopping" | "recovering"))
+        {
+            bail!("session writer is pending reconciliation; archive deferred")
         }
         // Holding residency here, never wait on an in-flight root transition.
         let root = agent.as_ref().map(|a| Arc::clone(&a.recovery));
@@ -3659,6 +3662,9 @@ impl Runtime {
         let mut worker = worker;
         if let Some(descriptor) = &descriptor {
             recovery::validate_identity(&agent, descriptor)?;
+            if descriptor.status == "starting" && descriptor.pid.is_none() {
+                bail!("worker launch has not published its process identity")
+            }
             if !sent
                 && !worker
                     .as_ref()
@@ -5958,6 +5964,7 @@ fn write_command_response(
         &json!({
             "version": PROTOCOL_VERSION,
             "type": "snapshot.begin",
+            "request_id": request_id,
             "transfer_id": transfer_id,
             "chunks": chunks.len(),
             "bytes": serialized.len()

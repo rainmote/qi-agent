@@ -103,11 +103,16 @@ impl Runtime {
             .lock()
             .expect("agents mutex poisoned")
             .values()
-            .filter(|a| !matches!(a.status.as_str(), "stopped" | "inactive"))
+            .filter(|a| a.status != "stopped")
             .cloned()
             .collect();
         let mut jobs = VecDeque::new();
         for root in roots {
+            if matches!(root.status.as_str(), "inactive" | "recovering")
+                && !self.reconcile_cold_root(&root)
+            {
+                continue;
+            }
             if root.status == "stopping" {
                 if startup {
                     self.recovery.reserve(&root.worker_id);
@@ -164,6 +169,87 @@ impl Runtime {
         });
     }
 
+    // The transition lock fences this root. Preserve any controller changes
+    // made while starting, and commit the intent before spawning a writer.
+    fn set_cold_status(&self, id: &str, status: &str) -> Result<()> {
+        let mut agents = self.agents.lock().expect("agents mutex poisoned");
+        let current = agents.get_mut(id).context("cold root disappeared")?;
+        let mut next = current.clone();
+        next.status = status.into();
+        if status == "inactive" {
+            self.database
+                .set_worker_status(&next.worker_id, "inactive")?;
+        }
+        self.database.upsert_agent(&next)?;
+        *current = next;
+        Ok(())
+    }
+
+    // Older daemons could leave a live writer behind an inactive row. An
+    // interrupted cold attach may be adopted but must never trigger a start.
+    // Return true only to schedule authentication of an existing proxy.
+    fn reconcile_cold_root(&self, root: &AgentRecord) -> bool {
+        let Ok(_transition) = root.recovery.transition.try_lock() else {
+            // A current attach/retirement accounts for its own slot.
+            return false;
+        };
+        if !self
+            .agents
+            .lock()
+            .expect("agents mutex poisoned")
+            .get(&root.agent_id)
+            .is_some_and(|a| a.status == root.status)
+        {
+            return false;
+        }
+        let descriptor =
+            read_descriptor(&self.paths.worker_descriptor(&root.worker_id)).and_then(|d| {
+                validate_identity(root, &d)?;
+                Ok(d)
+            });
+        let absent = descriptor
+            .as_ref()
+            .ok()
+            .and_then(|d| cold_writer_guard(d).ok());
+        if absent.is_some() && root.status == "inactive" {
+            return false;
+        }
+        let _admission = self
+            .residency
+            .lock()
+            .expect("runtime residency mutex poisoned");
+        self.recovery.reserve(&root.worker_id);
+        if absent.is_some() {
+            match self.set_cold_status(&root.agent_id, "inactive") {
+                Ok(()) => self.recovery.release(&root.worker_id),
+                Err(error) => {
+                    eprintln!("cold retirement deferred for {}: {error:#}", root.agent_id)
+                }
+            }
+            return false;
+        }
+        if root.status == "inactive"
+            && let Err(error) = self.set_cold_status(&root.agent_id, "recovering")
+        {
+            // The durable evidence still conflicts. Keep discovery conservative
+            // even if SQLite cannot record the repair on this pass.
+            if let Some(agent) = self
+                .agents
+                .lock()
+                .expect("agents mutex poisoned")
+                .get_mut(&root.agent_id)
+            {
+                agent.status = "recovering".into();
+            }
+            eprintln!(
+                "cold writer reconciliation deferred for {}: {error:#}",
+                root.agent_id
+            );
+            return false;
+        }
+        descriptor.is_ok_and(|d| adoptable(&d))
+    }
+
     // A disconnected transport does not prove death. Reclaim capacity
     // only once the recorded process tree and writer lock are both gone.
     // Workspace leases are reconciled separately by recovery or stop.
@@ -217,6 +303,39 @@ impl Runtime {
                 self.recovery.release(id);
             }
         }
+    }
+
+    // Only the launching daemon knows whether fork succeeded. If it dies
+    // before the proxy reports a PID, a later daemon must retain the slot.
+    fn rollback_cold_start(
+        &self,
+        agent: &AgentRecord,
+        path: &Path,
+        spawned: Option<u32>,
+    ) -> Result<()> {
+        let mut descriptor = read_descriptor(path)?;
+        validate_identity(agent, &descriptor)?;
+        if let Some(pid) = spawned {
+            if descriptor.pid.is_some_and(|known| known != pid) {
+                bail!("cold worker startup identity changed")
+            }
+            descriptor.pid = Some(pid);
+            terminate_worker_groups(&descriptor);
+        }
+        if !tree_absent(&descriptor)? {
+            bail!("cold worker process tree is still present")
+        }
+        let _guard = writer_guard(&agent.session_path)?;
+        let _ = fs::remove_file(self.paths.worker_socket(&agent.worker_id));
+        descriptor.status = "stopped".into();
+        descriptor.pid = None;
+        descriptor.child_pid = None;
+        descriptor.child_process_group = None;
+        descriptor.owned_helpers.clear();
+        write_descriptor(path, &descriptor)?;
+        self.set_cold_status(&agent.agent_id, "inactive")?;
+        self.recovery.release(&agent.worker_id);
+        Ok(())
     }
 
     pub(super) fn live_worker(&self, id: &str) -> Option<Arc<WorkerConnection>> {
@@ -290,9 +409,11 @@ impl Runtime {
             )
         })?;
         validate_identity(&agent, &descriptor)?;
-        let adopting = descriptor.status == "running"
-            && process_alive(descriptor.pid)
-            && descriptor.socket_path.exists();
+        let adopting = adoptable(&descriptor);
+        let cold = agent.status == "inactive";
+        if agent.status == "recovering" && !adopting {
+            bail!("cold worker identity is pending reconciliation")
+        }
         if !adopting
             && !background
             && configured_idle_eviction().is_some()
@@ -315,6 +436,9 @@ impl Runtime {
             {
                 retain_worker_identity(&mut descriptor, &previous.descriptor)?;
             }
+            if cold {
+                self.set_cold_status(agent_id, "recovering")?;
+            }
             self.recovery.reserve(&agent.worker_id);
         }
         // From here until publication or cleanup only this root is fenced.
@@ -330,13 +454,19 @@ impl Runtime {
                     retain_worker_identity(&mut latest, &descriptor)?;
                     descriptor = latest;
                 }
-                retire_orphaned_worker(&descriptor, self.desktop_owned, &descriptor_path)?;
+                if cold {
+                    // Conflicting evidence is a reservation, never permission
+                    // to signal a stale PID or to launch a second writer.
+                    cold_writer_guard(&descriptor)?;
+                } else {
+                    retire_orphaned_worker(&descriptor, self.desktop_owned, &descriptor_path)?;
+                }
                 retired = true;
                 self.workers
                     .lock()
                     .expect("workers mutex poisoned")
                     .remove(&agent.worker_id);
-                if agent.status != "inactive" {
+                if !cold {
                     self.database
                         .mark_interrupted_agent_work_uncertain(agent_id)?;
                 }
@@ -348,8 +478,11 @@ impl Runtime {
                     .context("worker generation exhausted")?;
                 descriptor.pid = None;
                 descriptor.child_pid = None;
-                if self.desktop_owned {
+                if self.desktop_owned || cold {
                     descriptor.child_process_group = None;
+                }
+                if cold {
+                    descriptor.owned_helpers.clear();
                 }
                 descriptor.status = "starting".into();
                 descriptor.socket_path = self.paths.worker_socket(&agent.worker_id);
@@ -394,6 +527,15 @@ impl Runtime {
                 if self.retain_failed_desktop_start(&descriptor_path, spawned_pid) {
                     return Err(error).context("desktop worker hydration UNKNOWN; identity retained and automatic restart blocked");
                 }
+                if cold {
+                    if retired {
+                        self.rollback_cold_start(&agent, &descriptor_path, spawned_pid)
+                            .with_context(|| {
+                                format!("cold start failed ({error:#}); cleanup unconfirmed")
+                            })?;
+                    }
+                    return Err(error).context("could not hydrate cold worker");
+                }
                 if spawned_pid.is_some() {
                     terminate_failed_worker_start(&descriptor_path, false, spawned_pid);
                 }
@@ -417,6 +559,22 @@ impl Runtime {
         );
         Ok(worker)
     }
+}
+
+fn cold_writer_guard(descriptor: &WorkerDescriptor) -> Result<Option<fs::File>> {
+    if descriptor.status == "starting" && descriptor.pid.is_none() {
+        bail!("worker launch has not published its process identity")
+    }
+    if !tree_absent(descriptor)? {
+        bail!("previous cold worker process tree is still present")
+    }
+    writer_guard(&descriptor.session_path)
+}
+
+fn adoptable(descriptor: &WorkerDescriptor) -> bool {
+    descriptor.status == "running"
+        && process_alive(descriptor.pid)
+        && descriptor.socket_path.exists()
 }
 
 pub(super) fn validate_identity(agent: &AgentRecord, descriptor: &WorkerDescriptor) -> Result<()> {
