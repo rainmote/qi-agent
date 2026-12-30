@@ -48,7 +48,17 @@ impl Recovery {
 
     pub(super) fn full(&self, except: Option<&str>) -> bool {
         let slots = self.slots.lock().expect("worker quota mutex poisoned");
-        slots.len() >= configured_max_workers() && !except.is_some_and(|id| slots.contains(id))
+        // Replacing a dead proxy consumes one slot even when a previous
+        // daemon admitted more workers than the current quota permits.
+        let own = usize::from(except.is_some_and(|id| slots.contains(id)));
+        slots.len() - own >= configured_max_workers()
+    }
+
+    pub(super) fn occupied(&self) -> usize {
+        self.slots
+            .lock()
+            .expect("worker quota mutex poisoned")
+            .len()
     }
 
     pub(super) fn reserve(&self, id: &str) {
@@ -98,10 +108,17 @@ impl Runtime {
             .collect();
         let mut jobs = VecDeque::new();
         for root in roots {
+            if root.status == "stopping" {
+                if startup {
+                    self.recovery.reserve(&root.worker_id);
+                }
+                jobs.push_front((root.agent_id, None));
+                continue;
+            }
             if self.live_worker(&root.worker_id).is_some() {
                 continue;
             }
-            let job = (root.agent_id, root.recovery.attempt());
+            let job = (root.agent_id, Some(root.recovery.attempt()));
             let live = read_descriptor(&self.paths.worker_descriptor(&root.worker_id))
                 .is_ok_and(|descriptor| process_alive(descriptor.pid));
             if live {
@@ -134,13 +151,72 @@ impl Runtime {
                         else {
                             break;
                         };
-                        if let Err(error) = self.recover_root(&id, &attempt, true) {
+                        let result = match attempt {
+                            Some(attempt) => self.recover_root(&id, &attempt, true).map(drop),
+                            None => self.stop_root(&id, StopRequest::Reconcile).map(drop),
+                        };
+                        if let Err(error) = result {
                             eprintln!("worker recovery failed for {id}: {error:#}");
                         }
                     }
                 });
             }
         });
+    }
+
+    // A disconnected transport does not prove death. Reclaim capacity
+    // only once the recorded process tree and writer lock are both gone.
+    // Workspace leases are reconciled separately by recovery or stop.
+    pub(super) fn reclaim_dead_slots(&self) {
+        if !self.recovery.full(None) {
+            return;
+        }
+        let disconnected: Vec<_> = self
+            .workers
+            .lock()
+            .expect("workers mutex poisoned")
+            .values()
+            .filter(|worker| !worker.alive.load(Ordering::SeqCst))
+            .cloned()
+            .collect();
+        for worker in disconnected {
+            let id = &worker.descriptor.worker_id;
+            let Some(agent) = self
+                .agents
+                .lock()
+                .expect("agents mutex poisoned")
+                .get(&worker.descriptor.root_agent_id)
+                .cloned()
+            else {
+                continue;
+            };
+            let Ok(_transition) = agent.recovery.transition.try_lock() else {
+                continue;
+            };
+            if self.stopping(&agent.agent_id) || agent.worker_id != *id {
+                continue;
+            }
+            let Ok(descriptor) = read_descriptor(&self.paths.worker_descriptor(id)) else {
+                continue;
+            };
+            if validate_identity(&agent, &descriptor).is_err()
+                || descriptor.pid != worker.descriptor.pid
+                || !tree_absent(&descriptor).unwrap_or(false)
+            {
+                continue;
+            }
+            let Ok(_guard) = writer_guard(&agent.session_path) else {
+                continue;
+            };
+            let mut workers = self.workers.lock().expect("workers mutex poisoned");
+            if workers
+                .get(id)
+                .is_some_and(|registered| Arc::ptr_eq(registered, &worker))
+            {
+                workers.remove(id);
+                self.recovery.release(id);
+            }
+        }
     }
 
     pub(super) fn live_worker(&self, id: &str) -> Option<Arc<WorkerConnection>> {
@@ -180,6 +256,7 @@ impl Runtime {
     }
 
     fn start_root(&self, agent_id: &str, background: bool) -> Result<Arc<WorkerConnection>> {
+        self.reclaim_dead_slots();
         let root = self
             .agents
             .lock()
@@ -198,17 +275,12 @@ impl Runtime {
             .get(agent_id)
             .cloned()
             .context("root disappeared during recovery")?;
-        if agent.status == "stopped" || (background && agent.status == "inactive") {
-            bail!("agent is archived/stopped or no longer scheduled for recovery")
+        agent.ensure_resumable()?;
+        if background && agent.status == "inactive" {
+            bail!("agent is no longer scheduled for recovery")
         }
         if let Some(worker) = self.live_worker(&agent.worker_id) {
             return Ok(worker);
-        }
-        if !background
-            && configured_idle_eviction().is_some()
-            && self.recovery.full(Some(&agent.worker_id))
-        {
-            self.sweep_idle_workers_with_threshold(Duration::ZERO, true)?;
         }
         let descriptor_path = self.paths.worker_descriptor(&agent.worker_id);
         let mut descriptor = read_descriptor(&descriptor_path).with_context(|| {
@@ -221,6 +293,13 @@ impl Runtime {
         let adopting = descriptor.status == "running"
             && process_alive(descriptor.pid)
             && descriptor.socket_path.exists();
+        if !adopting
+            && !background
+            && configured_idle_eviction().is_some()
+            && self.recovery.full(Some(&agent.worker_id))
+        {
+            self.sweep_idle_workers_with_threshold(Duration::ZERO, true)?;
+        }
         {
             let _admission =
                 crate::desktop_owner::process_admission(true, &self.shutdown, &self.residency)?;
@@ -239,6 +318,7 @@ impl Runtime {
             self.recovery.reserve(&agent.worker_id);
         }
         // From here until publication or cleanup only this root is fenced.
+        let mut retired = false;
         let mut spawned_pid = None;
         let startup = (|| -> Result<_> {
             let connected_descriptor = if adopting {
@@ -251,6 +331,7 @@ impl Runtime {
                     descriptor = latest;
                 }
                 retire_orphaned_worker(&descriptor, self.desktop_owned, &descriptor_path)?;
+                retired = true;
                 self.workers
                     .lock()
                     .expect("workers mutex poisoned")
@@ -317,7 +398,7 @@ impl Runtime {
                     terminate_failed_worker_start(&descriptor_path, false, spawned_pid);
                 }
                 // A failed connection is not proof that a live proxy exited.
-                if !adopting && !process_alive(descriptor.pid) {
+                if retired && !process_alive(spawned_pid) {
                     self.recovery.release(&agent.worker_id);
                 }
                 return Err(error).context("could not hydrate resident worker");
@@ -350,4 +431,43 @@ pub(super) fn validate_identity(agent: &AgentRecord, descriptor: &WorkerDescript
         bail!("worker descriptor does not match agent identity")
     }
     Ok(())
+}
+
+pub(super) fn tree_absent(descriptor: &WorkerDescriptor) -> Result<bool> {
+    for pid in [descriptor.pid, descriptor.child_pid].into_iter().flatten() {
+        if crate::desktop_owner::process_presence(pid, false)? {
+            return Ok(false);
+        }
+    }
+    for group in [descriptor.pid, descriptor.child_process_group]
+        .into_iter()
+        .flatten()
+    {
+        if crate::desktop_owner::process_presence(group, true)? {
+            return Ok(false);
+        }
+    }
+    crate::desktop_owner::helpers_absent(&descriptor.owned_helpers)
+}
+
+// Hold the lock through final publication. An already cleaned-up session
+// may have no lock file; never create or follow one while checking exit.
+pub(super) fn writer_guard(path: &Path) -> Result<Option<fs::File>> {
+    let mut lock = path.as_os_str().to_owned();
+    lock.push(".writer.lock");
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(lock)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    if !file.metadata()?.is_file() {
+        bail!("invalid session writer lock")
+    }
+    file.try_lock_exclusive()
+        .context("session writer is still active")?;
+    Ok(Some(file))
 }
