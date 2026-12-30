@@ -259,6 +259,43 @@ async function checkStartupTiming(page, controls, module, row) {
   if (samples >= 20) assert.ok(row.inputMilliseconds.extra.p95 < 200, 'paired p95 input overhead must stay below 200 ms');
 }
 
+async function checkContextOrder(page, { base, gate, settle, open, workspaceId }) {
+  const trigger = page.locator('.session-run-summary .context-trigger');
+  const old = gate('old'), detached = gate('detached');
+  let reads = 0;
+  await page.route('**/api/sessions/*/rpc*', async route => {
+    if (route.request().postDataJSON().method !== 'context.status') return route.fallback();
+    const percent = ++reads * 10;
+    const held = percent === 20 ? old : percent === 40 ? detached : undefined;
+    if (held) { held.seen.resolve(); await held.release.promise; }
+    await route.fulfill({ json: { ok: true, result: { used_tokens: percent * 100, percent, context_window: 10000,
+      system_tokens: 200, tool_tokens: 300, message_tokens: percent * 100 - 500 } } });
+    held?.done.resolve();
+  });
+  const emit = seq => page.evaluate(seq => window.sources.findLast(source => !source.closed).dispatchEvent(new MessageEvent('worker', {
+    data: JSON.stringify({ type: 'event', event: 'context/snapshot', durable: true, event_id: `context-${seq}`, seq, data: {} }),
+  })), seq);
+  try {
+    await page.goto(base);
+    await trigger.filter({ hasText: '10%' }).waitFor();
+    await emit(1); await old.seen.promise;
+    await emit(2); await trigger.filter({ hasText: '30%' }).waitFor();
+    old.release.resolve(); await old.done.promise; await settle(page);
+    assert.match(await trigger.innerText(), /30%/, 'older status must not replace a newer context read');
+    await emit(3); await detached.seen.promise;
+    await open(page, 'B'); await trigger.filter({ hasText: '50%' }).waitFor();
+    await open(page, 'A'); await trigger.filter({ hasText: '60%' }).waitFor();
+    detached.release.resolve(); await detached.done.promise; await settle(page);
+    assert.match(await trigger.innerText(), /60%/);
+    const streams = await page.evaluate(() => window.sources.filter(source => !source.closed).map(source => source.url));
+    assert.equal(streams.length, 1);
+    const stream = new URL(streams[0], base);
+    assert.equal(stream.pathname, '/api/sessions/A/events');
+    assert.equal(stream.searchParams.get('workspace'), workspaceId);
+    assert.equal(stream.searchParams.get('after'), 'fixture:0');
+  } finally { old.release.resolve(); detached.release.resolve(); }
+}
+
 async function checkRetryRecovery(page, controls, { base, workspaceId, open, settle }) {
   const input = page.locator('.session-view .composer textarea');
   const button = name => page.getByRole('button', { name, exact: true });
@@ -574,8 +611,9 @@ try {
         localStorage.setItem('qi-agent.transcript-view', 'compact');
         localStorage.setItem('qi-agent.theme', theme || 'dark');
       }, row.theme);
-      if (row.id.startsWith('progressive-') || row.id === 'composer-retry-recovery' || row.id === 'remember-provider-model' || row.id.startsWith('sidebar-projects-')) {
-        if (row.id === 'progressive-routing') await checkProgressiveRouting(page, controls, module);
+      if (row.id === 'runtime-context-order' || row.id.startsWith('progressive-') || row.id === 'composer-retry-recovery' || row.id === 'remember-provider-model' || row.id.startsWith('sidebar-projects-')) {
+        if (row.id === 'runtime-context-order') await checkContextOrder(page, module);
+        else if (row.id === 'progressive-routing') await checkProgressiveRouting(page, controls, module);
         else if (row.id === 'progressive-retry-mobile') await checkProgressiveRetry(page, controls, module);
         else if (row.id === 'progressive-ten-projects') await checkStartupTiming(page, controls, module, row);
         else if (row.id === 'composer-retry-recovery') await checkRetryRecovery(page, controls, module);
@@ -769,8 +807,8 @@ try {
   }
   report.errors.push(...errors);
   assert(!interrupted, 'Run interrupted');
-  assert.equal(report.cases.length, 23);
-  assert(report.cases.every(row => row.status === 'PASS'), 'All 23 scenarios must pass');
+  assert.equal(report.cases.length, 24);
+  assert(report.cases.every(row => row.status === 'PASS'), 'All 24 scenarios must pass');
   assert.deepEqual(report.errors, []);
   report.status = 'PASS';
 } catch (error) { report.status = 'FAIL'; report.error = String(error.stack || error); }

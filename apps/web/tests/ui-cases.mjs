@@ -1,5 +1,9 @@
 // Reviewed UI case catalog. IDs and assertion names are part of acceptance.
 export const composerSpecs = [
+  { id: 'runtime-context-order', width: 1250, height: 810, assertions: [
+    'new context arrives while previous read is delayed', 'old response cannot replace newer context',
+    'stale view remains detached after reopening', 'one scoped stream remains active',
+  ] },
   { id: 'progressive-routing', width: 1360, height: 840, assertions: [
     'metadata and selected catalog first', 'skeleton never opens a provisional draft', 'existing session works before presets',
     'search updates across slow and failed projects', 'independent retry preserves draft', 'history ignores superseded catalogs',
