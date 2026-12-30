@@ -1,5 +1,59 @@
 // Reviewed UI case catalog. IDs and assertion names are part of acceptance.
 export const composerSpecs = [
+  { id: 'composer-first-rejection', width: 1250, height: 810, assertions: [
+    'first rejection recovers text and original attachment in its source only', 'reopening a pending turn releases only its own lock',
+    'newer draft requires confirmation before replacement', 'no implicit upload or resubmission',
+  ] },
+  { id: 'composer-scoped-drafts', width: 1250, height: 810, assertions: [
+    'ordinary text and attachments stay together', 'namesake sessions have independent editors', 'navigation does not submit',
+  ] },
+  { id: 'composer-dispatch-guard', width: 1250, height: 810, assertions: [
+    'approval during trust blocks dispatch and preserves input', 'phase changes cannot convert an in-flight send',
+    'a pending approval blocks an explicit retry after its status check',
+  ] },
+  { id: 'composer-first-snapshot', width: 1250, height: 810, assertions: [
+    'new worker approval is visible before sending', 'draft is retained in the opened session', 'no approval or turn sent',
+  ] },
+  { id: 'composer-unknown-admission', width: 1250, height: 810, assertions: [
+    'missing, null and empty receipts keep the original journal', 'reload and malformed completion never resubmit',
+    'only fresh manual retry reuses the exact frozen operation',
+  ] },
+  { id: 'runtime-context-idle', width: 1250, height: 810, assertions: [
+    'idle fill cannot cancel a message refresh', 'late idle fill cannot replace a message refresh',
+  ] },
+  { id: 'progressive-empty-workspace', width: 1250, height: 810, assertions: [
+    'explicit empty workspace opens no session', 'omitted and valid workspaces resolve normally', 'no creation or submission',
+  ] },
+  { id: 'provider-reload-workspaces', width: 1280, height: 840, assertions: [
+    'reload preserves the failed workspace and session', 'pending report survives switching same-ID workspaces',
+    'successes and warnings stay distinct across projects', 'ambiguous legacy failures remain visible without dispatch',
+    'retry does not open, create, submit or save again',
+  ] },
+  { id: 'runtime-context-order', width: 1250, height: 810, assertions: [
+    'new context arrives while previous read is delayed', 'old response cannot replace newer context',
+    'stale view remains detached after reopening', 'one scoped stream remains active',
+  ] },
+  { id: 'progressive-draft-mode', width: 1250, height: 820, assertions: [
+    'draft mode works with either request order', 'discovered mode survives a concurrent draft reset',
+    'draft input and send stay usable without creating a session',
+  ] },
+  { id: 'progressive-routing', width: 1360, height: 840, assertions: [
+    'metadata and selected catalog first', 'skeleton never opens a provisional draft', 'existing session works before presets',
+    'search updates across slow and failed projects', 'independent retry preserves draft', 'history ignores superseded catalogs',
+    'no implicit submission or session creation',
+  ] },
+  { id: 'progressive-retry-mobile', width: 390, height: 844, assertions: [
+    'persistent bootstrap failure', 'current catalog and open retry independently', 'preset failure does not block existing sessions',
+    'draft waits for a valid mode', 'no replay on retry', 'no horizontal overflow',
+  ] },
+  { id: 'progressive-ten-projects', width: 1280, height: 810, assertions: [
+    'ten scoped lists requested', 'input receives text before slow catalog', 'failed catalog isolated', 'no implicit writes',
+  ] },
+  { id: 'composer-retry-recovery', width: 1250, height: 810, assertions: [
+    'reload checks before replay', 'retry preserves command and attachment IDs', 'rejection unlocks and restores the original draft',
+    'other sessions stay empty', 'lost retry remains locked until reconciled', 'late rejection stays with the source session',
+    'an unrelated draft is never silently overwritten',
+  ] },
   { id: 'mcp-import-selection', width: 1250, height: 760, trust: 'allow', mcp: true },
   ...[1440, 390].map(width => ({ id: `sidebar-projects-${width}`, width, height: 844, assertions: [
     'all project groups visible together', 'same-name session opens in its own project',

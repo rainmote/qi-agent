@@ -3,7 +3,7 @@ import type { ReviewResult } from "../../web-host/git-review";
 import { mutation } from "../../shared/methods";
 import { uiText as t } from "./i18n";
 import type { AttachmentRef, ChangeSet, FileListing, FilePreview } from "../../web-host/workspace-files";
-import type { DurableEvent, AgentPresetSummary, HostEvent, ProviderInput, ProviderModelSettings, ProviderPreset, ProviderSettings, ProviderReloadResult,
+import type { DurableEvent, AgentPresetSummary, HostEvent, ProviderInput, ProviderModelSettings, ProviderPreset, ProviderSettings, ProviderReloadResult, ProviderReloadSelector,
   SessionSnapshot, SessionSummary, Workspace } from "./types";
 
 interface ApiEnvelope<T> {
@@ -12,14 +12,19 @@ interface ApiEnvelope<T> {
   error?: { message: string; data?: { status?: string; command_id?: string; type?: string } };
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, turn = false): Promise<T> {
   const response = await fetch(path, {
     credentials: "same-origin",
     ...init,
     headers: init?.body ? { "Content-Type": "application/json", ...init.headers } : init?.headers,
   });
   const value = await response.json() as ApiEnvelope<T>;
-  if (!response.ok || !value.ok) throw Object.assign(new Error(value.error?.message || `Request failed (${response.status})`), { data: value.error?.data, definitive: true });
+  if (!response.ok || value?.ok !== true) {
+    // A gateway timeout or malformed envelope cannot disprove admission.
+    const definitive = (!turn || response.status < 500) && ![408, 502, 504].includes(response.status)
+      && value?.ok === false && typeof value.error?.message === "string";
+    throw Object.assign(new Error(value?.error?.message || `Request failed (${response.status})`), { data: value?.error?.data, definitive });
+  }
   return value.result;
 }
 
@@ -60,8 +65,12 @@ export function pendingOperation(id: string, workspaceId?: string): PendingOpera
   if (!old || old.sessionId !== id || (old.workspaceId && old.workspaceId !== workspaceId)) return null;
   return { sessionId: id, workspaceId, commandId: old.commandId, method: "legacy", params: {} };
 }
+export function isMessageTurn(method: string) {
+  return method === "turn.submit" || method === "turn.steer" || method === "turn.follow-up";
+}
 export function uncertainOperation(error: unknown): boolean {
-  return (error as { data?: { status?: string } } | null)?.data?.status === "uncertain";
+  const status = (error as { data?: { status?: string } } | null)?.data?.status;
+  return status === "uncertain" || status === "pending";
 }
 function unknownOutcome(operation: PendingOperation): Error {
   return Object.assign(new Error(t("操作结果尚未确认，请先核对结果，避免重复执行。")), {
@@ -75,22 +84,40 @@ function clearOperation(operation: PendingOperation) {
   const stored = storedOperation(operation.sessionId, workspace);
   if (stored?.sessionId === operation.sessionId && stored.commandId === operation.commandId) {
     sessionStorage.removeItem(storageKey(operation.sessionId, workspace));
+    return true;
+  }
+  return false;
+}
+const validId = (id: unknown) => typeof id === "string" && id.trim().length > 0;
+
+// Both a direct response and a completed lookup need evidence of admission.
+// Older hosts report only accepted, while queued turns return the queue item.
+function checkReceipt(operation: PendingOperation, result: unknown) {
+  const receipt = result as { accepted?: unknown; request_id?: unknown; message_id?: unknown; id?: unknown } | null;
+  switch (operation.method) {
+    case "turn.submit":
+      if (receipt?.accepted !== true || (receipt.request_id !== undefined && !validId(receipt.request_id)))
+        throw unknownOutcome(operation);
+      break;
+    case "turn.steer":
+    case "turn.follow-up":
+      if (receipt?.accepted !== true && !(receipt?.accepted === undefined && validId(receipt?.id)))
+        throw unknownOutcome(operation);
+      break;
+    case "subagent.followup":
+      if (receipt?.accepted !== true || !receipt.message_id || receipt.message_id !== operation.params.message_id)
+        throw unknownOutcome(operation);
   }
 }
-function checkChildReceipt(operation: PendingOperation, result: unknown) {
-  if (operation.method !== "subagent.followup") return;
-  const receipt = result as { accepted?: boolean; message_id?: string } | null;
-  if (receipt?.accepted !== true || !receipt.message_id || receipt.message_id !== operation.params.message_id)
-    throw unknownOutcome(operation);
-}
 
-async function submitOperation<T>(operation: PendingOperation): Promise<T> {
+async function submitOperation<T>(operation: PendingOperation, onJournaled?: (operation: PendingOperation) => void): Promise<T> {
   sessionStorage.setItem(storageKey(operation.sessionId, operation.workspaceId), JSON.stringify(operation));
+  onJournaled?.(operation);
   try {
     const result = await request<T>(`/api/sessions/${encodeURIComponent(operation.sessionId)}/rpc${workspaceQuery(operation.workspaceId)}`, {
       method: "POST", body: JSON.stringify(operation),
-    });
-    checkChildReceipt(operation, result);
+    }, isMessageTurn(operation.method));
+    checkReceipt(operation, result);
     if (operation.params.resend) {
       const receipt = result as { accepted?: boolean; "run-id"?: string; resend?: unknown };
       if (receipt?.accepted !== true || !receipt["run-id"]
@@ -99,11 +126,9 @@ async function submitOperation<T>(operation: PendingOperation): Promise<T> {
     clearOperation(operation);
     return result;
   } catch (error) {
-    if ((error as { definitive?: boolean }).definitive && !uncertainOperation(error)
-      && !((operation.params.resend || operation.method === "subagent.followup") && (error as { data?: { status?: string } }).data?.status === "pending")) {
-      clearOperation(operation);
-      throw error;
-    }
+    // A status lookup may have settled this command while its HTTP reply
+    // was delayed. Only the owner can offer a rejected message for recovery.
+    if ((error as { definitive?: boolean }).definitive && !uncertainOperation(error) && clearOperation(operation)) throw error;
     throw unknownOutcome(operation);
   }
 }
@@ -165,10 +190,32 @@ async function operationStatus(id: string, workspaceId?: string): Promise<Operat
   if (operation.params.resend) return reconcileResend(operation);
   const result = await request<OperationStatus>(
     `/api/sessions/${encodeURIComponent(id)}/operations/${encodeURIComponent(operation.commandId)}${workspaceQuery(workspaceId)}`);
+  if (!result || !["completed", "failed", "pending", "not_found"].includes(result.status)) throw unknownOutcome(operation);
   if (operation.method === "legacy" && result.status === "not_found") return { status: "pending" };
-  if (result.status === "completed") checkChildReceipt(operation, result.result);
-  if (result.status === "completed" || result.status === "failed") clearOperation(operation);
+  if (result.status === "completed") checkReceipt(operation, result.result);
+  if (result.status === "completed" || result.status === "failed") {
+    const owned = clearOperation(operation);
+    if (!owned && isMessageTurn(operation.method)) throw unknownOutcome(operation);
+  }
   return result;
+}
+
+// A failed status read says nothing about the original command. Only a terminal
+// receipt or a definitive rejection from the actual retry can release its draft.
+async function reconcileOperation(operation: PendingOperation, retry: boolean, current = () => true): Promise<OperationStatus> {
+  const { sessionId, workspaceId, commandId } = operation;
+  const stored = pendingOperation(sessionId, workspaceId);
+  if (!stored || stored.commandId !== commandId || !current()) throw unknownOutcome(operation);
+  if (retry && (stored.params.resend || stored.method === "legacy")) throw unknownOutcome(stored);
+  const status = await operationStatus(sessionId, workspaceId);
+  if (!retry || status.status !== "not_found") return status;
+  if (!current() || pendingOperation(sessionId, workspaceId)?.commandId !== commandId) throw unknownOutcome(stored);
+  try {
+    return { status: "completed", result: await submitOperation(stored) };
+  } catch (error) {
+    if (!(error instanceof Error) || !(error as { definitive?: boolean }).definitive) throw error;
+    return { status: "failed", error: { message: error.message } };
+  }
 }
 
 export const api = {
@@ -184,7 +231,7 @@ export const api = {
   uploadAttachment: (id: string, input: { name: string; mime: string; base64: string }, signal: AbortSignal) => request<AttachmentRef>(`/api/workspaces/${encodeURIComponent(id)}/attachments`, { method: "POST", body: JSON.stringify(input), signal }),
   referenceSuggestions: (id: string, query: string, signal: AbortSignal) => request<{ files: FileListing["entries"]; sessions: SessionSummary[] }>(`/api/workspaces/${encodeURIComponent(id)}/references?q=${encodeURIComponent(query)}`, { signal }),
   resolveReferences: (id: string, message: string) => request<string>(`/api/workspaces/${encodeURIComponent(id)}/resolve-references`, { method: "POST", body: JSON.stringify({ message }) }),
-  bootstrap: () => request<Bootstrap>("/api/bootstrap"),
+  bootstrap: () => request<Bootstrap>("/api/bootstrap?progressive=1"),
   listPresets: () => request<AgentPresetSummary[]>("/api/presets"),
   refreshChatGptModels: () => request<ProviderSettings & { reload: ProviderReloadResult }>("/api/providers/chatgpt/refresh", {
     method: "POST", body: JSON.stringify({}),
@@ -197,7 +244,7 @@ export const api = {
     }),
   removeProvider: (id: string) => request<{ removed: boolean; reload: ProviderReloadResult }>(
     `/api/providers/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  reloadProviders: (sessionIds: string[]) => request<ProviderReloadResult>("/api/providers/reload", {
+  reloadProviders: (sessionIds: ProviderReloadSelector[]) => request<ProviderReloadResult>("/api/providers/reload", {
     method: "POST", body: JSON.stringify({ sessionIds }),
   }),
   discoverProviderModels: (input: { providerId?: string; baseUrl?: string; apiKey?: string }) =>
@@ -240,21 +287,17 @@ export const api = {
   retiredResends,
   retireIfCleared: (operation: PendingOperation) => reconcileResend(operation, true),
   operationStatus,
+  reconcileOperation,
   retryOperation: async (id: string, workspaceId?: string) => {
     const operation = pendingOperation(id, workspaceId);
     if (!operation) throw new Error(t("没有需要核对的操作"));
-    if (operation.params.resend || operation.method === "legacy") throw unknownOutcome(operation);
-    const status = await operationStatus(id, workspaceId);
-    if (status.status === "not_found") {
-      const current = pendingOperation(id, workspaceId);
-      if (current?.commandId !== operation.commandId) throw unknownOutcome(current || operation);
-      return submitOperation(operation);
-    }
+    const status = await reconcileOperation(operation, true);
     if (status.status === "completed") return status.result;
     if (status.status === "failed") throw new Error(status.error?.message || t("原操作失败"));
     throw unknownOutcome(operation);
   },
-  rpc: <T>(id: string, method: string, params: Record<string, unknown> = {}, workspaceId?: string): Promise<T> => {
+  rpc: <T>(id: string, method: string, params: Record<string, unknown> = {}, workspaceId?: string,
+    onJournaled?: (operation: PendingOperation) => void): Promise<T> => {
     if (!mutation(method)) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc${workspaceQuery(workspaceId)}`, {
       method: "POST", body: JSON.stringify({ method, params }),
     });
@@ -265,7 +308,7 @@ export const api = {
     if (pending) return request<T>(`/api/sessions/${encodeURIComponent(id)}/rpc${workspaceQuery(workspaceId)}`, {
       method: "POST", body: JSON.stringify(operation),
     });
-    return submitOperation<T>(operation);
+    return submitOperation<T>(operation, onJournaled);
   },
   addWorkspace: (path: string) => request<Workspace>("/api/workspaces", {
     method: "POST",

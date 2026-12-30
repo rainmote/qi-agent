@@ -63,6 +63,639 @@ async function measure(page) {
   });
 }
 
+// Simulate only the metadata/list boundary owned by the progressive Host. All
+// opens and mutations still use the common production browser fixture.
+async function progressiveFixture(page, controls, { workspaceId, sessions }, count = 4) {
+  const ids = Array.from({ length: count }, (_, i) => i ? i.toString(16).padStart(16, 'a') : workspaceId);
+  const workspaces = ids.map((id, i) => ({ id, path: '/mock/' + i, name: '项目' + i }));
+  controls.sessions = ids.map((id, index) => ({ ...sessions[0], workspaceId: id,
+    id: String.fromCharCode(65 + index), name: '会话' + String.fromCharCode(65 + index), label: '集成搜索' }));
+  controls.preferenceEvents = Object.fromEntries(controls.sessions.map(session => [session.id, []]));
+  const state = { ids, metadata: [], lists: [], opens: [], creates: 0, presets: 0, errors: new Set(), gates: new Map() };
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname === '/api/sessions' && request.method() === 'POST') state.creates++;
+    if (url.pathname.endsWith('/open')) state.opens.push(url.searchParams.get('workspace'));
+  });
+  const fail = route => route.fulfill({ status: 503, json: { ok: false, error: { message: 'fixture offline' } } });
+  await page.route(/\/api\/bootstrap(?:\?.*)?$/, async route => {
+    state.metadata.push([route.request().method(), new URL(route.request().url()).search]);
+    if (state.errors.has('metadata')) return fail(route);
+    return route.fulfill({ json: { ok: true, result: { workspaces, activeWorkspaceId: workspaceId,
+      catalogs: ids.map(workspaceId => ({ workspaceId, sessions: [] })) } } });
+  });
+  await page.route(/\/api\/sessions\?workspace=/, async route => {
+    const id = new URL(route.request().url()).searchParams.get('workspace');
+    state.lists.push(id);
+    if (state.gates.has(id)) await state.gates.get(id).promise;
+    if (state.errors.has(id)) return fail(route);
+    return route.fallback();
+  });
+  await page.route('**/api/presets', async route => {
+    state.presets++;
+    if (state.gates.has('presets')) await state.gates.get('presets').promise;
+    return state.errors.has('presets') ? fail(route) : route.fallback();
+  });
+  await page.route('**/api/sessions/*/open*', route => state.errors.has('open') ? fail(route) : route.fallback());
+  return state;
+}
+
+async function checkDraftMode(page, controls, { base, workspaceId, deferred, settle }) {
+  const draft = page.locator('.new-session-view textarea');
+  const trigger = page.locator('.preset-trigger:enabled');
+  const send = page.getByRole('button', { name: '发送消息', exact: true });
+  const preset = { id: 'standard', name: 'Standard', trust: 'system' };
+  const requests = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/sessions' && request.method() === 'POST') requests.push(request);
+  });
+  for (const order of ['draft-first', 'preset-first', 'together']) {
+    const gate = deferred();
+    const presets = page.waitForResponse(r => new URL(r.url()).pathname === '/api/presets');
+    await page.route('**/api/presets', async route => {
+      if (order === 'draft-first') await gate.promise;
+      await route.fulfill({ json: { ok: true, result: [preset] } });
+    }, { times: 1 });
+    await page.route('**/api/bootstrap*', async route => {
+      if (order === 'preset-first') await gate.promise;
+      await route.fallback();
+    }, { times: 1 });
+    const text = 'draft ' + order;
+    try {
+      await page.goto(`${base}/?order=${order}#workspace=${workspaceId}`, { waitUntil: 'domcontentloaded' });
+      if (order === 'draft-first') {
+        await draft.fill(text);
+        assert.ok(await send.isDisabled());
+      } else if (order === 'preset-first') { await (await presets).finished(); await settle(page); }
+    } finally { gate.resolve(); }
+    assert.deepEqual((await (await presets).json()).result, [preset]);
+    await trigger.waitFor();
+    if (order !== 'draft-first') await draft.fill(text);
+    await settle(page);
+    assert.equal(await trigger.getAttribute('data-preset-id'), 'standard', order);
+    assert.equal(await draft.inputValue(), text);
+    assert.ok(await send.isEnabled(), order);
+  }
+  assert.deepEqual(requests, []);
+  assert.deepEqual(controls.submissions, []);
+}
+
+async function checkProgressiveRouting(page, controls, module) {
+  const state = await progressiveFixture(page, controls, module);
+  const { base, deferred, settle } = module;
+  const [first, selected, late, failed] = state.ids;
+  const group = id => page.locator(`[data-workspace-id="${id}"]`);
+  const heading = name => page.locator('.session-header-title button').filter({ hasText: name });
+  const input = page.locator('.session-view textarea');
+  const url = `${base}/#workspace=${selected}&session=B`;
+  for (const id of [selected, late, 'presets']) state.gates.set(id, deferred());
+  state.errors.add(failed);
+  try {
+    await page.goto(url);
+    await settle(page);
+    assert.deepEqual(state.metadata, [['GET', '?progressive=1']], 'request metadata only');
+    await page.locator('.startup-skeleton').waitFor();
+    assert.equal(state.lists[0], selected, 'deep link must have first priority');
+    assert.equal(await page.locator('textarea:enabled, .draft-session-row').count(), 0);
+    assert.equal(page.url(), url);
+    state.gates.get(selected).resolve();
+    await heading('会话B').waitFor();
+    await input.fill('保留草稿');
+    assert.deepEqual(state.opens, [selected]);
+    assert.equal(state.presets, 1);
+    await page.locator('.workspace-heading [aria-label="搜索会话"]').click();
+    await page.locator('.session-search').fill('集成搜索');
+    await group(first).locator('.session-link').waitFor();
+    await group(late).locator('.catalog-skeleton').waitFor();
+    const retry = group(failed).getByRole('button', { name: '重试', exact: true });
+    await retry.waitFor();
+    assert.equal(await page.locator('.session-link').count(), 2);
+    state.errors.delete(failed);
+    await retry.click();
+    await group(failed).locator('.session-link').waitFor();
+    assert.equal(await input.inputValue(), '保留草稿');
+    assert.equal(state.lists.length, 5);
+    assert.equal(state.lists.filter(id => id === failed).length, 2);
+    await group(first).locator('.session-link').click();
+    await heading('会话A').waitFor();
+    await page.goBack();
+    await heading('会话B').waitFor();
+    await page.goForward();
+    await heading('会话A').waitFor();
+    await page.evaluate(id => { location.hash = `workspace=${id}&session=C`; }, late);
+    await page.locator('.startup-skeleton').waitFor();
+    await page.goBack();
+    await heading('会话A').waitFor();
+    state.gates.get(late).resolve();
+    await group(late).locator('.session-link').waitFor();
+    await settle(page);
+    assert.equal(await page.locator('.session-link').count(), 4);
+    assert.ok(await heading('会话A').isVisible());
+    assert.ok(!state.opens.includes(late), 'late list cannot navigate after Back');
+    await page.goForward();
+    await heading('会话C').waitFor();
+    assert.equal(state.opens.at(-1), late);
+    assert.equal(state.creates, 0);
+    assert.deepEqual(controls.submissions, []);
+  } finally { for (const gate of state.gates.values()) gate.resolve(); }
+}
+
+async function checkProgressiveRetry(page, controls, module) {
+  const state = await progressiveFixture(page, controls, module, 2);
+  const selected = state.ids[1];
+  for (const id of ['metadata', selected, 'open', 'presets']) state.errors.add(id);
+  const url = `${module.base}/#workspace=${selected}&session=B`;
+  const retry = step => page.locator(`main [data-retry="${step}"] button`);
+  await page.goto(url);
+  await module.settle(page);
+  assert.deepEqual(state.metadata, [['GET', '?progressive=1']]);
+  await retry('metadata').waitFor();
+  await page.waitForTimeout(5300); // outlive the transient operation error toast
+  assert.ok(await retry('metadata').isVisible());
+  state.errors.delete('metadata');
+  await retry('metadata').click();
+  await retry('catalog').waitFor();
+  assert.equal(page.url(), url);
+  assert.equal(await page.locator('textarea:enabled').count(), 0);
+  state.errors.delete(selected);
+  await retry('catalog').click();
+  await retry('open').waitFor();
+  state.errors.delete('open');
+  await retry('open').click();
+  await page.locator('.session-view textarea').fill('已有会话');
+  assert.ok(await page.getByRole('button', { name: '发送消息', exact: true }).isEnabled());
+  assert.ok(await retry('presets').isVisible());
+  await page.getByRole('button', { name: '打开导航' }).click();
+  await page.locator('.new-session').click();
+  const draft = page.locator('.new-session-view textarea');
+  await draft.fill('不要提前创建');
+  await draft.press('Enter');
+  assert.ok(await page.getByRole('button', { name: '发送消息', exact: true }).isDisabled());
+  state.errors.delete('presets');
+  await retry('presets').click();
+  await page.locator('.preset-trigger:enabled').waitFor();
+  assert.equal(await draft.inputValue(), '不要提前创建');
+  assert.ok(await page.getByRole('button', { name: '发送消息', exact: true }).isEnabled());
+  assert.equal(state.metadata.length, 2);
+  assert.equal(state.lists.filter(id => id === selected).length, 2);
+  assert.equal(state.lists.filter(id => id !== selected).length, 1);
+  assert.deepEqual(state.opens, [selected, selected]);
+  assert.equal(state.presets, 2);
+  assert.equal(state.creates, 0);
+  assert.deepEqual(controls.submissions, []);
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+}
+
+async function checkStartupTiming(page, controls, module, row) {
+  const state = await progressiveFixture(page, controls, module, 10);
+  const [slow, failed, selected] = state.ids;
+  const samples = Number(process.env.QI_AGENT_STARTUP_SAMPLES || 1);
+  assert(Number.isInteger(samples) && samples > 0);
+  const raw = [];
+  await page.addInitScript(() => document.addEventListener('input', event => {
+    if (event.isTrusted && event.target.matches('.session-view textarea:enabled')) window.firstInput = performance.now();
+  }, { capture: true, once: true }));
+  const run = async (degraded, index) => {
+    state.lists.length = 0;
+    state.errors.clear(); state.gates.clear();
+    if (degraded) {
+      state.errors.add(failed);
+      const delay = module.deferred();
+      state.gates.set(slow, delay);
+      const request = page.waitForRequest(req => new URL(req.url()).pathname === '/api/sessions' && new URL(req.url()).searchParams.get('workspace') === slow);
+      void request.then(() => setTimeout(delay.resolve, 3000), () => delay.resolve());
+    }
+    await page.goto(`${module.base}/?load=${index}-${Number(degraded)}#workspace=${selected}&session=C`, { waitUntil: 'domcontentloaded' });
+    const input = page.locator('.session-view textarea');
+    await module.settle(page);
+    assert.deepEqual(state.metadata.at(-1), ['GET', '?progressive=1']);
+    await input.fill('ready');
+    const ready = await page.evaluate(() => window.firstInput);
+    assert(Number.isFinite(ready));
+    assert.equal(await input.inputValue(), 'ready');
+    assert.equal(state.lists[0], selected);
+    const group = id => page.locator(`[data-workspace-id="${id}"]`);
+    if (degraded) {
+      assert.ok(ready < 3000 && !await group(slow).locator('.session-link').count());
+      await group(failed).getByRole('button', { name: '重试', exact: true }).waitFor();
+    }
+    await group(slow).locator('.session-link').waitFor();
+    await page.waitForFunction(n => document.querySelectorAll('.session-link').length === n, degraded ? 9 : 10);
+    assert.deepEqual([...state.lists].sort(), [...state.ids].sort());
+    assert.equal(await input.inputValue(), 'ready');
+    assert.equal(state.creates, 0);
+    assert.deepEqual(controls.submissions, []);
+    return ready;
+  };
+  for (let index = 0; index < samples; index++) {
+    const pair = {};
+    for (const degraded of index % 2 ? [true, false] : [false, true]) pair[degraded ? 'degraded' : 'control'] = await run(degraded, index);
+    raw.push({ ...pair, extra: pair.degraded - pair.control });
+  }
+  const percentiles = key => {
+    const sorted = raw.map(pair => pair[key]).sort((a, b) => a - b);
+    const at = p => sorted[Math.ceil(p * sorted.length) - 1];
+    return { p50: at(0.5), p95: at(0.95) };
+  };
+  row.inputMilliseconds = { raw, control: percentiles('control'), degraded: percentiles('degraded'), extra: percentiles('extra') };
+  if (samples >= 20) assert.ok(row.inputMilliseconds.extra.p95 < 200, 'paired p95 input overhead must stay below 200 ms');
+}
+
+const emitWorker = (page, event, data, seq) => page.evaluate(envelope => {
+  window.sources.findLast(source => !source.closed && source.url.includes('/events')).dispatchEvent(
+    new MessageEvent('worker', { data: JSON.stringify(envelope) }));
+}, { type: 'event', event, data, ...(seq && { durable: true, seq, event_id: `live-${seq}` }) });
+const readJournal = (page, workspace, id) => page.evaluate(key => JSON.parse(sessionStorage.getItem(key)),
+  `qi-agent.pending-operation:${workspace}:${id}`);
+async function attach(page, name) {
+  await page.getByLabel('选择附件').setInputFiles({ name, mimeType: 'text/plain', buffer: Buffer.from('file') });
+  await page.getByRole('button', { name: `移除 ${name}`, exact: true }).waitFor();
+}
+
+async function checkFirstRejection(page, controls, { base, workspaceId, open, gate, settle }) {
+  const input = page.locator('.session-view .composer textarea');
+  const button = name => page.getByRole('button', { name, exact: true });
+  const original = '  原始正文 @file:"note.md"  ';
+  let held;
+  await page.route('**/api/sessions/A/rpc*', async route => {
+    const request = route.request().postDataJSON();
+    if (request.method !== 'turn.submit') return route.fallback();
+    const pending = held;
+    controls.submissions.push(request);
+    pending.seen.resolve(); await pending.release.promise;
+    await route.fulfill({ status: 400, json: { ok: false, error: { message: 'first attempt rejected' } } });
+    pending.done.resolve();
+  });
+  await page.goto(base);
+  await input.fill(original); await attach(page, 'review.txt');
+  for (const reopen of [false, true]) {
+    held = gate('A');
+    try {
+      await input.press('Enter'); await held.seen.promise;
+      assert.deepEqual(await readJournal(page, workspaceId, 'A'), controls.submissions.at(-1));
+      await open(page, 'B');
+      assert.equal(await input.inputValue(), '');
+      assert.equal(await page.locator('.attachment-list').count(), 0);
+      if (reopen) {
+        await open(page, 'A'); await button('核对结果').waitFor();
+        await input.fill('新草稿');
+      }
+      held.release.resolve(); await held.done.promise;
+      await page.waitForFunction(key => !sessionStorage.getItem(key), `qi-agent.pending-operation:${workspaceId}:A`);
+      await settle(page);
+      assert.equal(await button('核对结果').count(), 0);
+      if (!reopen) {
+        assert.equal(await input.inputValue(), '');
+        assert.equal(await button('恢复到草稿').count(), 0);
+        assert.equal(await page.locator('.attachment-list').count(), 0);
+        await open(page, 'A'); await settle(page);
+      } else {
+        assert.equal(await input.inputValue(), '新草稿');
+        page.once('dialog', dialog => dialog.dismiss()); await button('恢复到草稿').click();
+        assert.equal(await input.inputValue(), '新草稿');
+        page.once('dialog', dialog => dialog.accept()); await button('恢复到草稿').click();
+      }
+      assert.equal(await input.inputValue(), original, 'first rejection belongs to A, including unexpanded source and spaces');
+      assert.ok(await button('移除 review.txt').isEnabled());
+      assert.ok(await button('发送消息').isEnabled());
+    } finally { held.release.resolve(); }
+  }
+  assert.deepEqual(controls.submissions.map(op => op.params.message[1].id), ['fixture-upload-1', 'fixture-upload-1']);
+  assert.notEqual(controls.submissions[0].commandId, controls.submissions[1].commandId);
+  assert.equal(controls.uploads.length, 1);
+}
+
+async function checkScopedDrafts(page, controls, { base, workspaceId, sessions, open, snapshot }) {
+  const other = 'bbbbbbbbbbbbbbbb';
+  controls.workspaces = [workspaceId, other].map((id, i) => ({ id, name: `项目${i}`, path: `/mock/${i}` }));
+  controls.sessions = [...sessions, { ...sessions[0], workspaceId: other, name: '同号会话' }];
+  await page.route('**/api/sessions/A/open*', route => {
+    const id = new URL(route.request().url()).searchParams.get('workspace');
+    const session = controls.sessions.find(entry => entry.workspaceId === id && entry.id === 'A');
+    return route.fulfill({ json: { ok: true, result: { session, snapshot: snapshot('A') } } });
+  });
+  const input = page.locator('.session-view .composer textarea');
+  const draft = async () => [await input.inputValue(), await page.locator('.attachment-list li span').allTextContents()];
+  await page.goto(base);
+  await input.fill('Only-for-A'); await attach(page, 'A.txt');
+  await open(page, 'B'); assert.deepEqual(await draft(), ['', []], 'ordinary A draft must not follow the user to B');
+  await input.fill('Only-for-B'); await attach(page, 'B.txt');
+  await open(page, 'A'); assert.deepEqual(await draft(), ['Only-for-A', ['A.txt']]);
+  await page.locator(`[data-workspace-id="${other}"] .session-link`).click();
+  await page.locator('.session-header-title button').filter({ hasText: '同号会话' }).waitFor();
+  assert.deepEqual(await draft(), ['', []]); await input.fill('other A');
+  await open(page, 'B'); assert.deepEqual(await draft(), ['Only-for-B', ['B.txt']]);
+  await open(page, 'A'); assert.deepEqual(await draft(), ['Only-for-A', ['A.txt']]);
+  assert.equal(controls.uploads.length, 2); assert.deepEqual(controls.submissions, []);
+}
+
+async function checkEmptyWorkspace(page, controls, { base, workspaceId, settle }) {
+  const opens = [];
+  let creates = 0;
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname.endsWith('/open')) opens.push([url.pathname, url.searchParams.get('workspace')]);
+    if (url.pathname === '/api/sessions' && request.method() === 'POST') creates++;
+  });
+  await page.goto(`${base}/#workspace=&session=B`);
+  await page.locator('.composer textarea').waitFor(); await settle(page);
+  assert.deepEqual(opens, [], 'empty workspace must not pick the default B');
+  assert.ok(await page.locator('.new-session-view').isVisible());
+  assert.equal(new URL(page.url()).hash, `#workspace=${workspaceId}`);
+  for (const hash of ['session=B', `workspace=${workspaceId}&session=B`]) {
+    await page.goto(`${base}/?route=${hash.length}#${hash}`);
+    await page.locator('.session-header-title button').filter({ hasText: '会话B' }).waitFor();
+  }
+  assert.deepEqual(opens, Array(2).fill(['/api/sessions/B/open', workspaceId]));
+  assert.equal(creates, 0); assert.deepEqual(controls.submissions, []);
+}
+
+async function checkContextIdle(page, _controls, { base, gate, settle }) {
+  const label = page.locator('.session-run-summary .context-trigger');
+  const order = [10, 47, 58, 63, 74];
+  const held = new Map([47, 58, 63, 74].map(value => [value, gate(value)]));
+  await page.route('**/api/sessions/*/rpc*', async route => {
+    if (route.request().postDataJSON().method !== 'context.status') return route.fallback();
+    const percent = order.shift(), wait = held.get(percent);
+    if (wait) { wait.seen.resolve(); await wait.release.promise; }
+    await route.fulfill({ json: { ok: true, result: { used_tokens: percent * 100, percent, context_window: 10000,
+      system_tokens: 200, tool_tokens: 300, message_tokens: percent * 100 - 500 } } });
+    wait?.done.resolve();
+  });
+  const finish = async value => {
+    held.get(value).release.resolve(); await held.get(value).done.promise; await settle(page);
+  };
+  try {
+    await page.goto(`${base}/#session=B`); await label.filter({ hasText: '10%' }).waitFor();
+    for (const [seq, message, idle] of [[3, 47, 58], [4, 63, 74]]) {
+      await emitWorker(page, 'message', { message: { role: 'assistant', content: `message ${seq}` } }, seq);
+      await held.get(message).seen.promise;
+      await emitWorker(page, 'agent/state', { phase: 'idle', revision: seq + 5 });
+      await held.get(idle).seen.promise;
+      if (seq === 3) { await finish(idle); await finish(message); }
+      else { await finish(message); await finish(idle); }
+      const shown = await label.innerText();
+      assert.match(shown, new RegExp(`${message}%`), `message expected ${message}% after idle, displayed ${shown}`);
+    }
+    assert.deepEqual(order, []);
+  } finally { for (const wait of held.values()) wait.release.resolve(); }
+}
+
+const approval = { id: 'gate', revision: 3, message: '等待审批', items: [{ value: 'allow', label: '允许' }] };
+const turnWrites = controls => controls.rpcRequests.filter(({ method }) =>
+  ['turn.submit', 'turn.steer', 'turn.follow-up', 'command.execute', 'interaction.resolve'].includes(method));
+
+async function checkDispatchGuard(page, controls, { base, gate, open, workspaceId, settle }) {
+  const input = page.locator('.session-view .composer textarea');
+  const idle = page.locator('.composer[aria-busy=false]');
+  let held;
+  await page.route('**/api/sessions/*/rpc*', async route => {
+    if (route.request().postDataJSON().method !== 'trust.status' || !held) return route.fallback();
+    const read = held;
+    read.seen.resolve(); await read.release.promise;
+    await route.fulfill({ json: { ok: true, result: { configured: false } } });
+  });
+  await page.goto(`${base}/#workspace=${workspaceId}&session=B`);
+  for (const change of ['approval', 'phase']) {
+    held = gate(change);
+    try {
+      await input.fill(change); await attach(page, `${change}.txt`);
+      await input.press('Enter'); await held.seen.promise;
+      if (change === 'approval') {
+        await emitWorker(page, 'interaction/request', approval);
+        await page.locator('.approval-panel').waitFor();
+      } else {
+        await emitWorker(page, 'agent/state', { phase: 'model', revision: 5, 'run-id': 'new' });
+        await page.locator('.composer.is-active').waitFor();
+      }
+      held.release.resolve(); await idle.waitFor(); await settle(page);
+      assert.deepEqual(turnWrites(controls), [], `${change} arrived while trust was pending`);
+      assert.equal(await input.inputValue(), change);
+      assert.ok(await page.getByRole('button', { name: `移除 ${change}.txt` }).isEnabled());
+      if (change === 'approval') await open(page, 'A');
+    } finally { held.release.resolve(); held = null; }
+  }
+  await emitWorker(page, 'agent/state', { phase: 'idle', revision: 6 });
+  await page.locator('.composer:not(.is-active)').waitFor();
+  controls.dropSubmit = true; controls.operationStatus = 'not_found';
+  await input.press('Enter'); await page.getByRole('button', { name: '核对结果' }).click();
+  const retry = page.getByRole('button', { name: '使用原编号重试' });
+  await retry.waitFor(); await idle.waitFor();
+  const recheck = gate('recheck');
+  await page.route('**/operations/**', async route => {
+    recheck.seen.resolve(); await recheck.release.promise; await route.fallback();
+  }, { times: 1 });
+  try {
+    await retry.click(); await recheck.seen.promise;
+    await emitWorker(page, 'interaction/request', approval); await page.locator('.approval-panel').waitFor();
+    recheck.release.resolve(); await idle.waitFor(); await settle(page);
+    assert.deepEqual(turnWrites(controls), [controls.submissions[0]]);
+    assert.deepEqual(await readJournal(page, workspaceId, 'A'), controls.submissions[0]);
+  } finally { recheck.release.resolve(); }
+}
+
+async function checkFirstSnapshot(page, controls, { base, sessions, workspaceId, snapshot, settle }) {
+  const worker = sessions[1];
+  let creates = 0;
+  await page.route('**/api/sessions', route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    creates++;
+    return route.fulfill({ json: { ok: true, result: { session: worker, snapshot: snapshot(worker.id, 0) } } });
+  });
+  await page.route('**/api/sessions/B/rpc*', route => route.request().postDataJSON().method === 'session.snapshot'
+    ? route.fulfill({ json: { ok: true, result: { ...snapshot(worker.id, 0), interactions: [approval], interactions_revision: 3 } } })
+    : route.fallback());
+  await page.goto(`${base}/#workspace=${workspaceId}`);
+  await page.locator('.new-session-view textarea').fill('首条消息'); await attach(page, 'first.txt');
+  await page.getByRole('button', { name: '发送消息', exact: true }).click();
+  await page.locator('.approval-panel').waitFor(); await page.locator('.composer[aria-busy=false]').waitFor(); await settle(page);
+  assert.equal(creates, 1); assert.deepEqual(turnWrites(controls), [], 'final worker snapshot requires approval');
+  assert.equal(await page.locator('.session-view textarea').first().inputValue(), '首条消息');
+  assert.ok(await page.getByRole('button', { name: '移除 first.txt' }).isEnabled());
+}
+
+async function checkAdmission(page, controls, { base, workspaceId, open, settle }) {
+  const input = page.locator('.session-view .composer textarea');
+  const button = name => page.getByRole('button', { name, exact: true });
+  const check = button('核对结果'), retry = button('使用原编号重试');
+  const bodies = [], queries = [];
+  let receipt, status;
+  await page.route('**/api/sessions/A/rpc*', route => {
+    const body = route.request().postDataJSON();
+    if (body.method !== 'turn.submit') return route.fallback();
+    bodies.push(body);
+    return route.fulfill({ json: { ok: true, result: receipt } });
+  });
+  await page.route('**/operations/**', route => {
+    const url = new URL(route.request().url());
+    queries.push([url.pathname, url.searchParams.get('workspace')]);
+    return route.fulfill({ json: { ok: true, result: status } });
+  });
+  const settled = async () => { await page.locator('.composer[aria-busy=false]').waitFor(); await settle(page); };
+  await page.goto(base);
+  for (const result of [undefined, null, {}]) {
+    receipt = result;
+    const index = bodies.length, before = queries.length;
+    await input.fill('核对 @file:"note.md"'); await attach(page, `file-${index}.txt`);
+    const response = page.waitForResponse(r => r.request().postDataJSON()?.method === 'turn.submit');
+    await input.press('Enter'); await response; await settled();
+    const first = bodies[index];
+    assert.deepEqual(await readJournal(page, workspaceId, 'A'), first, 'malformed success must retain original ID and attachments');
+    assert.match(first.params.message[0].text, /bounded file fixture/);
+    assert.equal(first.params.message[1].id, `fixture-upload-${controls.uploads.length}`);
+    assert.equal(await input.inputValue(), ''); assert.ok(await check.isVisible());
+    await open(page, 'B'); assert.equal(await check.count(), 0); await open(page, 'A');
+    await page.reload(); await check.waitFor();
+    status = { status: 'completed', result }; await check.click(); await settled();
+    assert.deepEqual(await readJournal(page, workspaceId, 'A'), first);
+    assert.equal(await retry.count(), 0);
+    status = { status: 'not_found' }; await check.click(); await retry.waitFor(); await settled();
+    assert.equal(bodies.length, index + 1);
+    receipt = { accepted: true, request_id: `worker-${index}` };
+    await retry.click(); await check.waitFor({ state: 'hidden' }); await settled();
+    assert.equal(await readJournal(page, workspaceId, 'A'), null);
+    assert.deepEqual(bodies.slice(index), [first, first]);
+    assert.deepEqual(queries.slice(before), Array(3).fill([`/api/sessions/A/operations/${first.commandId}`, workspaceId]));
+  }
+  assert.equal(controls.uploads.length, 3); assert.deepEqual(controls.submissions, []);
+}
+
+async function checkContextOrder(page, { base, gate, settle, open, workspaceId }) {
+  const trigger = page.locator('.session-run-summary .context-trigger');
+  const old = gate('old'), detached = gate('detached');
+  let reads = 0;
+  await page.route('**/api/sessions/*/rpc*', async route => {
+    if (route.request().postDataJSON().method !== 'context.status') return route.fallback();
+    const percent = ++reads * 10;
+    const held = percent === 20 ? old : percent === 40 ? detached : undefined;
+    if (held) { held.seen.resolve(); await held.release.promise; }
+    await route.fulfill({ json: { ok: true, result: { used_tokens: percent * 100, percent, context_window: 10000,
+      system_tokens: 200, tool_tokens: 300, message_tokens: percent * 100 - 500 } } });
+    held?.done.resolve();
+  });
+  const emit = seq => page.evaluate(seq => window.sources.findLast(source => !source.closed).dispatchEvent(new MessageEvent('worker', {
+    data: JSON.stringify({ type: 'event', event: 'context/snapshot', durable: true, event_id: `context-${seq}`, seq, data: {} }),
+  })), seq);
+  try {
+    await page.goto(base);
+    await trigger.filter({ hasText: '10%' }).waitFor();
+    await emit(1); await old.seen.promise;
+    await emit(2); await trigger.filter({ hasText: '30%' }).waitFor();
+    old.release.resolve(); await old.done.promise; await settle(page);
+    assert.match(await trigger.innerText(), /30%/, 'older status must not replace a newer context read');
+    await emit(3); await detached.seen.promise;
+    await open(page, 'B'); await trigger.filter({ hasText: '50%' }).waitFor();
+    await open(page, 'A'); await trigger.filter({ hasText: '60%' }).waitFor();
+    detached.release.resolve(); await detached.done.promise; await settle(page);
+    assert.match(await trigger.innerText(), /60%/);
+    const streams = await page.evaluate(() => window.sources.filter(source => !source.closed).map(source => source.url));
+    assert.equal(streams.length, 1);
+    const stream = new URL(streams[0], base);
+    assert.equal(stream.pathname, '/api/sessions/A/events');
+    assert.equal(stream.searchParams.get('workspace'), workspaceId);
+    assert.equal(stream.searchParams.get('after'), 'fixture:0');
+  } finally { old.release.resolve(); detached.release.resolve(); }
+}
+
+async function checkRetryRecovery(page, controls, { base, workspaceId, open, settle, gate }) {
+  const input = page.locator('.session-view .composer textarea');
+  const button = name => page.getByRole('button', { name, exact: true });
+  const check = button('核对结果'), retry = button('使用原编号重试');
+  const original = '请核对附件里的内容';
+  controls.dropSubmit = true;
+  controls.operationStatus = 'not_found';
+  await page.goto(base);
+  await input.fill(original);
+  await page.getByLabel('选择附件').setInputFiles({ name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('file') });
+  await button('移除 draft.txt').waitFor();
+  await button('发送消息').click();
+  await check.waitFor();
+  await page.reload();
+  await check.click();
+  await retry.waitFor();
+  assert.equal(controls.submissions.length, 1);
+  assert.equal(controls.submissions[0].workspaceId, workspaceId);
+  controls.rejectSubmit = true;
+  await retry.click();
+  await page.getByText('Fixture rejected before acceptance', { exact: true }).waitFor();
+  await settle(page);
+  assert.deepEqual(controls.submissions[1], controls.submissions[0]);
+  assert.equal(controls.submissions[1].params.message[1].id, 'fixture-upload-1');
+  assert.equal(controls.uploads.length, 1);
+  assert.equal(await check.count(), 0, 'definitive rejection must release the composer lock');
+  assert.equal(await input.inputValue(), original);
+  assert.ok(await button('移除 draft.txt').isEnabled());
+  assert.ok(await button('发送消息').isEnabled());
+  await open(page, 'B');
+  assert.equal(await input.inputValue(), '');
+  assert.equal(await page.locator('.attachment-list').count(), 0);
+  controls.dropSubmit = true;
+  await input.fill('再次丢失');
+  await button('发送消息').click();
+  await check.click();
+  controls.dropSubmit = true;
+  await retry.click();
+  await page.locator('.composer[aria-busy=false]').waitFor();
+  await settle(page);
+  assert.equal(await retry.count(), 0);
+  assert.ok(await check.isVisible());
+  assert.deepEqual(controls.submissions[3], controls.submissions[2]);
+  controls.operationStatus = 'pending';
+  await check.click();
+  await page.getByText('仍在等待执行结果，请稍后再次核对', { exact: true }).waitFor();
+  assert.equal(await input.inputValue(), '');
+  controls.operationStatus = 'failed';
+  await check.click();
+  await check.waitFor({ state: 'hidden' });
+  assert.equal(await input.inputValue(), '再次丢失');
+  assert.equal(controls.submissions.length, 4);
+
+  controls.dropSubmit = true;
+  controls.operationStatus = 'not_found';
+  await input.fill('只归还给会话B');
+  await page.getByLabel('选择附件').setInputFiles({ name: 'late.txt', mimeType: 'text/plain', buffer: Buffer.from('late') });
+  await button('移除 late.txt').waitFor();
+  const unobstructed = await button('发送消息').evaluate(button => {
+    const rect = button.getBoundingClientRect();
+    return button.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+  });
+  await input.press('Enter'); await check.click();
+  const held = gate('rejected');
+  await page.route('**/api/sessions/B/rpc*', async route => {
+    const command = route.request().postDataJSON();
+    if (command.method !== 'turn.submit') return route.fallback();
+    controls.submissions.push(command);
+    held.seen.resolve(); await held.release.promise;
+    await route.fulfill({ status: 400, json: { ok: false, error: { message: 'late rejection' } } });
+    held.done.resolve();
+  });
+  try {
+    await retry.click(); await held.seen.promise;
+    await open(page, 'A');
+    held.release.resolve(); await held.done.promise; await settle(page);
+    assert.equal(await input.inputValue(), original, 'A keeps its earlier draft while B is being retried');
+    assert.ok(await button('移除 draft.txt').isEnabled());
+    assert.equal(await button('移除 late.txt').count(), 0);
+    await open(page, 'B'); await settle(page);
+    assert.deepEqual({ text: await input.inputValue(), unobstructed }, { text: '只归还给会话B', unobstructed: true },
+      'restore in the originating session and leave the send button clickable');
+    assert.ok(await button('移除 late.txt').isEnabled());
+    assert.equal(await check.count(), 0);
+    assert.deepEqual(controls.submissions[5], controls.submissions[4]);
+    assert.equal(controls.uploads.length, 2);
+  } finally { held.release.resolve(); }
+
+  await open(page, 'A');
+  controls.dropSubmit = true; controls.operationStatus = 'failed';
+  await input.fill('前一条'); await button('发送消息').click(); await check.waitFor();
+  await input.fill('新草稿'); await check.click(); await check.waitFor({ state: 'hidden' });
+  assert.equal(await input.inputValue(), '新草稿');
+  page.once('dialog', dialog => dialog.accept());
+  await button('恢复到草稿').click();
+  assert.equal(await input.inputValue(), '前一条');
+  assert.equal(controls.submissions.length, 7);
+}
+
 async function checkSidebarProjects(page, controls, { base, workspaceId, sessions }, width) {
   const otherId = 'abcdef1234567890', emptyId = 'aaaabbbbccccdddd';
   controls.workspaces = [
@@ -168,6 +801,79 @@ async function checkDuplicateId(page, controls, { base, workspaceId, sessions, s
   assert.equal(new URL(stream, base).searchParams.get('workspace'), workspaceId, 'SSE must bind the selected workspace');
   assert.equal(new URL(page.url()).hash, `#workspace=${workspaceId}&session=A`);
   assert.equal(await second.locator('.active').count(), 0);
+}
+
+async function checkProviderReload(page, controls, { base, workspaceId, sessions, snapshot, settle }) {
+  const a = { workspaceId, sessionId: 'A' }, b = { workspaceId: 'bbbbbbbbbbbbbbbb', sessionId: 'A' };
+  controls.workspaces = [a, b].map(({ workspaceId: id }, index) => ({ id, name: '项目' + index, path: '/mock/' + index }));
+  controls.sessions = controls.workspaces.map(({ id, name }) => ({ ...sessions[0], workspaceId: id, name: name + '会话' }));
+  const opens = [], posts = [], scope = 'open-web-sessions';
+  const issue = (target, message) => ({ ...target, sessionName: '同名会话', message });
+  const done = (target, message) => ({ scope, applied: ['A'], appliedTargets: [target], failures: [], warnings: [issue(target, message)] });
+  let saves = 0, creates = 0;
+  page.on('request', request => {
+    if (new URL(request.url()).pathname === '/api/sessions' && request.method() === 'POST') creates++;
+  });
+  await page.route('**/api/sessions/A/open*', route => {
+    const id = new URL(route.request().url()).searchParams.get('workspace');
+    opens.push(id);
+    const session = controls.sessions.find(row => row.workspaceId === id);
+    return route.fulfill({ json: { ok: true, result: { session, snapshot: snapshot('A') } } });
+  });
+  await page.route('**/api/providers', route => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    const reload = ++saves === 1 ? { ...done(a, '甲警告'), failures: [issue(b, '乙首次失败')] }
+      : { scope, applied: [], failures: [issue({ sessionId: 'A' }, '旧版同号'),
+        issue({ sessionId: 'unknown', code: 'ambiguous_session' }, '来源不明'), issue(b, '乙单独重试')] };
+    return route.fulfill({ json: { ok: true, result: { reload } } });
+  });
+  await page.route('**/api/providers/reload', route => {
+    posts.push([route.request().method(), route.request().postDataJSON()]);
+    const result = posts.length === 1 ? { scope, applied: [], appliedTargets: [], failures: [issue(b, '乙仍未生效')] }
+      : done(b, '乙警告');
+    return route.fulfill({ json: { ok: true, result } });
+  });
+  const button = name => page.getByRole('button', { name, exact: true });
+  const panel = async () => {
+    await button('设置').click();
+    await page.getByRole('menuitem', { name: '设置', exact: true }).click();
+    await button('模型').click();
+    await button('编辑 Mock Provider (mock-provider)').waitFor();
+  };
+  const save = async () => { await button('编辑 Mock Provider (mock-provider)').click(); await button('保存').click(); };
+  const notice = page.locator('.provider-reload-notice');
+  const retry = async count => {
+    const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/providers/reload');
+    await button('重试未生效会话').click();
+    await response;
+    assert.deepEqual(posts, Array(count).fill(['POST', { sessionIds: [b] }]), 'only the original failed workspace can be retried');
+  };
+  await page.goto(`${base}/#workspace=${b.workspaceId}&session=A`);
+  await page.locator('.session-header-title button').filter({ hasText: '项目1会话' }).waitFor();
+  await panel(); await save();
+  await notice.filter({ hasText: '乙首次失败' }).waitFor();
+  await retry(1);
+  await notice.filter({ hasText: '乙仍未生效' }).waitFor();
+  await button('关闭设置').click();
+  await page.locator(`[data-workspace-id="${workspaceId}"] .session-link`).click();
+  await page.locator('.session-header-title button').filter({ hasText: '项目0会话' }).waitFor();
+  await panel();
+  assert.match(await notice.innerText(), /乙仍未生效/);
+  await retry(2);
+  await notice.getByText('配置已保存，已更新 2 个 Web 会话。', { exact: true }).waitFor();
+  assert.match(await notice.innerText(), /甲警告/);
+  assert.match(await notice.innerText(), /乙警告/);
+  assert.equal(saves, 1);
+  await save(); await notice.filter({ hasText: '乙单独重试' }).waitFor();
+  await retry(3);
+  await notice.filter({ hasText: '乙警告' }).waitFor();
+  await settle(page);
+  assert.match(await notice.innerText(), /旧版同号/);
+  assert.match(await notice.innerText(), /来源不明/);
+  assert.doesNotMatch(await notice.innerText(), /乙单独重试/);
+  assert.equal(await notice.locator('button:enabled').count(), 0);
+  assert.deepEqual(opens, [b.workspaceId, workspaceId]);
+  assert.deepEqual([saves, posts.length, creates, controls.submissions.length], [2, 3, 0, 0]);
 }
 
 async function checkRememberedModel(page, controls, { base, sessions, snapshot, fixture, deferred, settle }) {
@@ -302,6 +1008,16 @@ try {
   browser = module.browser;
   report.browserVersion = browser.version();
   const { fixture, snapshot, base, errors } = module;
+  const checks = new Map([
+    ['composer-first-rejection', checkFirstRejection], ['composer-scoped-drafts', checkScopedDrafts],
+    ['composer-dispatch-guard', checkDispatchGuard], ['composer-first-snapshot', checkFirstSnapshot],
+    ['composer-unknown-admission', checkAdmission], ['runtime-context-idle', checkContextIdle],
+    ['progressive-empty-workspace', checkEmptyWorkspace], ['provider-reload-workspaces', checkProviderReload],
+    ['runtime-context-order', (page, _, module) => checkContextOrder(page, module)],
+    ['progressive-draft-mode', checkDraftMode], ['progressive-routing', checkProgressiveRouting],
+    ['progressive-retry-mobile', checkProgressiveRetry], ['progressive-ten-projects', checkStartupTiming],
+    ['composer-retry-recovery', checkRetryRecovery], ['remember-provider-model', checkRememberedModel],
+  ]);
   for (const row of report.cases) {
     if (interrupted) break;
     row.status = 'RUNNING';
@@ -324,8 +1040,9 @@ try {
         localStorage.setItem('qi-agent.transcript-view', 'compact');
         localStorage.setItem('qi-agent.theme', theme || 'dark');
       }, row.theme);
-      if (row.id === 'remember-provider-model' || row.id.startsWith('sidebar-projects-')) {
-        if (row.id === 'remember-provider-model') await checkRememberedModel(page, controls, module);
+      const checkScenario = checks.get(row.id);
+      if (checkScenario || row.id.startsWith('sidebar-projects-')) {
+        if (checkScenario) await checkScenario(page, controls, module, row);
         else {
           await checkSidebarProjects(page, controls, module, row.width);
           if (row.width === 1440) await checkDuplicateId(page, controls, module);
@@ -515,8 +1232,8 @@ try {
   }
   report.errors.push(...errors);
   assert(!interrupted, 'Run interrupted');
-  assert.equal(report.cases.length, 19);
-  assert(report.cases.every(row => row.status === 'PASS'), 'All 19 scenarios must pass');
+  assert.equal(report.cases.length, 33);
+  assert(report.cases.every(row => row.status === 'PASS'), 'All 33 scenarios must pass');
   assert.deepEqual(report.errors, []);
   report.status = 'PASS';
 } catch (error) { report.status = 'FAIL'; report.error = String(error.stack || error); }

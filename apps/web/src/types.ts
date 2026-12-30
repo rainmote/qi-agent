@@ -221,9 +221,19 @@ export interface SubagentStatus {
   jobs: Array<{ id: string; label: string; provider: string; status: string; result?: unknown; continuable?: boolean; "run-id"?: string; "message-id"?: string }>;
 }
 
+export interface ProviderReloadTarget { workspaceId: string; sessionId: string }
+export type ProviderReloadSelector = string | ProviderReloadTarget;
+export interface ProviderReloadIssue {
+  workspaceId?: string;
+  sessionId: string;
+  sessionName: string;
+  message: string;
+  code?: "ambiguous_session" | "session_not_open";
+}
 export interface ProviderReloadResult {
   scope: "open-web-sessions";
   applied: string[];
-  failures: Array<{ sessionId: string; sessionName: string; message: string }>;
-  warnings?: Array<{ sessionId: string; sessionName: string; message: string }>;
+  appliedTargets?: ProviderReloadTarget[];
+  failures: ProviderReloadIssue[];
+  warnings?: ProviderReloadIssue[];
 }
