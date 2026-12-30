@@ -210,6 +210,39 @@ for (const change of ["overwrite", "append", "watch error", "watch close", "watc
   });
 }
 
+test("ordinary appends during fresh verification only revisit changed files, then a fork collision is refused", async () => {
+  const f = await fixture(), sibling = join(f.directory, "sibling.jsonl"), target = join(f.directory, "0.jsonl");
+  try {
+    await writeFile(target, start("target"));
+    await writeFile(sibling, start("second"));
+    for (let i = 1; i < 30; i++) await writeFile(join(f.directory, `${i}.jsonl`), start(`other-${i}`));
+    const { worker } = await f.open();
+    const catalog = f.manager.catalog, describe = catalog.describe.bind(catalog);
+    let appends = 0, duplicate = false;
+    const append = () => appendFile(sibling, JSON.stringify(duplicate
+      ? { type: "session/fork", data: { session_id: "target" } }
+      : { type: "message", data: { message: { role: "assistant", content: `progress ${++appends}` } } }) + "\n");
+    await append();
+    const before = catalog.statistics;
+    await f.open();
+    assert.equal(catalog.statistics.directoryReads, before.directoryReads);
+    const reads = catalog.statistics.directoryReads;
+    catalog.describe = async (path, id) => {
+      const row = await describe(path, id);
+      // Each complete pass has one unrelated append after a read. A retry
+      // of the whole directory will never find a quiet global generation.
+      if (path === target) await append();
+      return row;
+    };
+    assert.equal(await f.manager.worker("target", f.workspace.id, false, worker), worker);
+    assert.equal(catalog.statistics.directoryReads - reads, 2);
+    assert.equal(appends, 2);
+    duplicate = true;
+    await assert.rejects(f.manager.worker("target", f.workspace.id, false, worker), /ambiguous/i);
+    assert.equal(f.workers.length, 1);
+  } finally { await f.cleanup(); }
+});
+
 test("a sibling that changes during target lookup invalidates the in-flight result", async () => {
   const f = await fixture(), target = join(f.directory, "target.jsonl"), sibling = join(f.directory, "sibling.jsonl");
   try {
