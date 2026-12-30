@@ -5,19 +5,19 @@ import { InterruptionCard } from "./InterruptionCard";
 import { InstructionChanges } from "./InstructionChanges";
 import { uiText as t } from "./i18n";
 import { useWebPreferences } from "./web-preferences";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type RefObject, type ReactNode } from "react";
 import { Icon } from "./icons";
 import { MarkdownContent } from "./MarkdownContent";
 import { ToolResultImages } from "./ToolResultImages";
 import { PluginSlots, type PluginSlot } from "./PluginSlots";
 import type { Projection } from "./projection";
 import { toolResultKey, type ToolBatch, type QueuedState } from "./timeline-model";
-import { captureAnchor, restoreAnchor, timelineLayout, visibleRange, type RowMeasurement, type ScrollAnchor } from "./virtual-timeline";
+import { joinedLayout, timelineLayout, type RowMeasurement, type ScrollAnchor } from "./virtual-timeline";
 import type { DurableEvent } from "./types";
 import { outcomeText, runOutcome } from "./run-outcome";
 import { messageText } from "./message-content";
 import { continuableRun } from "./run-continuation";
-import { displayTranscript, type CollapseTiming, type TranscriptView, type TranscriptRow, type StepControl, type FoldedReplies } from "./transcript-display";
+import { displayTranscript, liveReasoningRow, type CollapseTiming, type TranscriptView, type TranscriptRow, type StepControl, type FoldedReplies } from "./transcript-display";
 
 import { toolUnknown, toolFailed, toolFailureSummary } from "./tool-status";
 import { processCategory, processSummary, toolSummary } from "./process-summary";
@@ -90,10 +90,11 @@ export function toolBatchLabel(batch: ToolBatch): string {
   return `${categories.join(" · ")}${counts.size > 3 ? t(" · 等 {0} 项", batch.calls.length) : ""}`;
 }
 
-function ProcessGroup({ row, results, activeCalls, mode, reasoning, onToggle, children }: {
+function ProcessGroup({ row, results, activeCalls, mode, frame, onToggle, children }: {
   row: StepControl; results: ReadonlyMap<string, DurableEvent>; activeCalls: ReadonlySet<string>;
-  mode: TranscriptView; reasoning: string; onToggle: () => void; children: ReactNode;
+  mode: TranscriptView; frame?: StreamFrame; onToggle: () => void; children: ReactNode;
 }) {
+  const reasoning = useFrameText(frame, "reasoning");
   const { failed, missing } = toolBatchStatus(row.batch, results, false);
   const runningCalls = row.batch.calls.filter(call => activeCalls.has(call.id) && !results.has(toolResultKey(call)));
   const current = runningCalls.reduce<DurableEvent | undefined>((latest, call) =>
@@ -260,16 +261,17 @@ function QueuedMessage({ event, state, onRestore, disabled, children }: { childr
   </article>;
 }
 
-function Message({ event, reasoningOpen, onReasoningToggle, hideReasoning = false, compact = false, showActions = true }: {
-  event: DurableEvent; reasoningOpen: boolean; onReasoningToggle: (open: boolean) => void;
+function Message({ event, frame, reasoningOpen, onReasoningToggle, hideReasoning = false, compact = false, showActions = true }: {
+  event: DurableEvent; frame?: StreamFrame; reasoningOpen: boolean; onReasoningToggle: (open: boolean) => void;
   hideReasoning?: boolean; compact?: boolean; showActions?: boolean;
 }) {
+  const liveReasoning = useFrameText(frame, "reasoning");
   const message = event.data.message as Record<string, unknown> | undefined;
   if (!message || message.role === "tool") return null;
   const role = String(message.role || "assistant");
   const content = messageText(message.content);
   const hasAttachments = Array.isArray(message.content) && message.content.some((item) => item?.type === "attachment");
-  const reasoning = text(message.reasoning_content || message.reasoning);
+  const reasoning = liveReasoning || text(message.reasoning_content || message.reasoning);
   const calls = Array.isArray(message.tool_calls) ? message.tool_calls.length : 0;
   if (!content && !calls && !hasAttachments && !reasoning) return null;
   return <article className={`message message-${role}${!content && reasoning ? " message-process" : ""}`}>
@@ -306,7 +308,16 @@ function estimateRow(row: DisplayRow, width: number): number {
   return Math.min(2_000, (row.kind === "queued" ? 90 : 62) + lines * 23);
 }
 
-export function Timeline({ location, onBranch, branchDisabled, onHistory, projection, scrollRef, pluginSlots = [], view = "standard", collapseTiming = "completion", foldedReplies = "all", onRestore, restoreDisabled, onResend, resendDisabled, onReview, onContinue, continueDisabled = false }: {
+function topLevel(rows: TranscriptRow[]) {
+  const nested = new Set(rows.flatMap(row => row.kind === "step-control" && row.open ? row.content.map(item => item.id) : []));
+  return rows.filter(row => !nested.has(row.id));
+}
+
+function rowLayout(rows: DisplayRow[], measurements: ReadonlyMap<string, RowMeasurement>, width: number) {
+  return timelineLayout(rows.map(row => ({ id: row.id, estimate: estimateRow(row, width) })), measurements, width);
+}
+
+type TimelineProps = {
   onHistory?: () => Promise<void>;
   onBranch?: (event: DurableEvent) => void; branchDisabled?: boolean;
   location?: { row: string };
@@ -315,11 +326,112 @@ export function Timeline({ location, onBranch, branchDisabled, onHistory, projec
   onRestore?: (event: DurableEvent) => void; restoreDisabled?: boolean;
   onResend?: (event: DurableEvent) => void; resendDisabled?: boolean; onReview?: () => void;
   onContinue?: (runId: string) => void; continueDisabled?: boolean;
-}) {
+};
+
+// App creates new closures on every notification. Forward actions to the latest
+// committed props without making the virtual list depend on their identities.
+function useAction<A extends unknown[], R>(action?: (...args: A) => R) {
+  const latest = useRef(action);
+  useLayoutEffect(() => { latest.current = action; }, [action]);
+  const invoke = useCallback((...args: A) => latest.current!(...args), []);
+  return action && invoke;
+}
+
+function partialText({ state }: Projection) {
+  return {
+    assistant: String(state["partial-assistant"] || state.partialAssistant || ""),
+    reasoning: String(state["partial-reasoning"] || state.partialReasoning || ""),
+  };
+}
+
+function sameStream(previous: Projection, next: Projection) {
+  const run = next.state["run-id"] ?? next.timeline.activeRunId;
+  if (!run || run !== (previous.state["run-id"] ?? previous.timeline.activeRunId)
+    || next.state.phase !== "model" || previous.state.phase !== "model"
+    || next.sessionId !== previous.sessionId || next.timeline !== previous.timeline || next.events !== previous.events
+    || next.interactions !== previous.interactions || next.lastRunError !== previous.lastRunError
+    || next.state["last-error"] !== previous.state["last-error"] || next.state.attempt !== previous.state.attempt
+    || (next.stateRevision !== null && previous.stateRevision !== null && next.stateRevision <= previous.stateRevision)) return false;
+  const { assistant, reasoning } = partialText(next);
+  const prior = partialText(previous);
+  return Boolean(assistant || reasoning) && Boolean(assistant) === Boolean(prior.assistant)
+    && Boolean(reasoning) === Boolean(prior.reasoning);
+}
+
+// The projection has already checked revisions. Keep one complete snapshot
+// per frame, with subscribers only on mounted live text and its group title.
+function streamFrame(projection: Projection) {
+  let current = partialText(projection);
+  let latest = current;
+  let request: number | undefined;
+  const listeners = new Set<() => void>();
+  return {
+    projection,
+    assistant: () => current.assistant,
+    reasoning: () => current.reasoning,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    publish(next: Projection) {
+      latest = partialText(next);
+      if (request !== undefined) return;
+      if (!listeners.size) { current = latest; return; }
+      request = requestAnimationFrame(() => {
+        request = undefined;
+        current = latest;
+        listeners.forEach(notify => notify());
+      });
+    },
+    cancel() {
+      if (request !== undefined) cancelAnimationFrame(request);
+      request = undefined;
+    },
+  };
+}
+type StreamFrame = ReturnType<typeof streamFrame>;
+const noSubscription = () => () => {};
+const noText = () => "";
+function useFrameText(frame: StreamFrame | undefined, field: "assistant" | "reasoning") {
+  const read = frame?.[field] ?? noText;
+  return useSyncExternalStore(frame?.subscribe ?? noSubscription, read, read);
+}
+
+function LiveAnswer({ frame }: { frame: StreamFrame }) {
+  const text = useFrameText(frame, "assistant");
+  return <article className="message message-assistant is-streaming">
+    <div className="message-body"><MarkdownContent content={text} /></div>
+  </article>;
+}
+
+export function Timeline(props: TimelineProps) {
+  const [frame, setFrame] = useState(() => streamFrame(props.projection));
+  // Any change to durable facts, run, phase, interactions or row structure
+  // replaces the store during render. A pending frame cannot cross that boundary.
+  if (frame.projection !== props.projection && !sameStream(frame.projection, props.projection)) {
+    setFrame(streamFrame(props.projection));
+  }
+  useLayoutEffect(() => () => frame.cancel(), [frame]);
+  useLayoutEffect(() => {
+    if (frame.projection !== props.projection) frame.publish(props.projection);
+  }, [frame, props.projection]);
+  return <TimelineList {...props} frame={frame} projection={frame.projection} onHistory={useAction(props.onHistory)}
+    onBranch={useAction(props.onBranch)} onContinue={useAction(props.onContinue)} onReview={useAction(props.onReview)}
+    onRestore={useAction(props.onRestore)} onResend={useAction(props.onResend)} />;
+}
+
+const noActiveCalls = new Set<string>();
+
+const TimelineList = memo(function TimelineList({
+  frame, location, onBranch, branchDisabled, onHistory, projection, scrollRef, pluginSlots = [],
+  view = "standard", collapseTiming = "completion", foldedReplies = "all", onRestore, restoreDisabled,
+  onResend, resendDisabled, onReview, onContinue, continueDisabled = false,
+}: TimelineProps & { frame: StreamFrame }) {
   const inner = useRef<HTMLDivElement>(null);
   const rowContainer = useRef<HTMLDivElement>(null);
   const nodes = useRef(new Map<string, HTMLDivElement>());
   const [measurements, setMeasurements] = useState<ReadonlyMap<string, RowMeasurement>>(new Map());
+  const [tailMeasurements, setTailMeasurements] = useState<ReadonlyMap<string, RowMeasurement>>(new Map());
   const [viewport, setViewport] = useState({ top: Number.MAX_SAFE_INTEGER, height: 800, width: 760 });
   const [following, setFollowing] = useState(true);
   const follow = useRef(true);
@@ -337,15 +449,23 @@ export function Timeline({ location, onBranch, branchDisabled, onHistory, projec
     next.set(id, open);
     return next;
   }), []);
-  const partialAssistant = String(projection.state["partial-assistant"] || projection.state.partialAssistant || "");
-  const partialReasoning = String(projection.state["partial-reasoning"] || projection.state.partialReasoning || "");
-  const streaming = projection.state.phase === "model" && Boolean(partialAssistant || partialReasoning);
-  const presentationModel = useMemo(() => streaming ? { ...projection.timeline, rows: [...projection.timeline.rows, {
-    id: "__live-stream__", kind: "message" as const, event: { id: "__live-stream__", seq: 0, type: "message", at: "",
-      data: { message: { role: "assistant", content: partialAssistant, reasoning_content: partialReasoning } } },
-  }] } : projection.timeline, [projection.timeline, streaming, partialAssistant, partialReasoning]);
-  const transcript = useMemo(() => displayTranscript(presentationModel, view, choices, focusedRow, collapseTiming, foldedReplies, focusedUngroupedRow),
-    [presentationModel, view, choices, focusedRow, collapseTiming, foldedReplies, focusedUngroupedRow, locale]);
+  const transcript = useMemo(() => displayTranscript(projection.timeline, view, choices, focusedRow, collapseTiming, foldedReplies, focusedUngroupedRow),
+    [projection.timeline, view, choices, focusedRow, collapseTiming, foldedReplies, focusedUngroupedRow, locale]);
+  const run = projection.state["run-id"] ?? projection.timeline.activeRunId;
+  const streaming = projection.state.phase === "model"
+    && !(run && (projection.clearedRunIds.has(run) || transcript.settledRuns.has(run)));
+  const { assistant, reasoning } = partialText(projection);
+  const history = useMemo<DisplayRow[]>(() => topLevel(transcript.rows.slice(0, transcript.tailStart)), [transcript]);
+  const hasAnswer = streaming && Boolean(assistant), hasReasoning = streaming && Boolean(reasoning);
+  const hasError = Boolean(projection.lastRunError);
+  const tail = useMemo(() => {
+    const process = hasAnswer || hasReasoning ? transcript.liveTail(hasReasoning, hasAnswer)
+      : transcript.rows.slice(transcript.tailStart);
+    const rows: DisplayRow[] = topLevel(process);
+    if (hasAnswer) rows.push({ id: "__live-stream__", kind: "stream" });
+    if (hasError) rows.push({ id: "__run-error__", kind: "run-error" });
+    return rows;
+  }, [transcript, hasAnswer, hasReasoning, hasError]);
   const located = useRef<typeof location>(undefined);
   useLayoutEffect(() => {
     if (!location?.row || located.current === location) return;
@@ -354,8 +474,8 @@ export function Timeline({ location, onBranch, branchDisabled, onHistory, projec
         setExpandedRow(row.id, true);
     }
   }, [location, transcript.rows, setExpandedRow]);
-  const activeCalls = new Set(projection.state.phase !== "idle" || projection.interactions.length > 0
-    ? projection.timeline.rows.flatMap(row => row.kind === "tools" && transcript.activeRows.has(row.id) ? row.batch.calls.map(call => call.id) : []) : []);
+  const active = projection.state.phase !== "idle" || projection.interactions.length > 0;
+  const activeCalls = active ? transcript.activeCalls : noActiveCalls;
   const rememberFocusedProcess = () => {
     const retained = transcript.rows.filter(row => (row.kind === "turn-control" || row.kind === "step-control") && row.open
       && focusedRow !== null && row.members.includes(focusedRow));
@@ -367,18 +487,13 @@ export function Timeline({ location, onBranch, branchDisabled, onHistory, projec
       return next;
     });
   };
-  const rows = useMemo<DisplayRow[]>(() => {
-    const nested = new Set(transcript.rows.flatMap(row => row.kind === "step-control" && row.open ? row.content.map(item => item.id) : []));
-    return [...transcript.rows.filter(row => !nested.has(row.id)),
-      ...(projection.lastRunError ? [{ id: "__run-error__", kind: "run-error" as const }] : [])];
-  }, [transcript.rows, Boolean(projection.lastRunError)]);
-  const layout = useMemo(() => timelineLayout(rows.map((row) => ({
-    id: row.id, estimate: estimateRow(row, viewport.width),
-  })), measurements, viewport.width), [rows, measurements, viewport.width]);
+  const historyLayout = useMemo(() => rowLayout(history, measurements, viewport.width), [history, measurements, viewport.width]);
+  const tailLayout = useMemo(() => rowLayout(tail, tailMeasurements, viewport.width), [tail, tailMeasurements, viewport.width]);
+  const layout = useMemo(() => joinedLayout(historyLayout, tailLayout), [historyLayout, tailLayout]);
   const layoutRef = useRef(layout);
-  layoutRef.current = layout;
+  useLayoutEffect(() => { layoutRef.current = layout; }, [layout]);
   const origin = useRef(38);
-  const range = visibleRange(layout, Math.min(viewport.top - origin.current,
+  const range = layout.range(Math.min(viewport.top - origin.current,
     Math.max(0, layout.total - viewport.height)), viewport.height);
 
   const updateViewport = useCallback(() => {
@@ -391,52 +506,61 @@ export function Timeline({ location, onBranch, branchDisabled, onHistory, projec
       ? current : next);
   }, [scrollRef]);
 
+  const tailIds = useMemo(() => new Set(tail.map(row => row.id)), [tail]);
   const measure = useCallback(() => {
     const width = rowContainer.current?.clientWidth || 0;
     if (!width) return;
     const values = Array.from(nodes.current, ([id, element]) => [id, element.getBoundingClientRect().height] as const);
-    setMeasurements((current) => {
+    const update = (current: ReadonlyMap<string, RowMeasurement>, isTail: boolean) => {
       let next: Map<string, RowMeasurement> | undefined;
       for (const [id, height] of values) {
+        if (tailIds.has(id) !== isTail) continue;
         const previous = current.get(id);
         if (height > 0 && (!previous || Math.abs(previous.height - height) >= 0.5 || previous.width !== width)) {
           next ||= new Map(current);
           next.set(id, { height, width });
         }
       }
+      // Never accumulate a session's worth of old process headers in the
+      // small map that is copied when the current answer grows.
+      if (isTail) for (const id of current.keys()) {
+        if (!tailIds.has(id)) (next ??= new Map(current)).delete(id);
+      }
       return next || current;
-    });
-  }, []);
+    };
+    setMeasurements(current => update(current, false));
+    setTailMeasurements(current => update(current, true));
+  }, [tailIds]);
 
   // Only the mounted window is observed. Tool disclosure, Markdown images and streaming
   // all change height after rendering; keeping the anchor by event ID avoids jumps.
-  useLayoutEffect(() => { measure(); });
-  useEffect(() => {
+  useLayoutEffect(() => {
+    measure();
     const observer = new ResizeObserver(measure);
     for (const element of nodes.current.values()) observer.observe(element);
     return () => observer.disconnect();
-  }, [range.start, range.end, rows, measure]);
+  }, [range.start, range.end, history, tail, measure]);
 
   useLayoutEffect(() => {
     const element = scrollRef.current;
     if (!element) return;
     updateViewport();
-    if (location?.row && located.current !== location && layout.index.has(location.row)) {
+    if (location?.row && located.current !== location && layout.has(location.row)) {
       located.current = location;
       follow.current = false;
       setFollowing(false);
       anchor.current = { id: location.row, offset: -12 };
     }
-    const restored = restoreAnchor(layout, anchor.current);
+    const restored = layout.restore(anchor.current);
     const top = follow.current ? element.scrollHeight - element.clientHeight
       : restored === null ? element.scrollTop : restored + origin.current;
     if (Math.abs(element.scrollTop - Math.max(0, top)) >= 0.5) {
       element.scrollTop = Math.max(0, top);
       ignoredScrollTop.current = element.scrollTop;
     }
-    if (follow.current || restored === null) anchor.current = captureAnchor(layout, element.scrollTop - origin.current);
+    if (follow.current || restored === null) anchor.current = layout.capture(element.scrollTop - origin.current);
     updateViewport();
-  }, [location, layout, partialAssistant, partialReasoning, projection.lastRunError, viewport.height, scrollRef, updateViewport]);
+  }, [location, layout, projection.lastRunError, viewport.height, scrollRef, updateViewport]);
 
   useEffect(() => {
     const element = scrollRef.current;
@@ -450,7 +574,7 @@ export function Timeline({ location, onBranch, branchDisabled, onHistory, projec
       ignoredScrollTop.current = null;
       follow.current = element.scrollHeight - element.clientHeight - element.scrollTop <= 64;
       setFollowing(follow.current);
-      anchor.current = captureAnchor(layoutRef.current, element.scrollTop - origin.current);
+      anchor.current = layoutRef.current.capture(element.scrollTop - origin.current);
       updateViewport();
     };
     const onResize = () => updateViewport();
@@ -472,20 +596,6 @@ export function Timeline({ location, onBranch, branchDisabled, onHistory, projec
     updateViewport();
   };
 
-  const finalAssistantIds = new Set<string>();
-  let finalAssistantId: string | null = null;
-  for (const row of projection.timeline.rows) {
-    if (row.kind === "tools") finalAssistantId = null;
-    if (row.kind === "message") {
-      const message = row.event.data.message as Record<string, unknown>;
-      if (message.role === "assistant") {
-        if (Array.isArray(message.tool_calls) && message.tool_calls.length) finalAssistantId = null;
-        else if (messageText(message.content)) finalAssistantId = row.id;
-      }
-    }
-    if (row.kind === "outcome") { if (finalAssistantId) finalAssistantIds.add(finalAssistantId); finalAssistantId = null; }
-  }
-  if (finalAssistantId) finalAssistantIds.add(finalAssistantId);
   const holdCompactPosition = () => {
     const element = scrollRef.current;
     if (!element) return;
@@ -494,7 +604,7 @@ export function Timeline({ location, onBranch, branchDisabled, onHistory, projec
     follow.current = false;
     setFollowing(element.scrollHeight - element.clientHeight - element.scrollTop <= 64);
     ignoredScrollTop.current = null;
-    anchor.current = captureAnchor(layoutRef.current, element.scrollTop - origin.current);
+    anchor.current = layoutRef.current.capture(element.scrollTop - origin.current);
   };
   const renderRow = (row: DisplayRow): ReactNode => <>
         {row.kind === "turn-control" && <button type="button" aria-label={view === "compact" ? `${row.label} · ${row.caption}` : row.label} className="turn-process-toggle" aria-expanded={row.open}
@@ -508,13 +618,14 @@ export function Timeline({ location, onBranch, branchDisabled, onHistory, projec
             });
           }}><span>{row.caption}</span><Icon name="chevron" /></button>}
         {row.kind === "step-control" && <ProcessGroup row={projection.state.phase === "idle" ? {...row, closed: true} : row} results={projection.timeline.results}
-          activeCalls={activeCalls} mode={view} reasoning={row.closed ? "" : partialReasoning}
+          activeCalls={activeCalls} mode={view} frame={!row.closed && hasReasoning && view === "standard" ? frame : undefined}
           onToggle={() => setExpandedRow(row.id, !row.open)}>
           {row.content.map(child => <div className="process-row" key={child.id} data-row-id={child.id}>{renderRow(child)}</div>)}
         </ProcessGroup>}
         {row.kind === "message" && <Message event={row.event} reasoningOpen={expanded.has(row.id)}
-          hideReasoning={transcript.hiddenReasoning.has(row.id)} compact={view === "compact"} showActions={finalAssistantIds.has(row.id)}
-          onReasoningToggle={(open) => setExpandedRow(row.id, open)} />}
+          frame={row === liveReasoningRow ? frame : undefined}
+          hideReasoning={transcript.hiddenReasoning.has(row.id)} compact={view === "compact"} showActions={transcript.finalAssistantIds.has(row.id)}
+          onReasoningToggle={open => setExpandedRow(row.id, open)} />}
         {row.kind === "queued" && <QueuedMessage event={row.event} state={row.state} disabled={restoreDisabled}
           onRestore={onRestore && !draftDisabledReason(projection, row.event) ? onRestore : undefined}>
           {onResend && <ResendAction source={resendSource(projection, row.event)} disabled={resendDisabled}
@@ -560,16 +671,11 @@ export function Timeline({ location, onBranch, branchDisabled, onHistory, projec
             onClick={() => onContinue?.(continueRunId!)}>{t("继续生成")}</button>}
         </div>}
         {row.kind === "run-error" && <div className="inline-error">{projection.lastRunError}</div>}
-        {row.kind === "stream" && <article className="message message-assistant is-streaming">
-          <div className="message-body">
-            {partialReasoning && <details className="reasoning-row" open={choices.get("__reasoning__") ?? false}
-              onToggle={event => setExpandedRow("__reasoning__", event.currentTarget.open)}><summary>{partialAssistant ? t("已完成分析") : t("正在思考")}<Icon name="chevron" /></summary>
-              <div><MarkdownContent content={partialReasoning} /></div></details>}
-            <MarkdownContent content={partialAssistant} />
-          </div>
-        </article>}
+        {row.kind === "stream" && <LiveAnswer frame={frame} />}
   </>;
-  return <div className="timeline-inner virtualized-timeline" ref={inner} data-total-rows={rows.length} data-transcript-view={view}
+  const mounted = history.slice(range.start, range.end);
+  if (range.end > history.length) mounted.push(...tail.slice(Math.max(0, range.start - history.length), range.end - history.length));
+  return <div className="timeline-inner virtualized-timeline" ref={inner} data-total-rows={layout.count} data-transcript-view={view}
     onPointerDownCapture={event => {
       if ((event.target as HTMLElement).closest("button, summary")) holdCompactPosition();
     }}
@@ -596,18 +702,18 @@ export function Timeline({ location, onBranch, branchDisabled, onHistory, projec
         follow.current = false;
         try { await onHistory(); } finally { button.disabled = false; }
       }}>{t("加载更早的记录")}</button>}
-    {!rows.length && projection.state.phase === "idle" &&
+    {!layout.count && projection.state.phase === "idle" &&
       <div className="empty-conversation">{t("描述任务，开始这段会话。")}</div>}
     <div ref={rowContainer} className="timeline-rows">
-      <div className="timeline-spacer" aria-hidden="true" style={{ height: layout.offsets[range.start] || 0 }} />
-      {rows.slice(range.start, range.end).map((row) => <div className="timeline-row" key={row.id}
+      <div className="timeline-spacer" aria-hidden="true" style={{ height: layout.offset(range.start) }} />
+      {mounted.map((row) => <div className="timeline-row" key={row.id}
         data-located={location?.row === row.id || undefined} data-row-id={row.id} ref={(element) => {
           if (element) nodes.current.set(row.id, element); else nodes.current.delete(row.id);
         }}>
         {renderRow(row)}
       </div>)}
-      <div className="timeline-spacer" aria-hidden="true" style={{ height: layout.total - (layout.offsets[range.end] || 0) }} />
+      <div className="timeline-spacer" aria-hidden="true" style={{ height: layout.total - layout.offset(range.end) }} />
     </div>
     {!following && <div className="timeline-jump"><button type="button" onClick={jumpToLatest}>{t("回到最新")}</button></div>}
   </div>;
-}
+});

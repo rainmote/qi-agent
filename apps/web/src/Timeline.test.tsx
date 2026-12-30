@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createRef } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { fromSnapshot } from "./projection";
+import { applyHostEvent, fromSnapshot } from "./projection";
 import { fixtureSnapshot } from "./timeline-fixture-data";
 import { buildToolBatches, operationTarget, toolBatchStatus, Timeline } from "./Timeline";
 import type { DurableEvent } from "./types";
@@ -171,4 +171,40 @@ test("PTC subcalls and their receipts stay with the same assistant step", () => 
   const html = renderToStaticMarkup(<Timeline projection={fromSnapshot(snapshot)} scrollRef={createRef()} view="detailed" />);
   assert.match(html, /aria-label="程序内工具调用"><section data-tool-call="read"[^]*?未执行[^]*?<\/section><\/div>/);
   assert.match(html, /data-tool-call="find"/);
+});
+
+test("clear and the current run's terminal retire live text before the next state notification", () => {
+  const start = fromSnapshot({ ...fixtureSnapshot(0), state: {
+    phase: "model", "run-id": "live", revision: 10, "partial-assistant": "pending stream",
+  } });
+  const render = (projection: typeof start) =>
+    renderToStaticMarkup(<Timeline projection={projection} scrollRef={createRef()} />);
+  const durable = (type: string, data = {}) => applyHostEvent(start, { hostSeq: 1, version: 1,
+    type: "event", durable: true, event: type, seq: 1, event_id: type, data });
+  assert.match(render(start), /pending stream/);
+  assert.match(render(durable("agent/run/end", { "run-id": "earlier", status: "completed" })), /pending stream/);
+  const end = durable("agent/run/end", { "run-id": "live", status: "failed", error: "provider failed" });
+  assert.match(render(end), /provider failed/);
+  assert.doesNotMatch(render(end), /pending stream/);
+  const cleared = durable("session/clear");
+  assert.doesNotMatch(render(cleared), /pending stream/);
+  const next = applyHostEvent(cleared, { hostSeq: 2, version: 1, type: "event", event: "agent/state",
+    data: { phase: "model", "run-id": "next", revision: 11, partialAssistant: "fresh stream" } });
+  assert.match(render(next), /fresh stream/);
+  assert.doesNotMatch(render(next), /pending stream/);
+});
+
+test("streaming reasoning shares the trailing process group and the answer stays separate", () => {
+  const snapshot = fixtureSnapshot(0);
+  snapshot.events = [event("call1", "tool/call", { "call-id": "a", name: "read" })];
+  snapshot.state = { phase: "model", "run-id": "live", partialReasoning: "live thought", partialAssistant: "live answer" };
+  for (const view of ["compact", "standard", "detailed", "verbose"] as const) {
+    const html = renderToStaticMarkup(<Timeline projection={fromSnapshot(snapshot)} scrollRef={createRef()} view={view} />);
+    const flat = view === "detailed" || view === "verbose";
+    assert.equal(html.match(/class="compact-step-toggle"/g)?.length ?? 0, flat ? 0 : 1);
+    assert.equal(html.match(/class="tool-batch-row"/g)?.length ?? 0, flat ? 1 : 0);
+    assert.equal(html.match(/live answer/g)?.length, 1);
+    assert.equal(html.includes("live thought"), flat);
+    assert.doesNotMatch(html, /Invalid Date|NaN月/);
+  }
 });
