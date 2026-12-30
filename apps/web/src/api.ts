@@ -12,7 +12,7 @@ interface ApiEnvelope<T> {
   error?: { message: string; data?: { status?: string; command_id?: string; type?: string } };
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit, turn = false): Promise<T> {
   const response = await fetch(path, {
     credentials: "same-origin",
     ...init,
@@ -21,8 +21,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const value = await response.json() as ApiEnvelope<T>;
   if (!response.ok || value?.ok !== true) {
     // A gateway timeout or malformed envelope cannot disprove admission.
-    const definitive = response.status < 500 && response.status !== 408 && value?.ok === false
-      && typeof value.error?.message === "string";
+    const definitive = (!turn || response.status < 500) && ![408, 502, 504].includes(response.status)
+      && value?.ok === false && typeof value.error?.message === "string";
     throw Object.assign(new Error(value?.error?.message || `Request failed (${response.status})`), { data: value?.error?.data, definitive });
   }
   return value.result;
@@ -65,6 +65,9 @@ export function pendingOperation(id: string, workspaceId?: string): PendingOpera
   if (!old || old.sessionId !== id || (old.workspaceId && old.workspaceId !== workspaceId)) return null;
   return { sessionId: id, workspaceId, commandId: old.commandId, method: "legacy", params: {} };
 }
+export function isMessageTurn(method: string) {
+  return method === "turn.submit" || method === "turn.steer" || method === "turn.follow-up";
+}
 export function uncertainOperation(error: unknown): boolean {
   const status = (error as { data?: { status?: string } } | null)?.data?.status;
   return status === "uncertain" || status === "pending";
@@ -95,7 +98,7 @@ async function submitOperation<T>(operation: PendingOperation): Promise<T> {
   try {
     const result = await request<T>(`/api/sessions/${encodeURIComponent(operation.sessionId)}/rpc${workspaceQuery(operation.workspaceId)}`, {
       method: "POST", body: JSON.stringify(operation),
-    });
+    }, isMessageTurn(operation.method));
     checkChildReceipt(operation, result);
     if (operation.params.resend) {
       const receipt = result as { accepted?: boolean; "run-id"?: string; resend?: unknown };

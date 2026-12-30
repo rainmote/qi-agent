@@ -1,5 +1,5 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
-import { api, type OperationStatus, type PendingOperation } from "./api";
+import { api, isMessageTurn, type OperationStatus, type PendingOperation } from "./api";
 import { validAttachment } from "./draft-recovery";
 import { uiText as t } from "./i18n";
 import { messageText } from "./message-content";
@@ -10,7 +10,7 @@ import type { SessionSummary } from "./types";
 export function failedSubmissionDraft(operation: PendingOperation, session: Pick<SessionSummary, "workspaceId" | "id"> | null) {
   if (!session || operation.workspaceId !== session.workspaceId || operation.sessionId !== session.id
     || operation.params.resend || isContinuationRequest(operation.params)
-    || !["turn.submit", "turn.steer", "turn.follow-up"].includes(operation.method)) return null;
+    || !isMessageTurn(operation.method)) return null;
   const content = operation.params.message;
   if (typeof content !== "string" && !Array.isArray(content)) return null;
   // After receipt loss the journal owns the frozen, previously selected reference text.
