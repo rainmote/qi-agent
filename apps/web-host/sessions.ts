@@ -2,7 +2,7 @@ import { reviewSessions, type LiveAgent } from "./session-review.js";
 import { randomUUID } from "node:crypto";
 import { lstat, readFile, realpath } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import type { ProviderReloadResult, SessionSummary, Workspace, WorkerMessage } from "./types.js";
+import type { ProviderReloadResult, ProviderReloadSelector, ProviderReloadTarget, SessionSummary, Workspace, WorkerMessage } from "./types.js";
 import type { WorkspaceRegistry } from "./workspaces.js";
 import { AgentWorker, type DaemonEnvironment } from "./worker.js";
 import { ensurePrivateDirectory, writePrivateFileAtomically } from "./storage.js";
@@ -680,43 +680,63 @@ export class SessionManager {
     await Promise.allSettled([...workers].map((worker) => worker.close()));
   }
 
-  async reloadProviderSettings(sessionIds?: readonly string[]): Promise<ProviderReloadResult> {
-    const selected = sessionIds ? new Set(sessionIds) : null;
-    const open = [...this.#open.values()];
-    const ambiguous = new Set<string>();
-    if (selected) {
-      // The retry payload contains only IDs. A failed worker may have
-      // disconnected while another workspace's namesake is still running.
-      const seen = new Set([...this.#detached.values()].map(entry => entry.id));
-      for (const { summary: { id } } of open) {
-        if (seen.has(id)) ambiguous.add(id);
-        seen.add(id);
-      }
+  private reloadTargets(selectors: readonly ProviderReloadSelector[], failures: ProviderReloadResult["failures"]) {
+    // Only legacy string IDs need resolution. A disconnected namesake still
+    // prevents an ID-only retry from switching to another live workspace.
+    const byId = new Map<string, string | null>();
+    if (selectors.some(item => typeof item === "string")) {
+      const remember = ({ id, workspaceId }: Pick<SessionSummary, "id" | "workspaceId">) => {
+        byId.set(id, byId.has(id) ? null : workspaceId);
+      };
+      for (const { summary } of this.#open.values()) remember(summary);
+      for (const prior of this.#detached.values()) remember(prior);
     }
-    const entries = open.filter(({ summary }) => !selected || (selected.has(summary.id) && !ambiguous.has(summary.id)));
-    const results = await Promise.allSettled(entries.map(({ worker }) =>
-      worker.call("provider.settings.reload", {}, 10_000)));
-    const report: ProviderReloadResult = { scope: "open-web-sessions", applied: [], failures: [] };
+    const selected: OpenSession[] = [];
+    const seen = new Set<string>();
+    for (const item of selectors) {
+      const sessionId = typeof item === "string" ? item : item.sessionId;
+      const workspaceId = typeof item === "string" ? byId.get(item) : item.workspaceId;
+      const key = sessionKey(workspaceId ?? "", sessionId);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      const entry = this.#open.get(key);
+      if (entry) selected.push(entry);
+      else if (workspaceId === null) failures.push({ sessionId, sessionName: sessionId,
+        code: "ambiguous_session", message: "多个工作区存在同一会话编号，请指定工作区" });
+      else failures.push({ workspaceId, sessionId, sessionName: sessionId,
+        code: "session_not_open", message: "会话已断开，请重新打开后重试" });
+    }
+    return selected;
+  }
+
+  async reloadProviderSettings(selectors?: readonly ProviderReloadSelector[]): Promise<ProviderReloadResult> {
+    const appliedTargets: ProviderReloadTarget[] = [];
+    const report: ProviderReloadResult = { scope: "open-web-sessions", applied: [], appliedTargets, failures: [] };
+    const entries = selectors ? this.reloadTargets(selectors, report.failures) : [...this.#open.values()];
+    const results = await Promise.allSettled(entries.map(async ({ worker, summary }) => {
+      // A retry may use only the worker that was selected. Never start or
+      // reconnect a worker to satisfy an old configuration failure.
+      if (selectors && await this.worker(summary.id, summary.workspaceId) !== worker)
+        throw new Error("会话连接已更换，请重新打开后重试");
+      const result = await worker.call("provider.settings.reload", {}, 10_000);
+      worker.authorize?.();
+      if (this.#open.get(sessionKey(summary.workspaceId, summary.id))?.worker !== worker)
+        throw new Error("会话连接已更换，请重新打开后重试");
+      return result;
+    }));
     results.forEach((result, index) => {
-      const session = entries[index].summary;
+      const { id: sessionId, workspaceId, name } = entries[index].summary;
+      const target = { sessionId, workspaceId }, sessionName = name || sessionId;
       if (result.status === "fulfilled") {
-        report.applied.push(session.id);
+        report.applied.push(sessionId);
+        appliedTargets.push(target);
         const warnings = (result.value as { warnings?: unknown } | null)?.warnings;
         if (Array.isArray(warnings)) for (const message of warnings) {
-          if (typeof message === "string") (report.warnings ||= []).push({
-            sessionId: session.id, sessionName: session.name || session.id, message,
-          });
+          if (typeof message === "string") (report.warnings ||= []).push({ ...target, sessionName, message });
         }
-      }
-      else report.failures.push({ sessionId: session.id, sessionName: session.name || session.id,
+      } else report.failures.push({ ...target, sessionName,
         message: result.reason instanceof Error ? result.reason.message : "会话配置加载失败" });
     });
-    // Do not silently report a closed/missing requested session as updated.
-    if (selected) for (const id of selected) {
-      if (ambiguous.has(id)) report.failures.push({ sessionId: id, sessionName: id, message: "多个工作区存在同一会话编号，请刷新全部会话" });
-      else if (!entries.some(({ summary }) => summary.id === id)) report.failures.push({
-        sessionId: id, sessionName: id, message: "会话已断开，请重新打开后重试", });
-    }
     return report;
   }
 }

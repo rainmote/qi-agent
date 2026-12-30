@@ -8,7 +8,7 @@ import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { SessionManager } from "./sessions.js";
 import { readChatGptLogin, type ChatGptLogin } from "./chatgpt-catalog.js";
-import type { HostEvent } from "./types.js";
+import type { HostEvent, ProviderReloadSelector } from "./types.js";
 import { ProviderRegistry, type ProviderSettings } from "./providers.js";
 import { WorkspaceRegistry } from "./workspaces.js";
 import type { AgentWorker } from "./worker.js";
@@ -144,6 +144,25 @@ async function body(request: IncomingMessage, limit = 1_000_000): Promise<Record
     throw new Error("JSON body must be an object");
   }
   return parsed as Record<string, unknown>;
+}
+
+function providerReloadSelectors({ sessionIds, workspaceId }: Record<string, unknown>): ProviderReloadSelector[] {
+  const validId = (value: unknown): value is string =>
+    typeof value === "string" && value.length <= 256 && value.trim().length > 0;
+  if (!Array.isArray(sessionIds) || sessionIds.length > 256)
+    throw new Error("sessionIds must be an array of at most 256 reload targets");
+  if (workspaceId !== undefined && !validId(workspaceId)) throw new Error("Invalid workspaceId");
+  // Validate the whole batch before calling any worker. A malformed object
+  // must never be downgraded to an unscoped retry.
+  return sessionIds.map((target: unknown) => {
+    if (validId(target)) return workspaceId === undefined ? target : { workspaceId, sessionId: target };
+    if (!target || typeof target !== "object" || Array.isArray(target)
+      || !("workspaceId" in target) || !validId(target.workspaceId)
+      || !("sessionId" in target) || !validId(target.sessionId)
+      || (workspaceId !== undefined && workspaceId !== target.workspaceId))
+      throw new Error("Each reload target must be a session ID or a matching workspaceId and sessionId pair");
+    return { workspaceId: target.workspaceId, sessionId: target.sessionId };
+  });
 }
 
 function hasToken(request: IncomingMessage, token: string): boolean {
@@ -459,13 +478,8 @@ export async function startWebHost(options: WebHostOptions = {}) {
         return json(response, 200, { ok: true, result: await refreshCatalog() });
       }
       if (url.pathname === "/api/providers/reload" && request.method === "POST") {
-        const input = await body(request);
-        if (!Array.isArray(input.sessionIds) || input.sessionIds.length > 256
-          || !input.sessionIds.every((id) => typeof id === "string" && id.length > 0 && id.length <= 256)) {
-          throw new Error("sessionIds must be an array of at most 256 session IDs");
-        }
-        return json(response, 200, { ok: true,
-          result: await sessions.reloadProviderSettings(input.sessionIds as string[]) });
+        const targets = providerReloadSelectors(await body(request));
+        return json(response, 200, { ok: true, result: await sessions.reloadProviderSettings(targets) });
       }
       if (url.pathname === "/api/providers/discover" && request.method === "POST") {
         const input = await body(request);
