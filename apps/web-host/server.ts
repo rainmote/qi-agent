@@ -430,9 +430,10 @@ export async function startWebHost(options: WebHostOptions = {}) {
 
       if (url.pathname === "/api/bootstrap" && request.method === "GET") {
         const roots = workspaces.list();
+        const progressive = url.searchParams.get("progressive") === "1";
         const catalogs = await Promise.all(roots.map(async (workspace) => ({
           workspaceId: workspace.id,
-          sessions: await sessions.list(workspace),
+          sessions: progressive ? [] : await sessions.list(workspace),
         })));
         return json(response, 200, {
           ok: true,
