@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { EventEmitter } from "node:events";
+import { addAbortListener, EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
@@ -8,8 +8,11 @@ import { join } from "node:path";
 import { createInterface } from "node:readline";
 import type { EventReplay, HostEvent, WorkerMessage } from "./types.js";
 import { mutation } from "../shared/methods.js";
+import { SnapshotTransfers } from "./snapshot-transfers.js";
 
 interface PendingCall {
+  sequence: number;
+  abort?: Disposable;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
   timer: NodeJS.Timeout;
@@ -36,7 +39,9 @@ export class AgentWorker extends EventEmitter {
   readonly presetId?: string;
   #socket: Socket | null = null;
   #pending = new Map<string, PendingCall>();
-  #snapshotTransfers = new Map<string, Array<string | undefined>>();
+  #snapshotTransfers = new SnapshotTransfers();
+  #requestSequence = 0;
+  #timedOut = 0;
   #connected: Promise<void> | null = null;
   #ready: Promise<WorkerMessage> | null = null;
   #hostSequence = 0;
@@ -78,7 +83,15 @@ export class AgentWorker extends EventEmitter {
     this.authorize();
   }
 
-  revoke(): void { this.#revoked = true; }
+  revoke(): void {
+    this.#revoked = true;
+    this.fail(new Error("Workspace access was revoked"));
+  }
+
+  get metrics() {
+    return { pendingRequests: this.#pending.size, timedOutRequests: this.#timedOut,
+      ...this.#snapshotTransfers.metrics };
+  }
 
   async snapshot(paged = false): Promise<{ snapshot: unknown; eventCursor?: string }> {
     await this.start(paged);
@@ -98,29 +111,37 @@ export class AgentWorker extends EventEmitter {
     if (this.#retiring) throw new Error("qì agent worker exited; daemon control requests are still completing");
     if (this.#ready) return this.#ready;
     this.#closed = false;
-    this.#ready = this.initialize(paged).catch(async (error) => {
+    const ready = this.initialize(paged).catch(async (error) => {
       if (!(error instanceof Error) || !/worker quota reached/.test(error.message)) throw error;
       await this.releaseIdle();
       this.assertAuthorized();
       return this.initialize(paged);
     });
-    return this.#ready;
+    this.#ready = ready;
+    try { return await ready; }
+    catch (error) {
+      // Allow an explicit reopen after a failed attach, without replaying it.
+      if (this.#ready === ready) this.#ready = null;
+      throw error;
+    }
   }
 
   async call(method: string, params: Record<string, unknown> = {},
-    timeoutMs = 30_000, commandId?: string): Promise<unknown> {
+    timeoutMs = 30_000, commandId?: string, signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted();
     await this.start();
     this.assertAuthorized();
     if (mutation(method)) this.#initialSnapshot = null;
-    return this.request(method, params, timeoutMs, this.#agentId, commandId);
+    return this.request(method, params, timeoutMs, this.#agentId, commandId, signal);
   }
 
   async callDaemon(method: string, params: Record<string, unknown> = {},
-    timeoutMs = 10_000): Promise<unknown> {
+    timeoutMs = 10_000, signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted();
     this.assertAuthorized();
     if (this.#closing) await this.#closing;
     await this.connect();
-    return this.request(method, params, timeoutMs, null);
+    return this.request(method, params, timeoutMs, null, undefined, signal);
   }
 
   eventsAfter(sequence = 0): HostEvent[] {
@@ -191,6 +212,7 @@ export class AgentWorker extends EventEmitter {
     this.#retiring = false;
     const wasClosed = this.#closed;
     this.#closed = true;
+    this.fail(new Error("qì agent connection detached; pending command outcomes may be uncertain"));
     if (!wasClosed) this.emit("exit", { code: null, signal: null });
     if (!this.#socket) return;
     if (this.#agentId) {
@@ -200,7 +222,6 @@ export class AgentWorker extends EventEmitter {
         // Socket EOF has the same detach semantics.
       }
     }
-    this.fail(new Error("qì agent connection detached; pending command outcomes may be uncertain"));
     this.#socket.destroy();
     this.#socket = null;
     this.#connected = null;
@@ -272,7 +293,7 @@ export class AgentWorker extends EventEmitter {
     this.resetEventStream();
     socket.setEncoding("utf8");
     const lines = createInterface({ input: socket, crlfDelay: Infinity });
-    lines.on("line", (line) => { if (this.#socket === socket) this.handleLine(line); });
+    lines.on("line", (line) => { if (this.#socket === socket && !socket.destroyed) this.handleLine(line); });
     // readline forwards input errors separately; the socket listener alone does not contain them.
     lines.on("error", (error) => { if (this.#socket === socket) this.fail(error); });
     socket.on("error", (error) => { if (this.#socket === socket) this.fail(error); });
@@ -287,37 +308,55 @@ export class AgentWorker extends EventEmitter {
   }
 
   private request(method: string, params: Record<string, unknown>, timeoutMs: number,
-    agentId: string | null, operationId?: string): Promise<unknown> {
+    agentId: string | null, operationId?: string, signal?: AbortSignal): Promise<unknown> {
+    signal?.throwIfAborted();
     if (method !== "agent.detach") this.assertAuthorized();
     if (!this.#socket || this.#socket.destroyed) {
       return Promise.reject(new Error("qì agent daemon connection is unavailable"));
     }
     const id = `web-request-${randomUUID()}`;
     const commandId = mutation(method) ? operationId || `web-command-${randomUUID()}` : null;
+    const frame = JSON.stringify({
+      version: 1, type: "command", request_id: id, client_id: this.#clientId,
+      journal_id: this.#journalId, command_id: commandId, agent_id: agentId, method, params,
+    });
     this.cancelIdleDetach();
     return new Promise((resolve, reject) => {
+      const cancel = (error: Error) => {
+        const pending = this.takePending(id);
+        if (!pending) return;
+        pending.reject(commandError(error, commandId));
+        this.afterRequest();
+      };
       const timer = setTimeout(() => {
-        this.#pending.delete(id);
-        reject(commandError(new Error(`qì agent method timed out: ${method}`), commandId));
-        this.scheduleIdleDetach();
-        this.closeRetiredConnection();
+        this.#timedOut++;
+        cancel(new Error(`qì agent method timed out: ${method}`));
       }, timeoutMs);
       timer.unref();
       const scope = agentId === null || method.startsWith("daemon.")
         || method === "agent.stop" || method === "session.archive" ? "daemon" : "agent";
-      this.#pending.set(id, { resolve, reject, timer, scope, commandId });
-      this.#socket!.write(`${JSON.stringify({
-        version: 1,
-        type: "command",
-        request_id: id,
-        client_id: this.#clientId,
-        journal_id: this.#journalId,
-        command_id: commandId,
-        agent_id: agentId,
-        method,
-        params,
-      })}\n`);
+      const abort = signal && addAbortListener(signal, () =>
+        cancel(new DOMException("qì agent request cancelled", "AbortError")));
+      this.#pending.set(id, { sequence: ++this.#requestSequence, resolve, reject, timer, scope, commandId, abort });
+      try { this.#socket!.write(frame + "\n"); }
+      catch (error) { cancel(error as Error); }
     });
+  }
+
+  private takePending(id: string): PendingCall | undefined {
+    const pending = this.#pending.get(id);
+    if (pending) {
+      this.#pending.delete(id);
+      clearTimeout(pending.timer);
+      pending.abort?.[Symbol.dispose]();
+    }
+    return pending;
+  }
+
+  private afterRequest(): void {
+    this.#snapshotTransfers.prune(this.#pending.values().next().value?.sequence);
+    this.scheduleIdleDetach();
+    this.closeRetiredConnection();
   }
 
   private async connectOrLaunch(): Promise<Socket> {
@@ -397,29 +436,23 @@ export class AgentWorker extends EventEmitter {
     let message: WorkerMessage;
     try {
       message = JSON.parse(line) as WorkerMessage;
+      if (!message || typeof message !== "object") throw new Error();
     } catch {
-      this.#diagnostics = `${this.#diagnostics}\nInvalid daemon JSON: ${line}`.slice(-20_000);
+      this.#socket?.destroy(new Error("Invalid daemon JSON"));
       return;
     }
-    if (message.type === "snapshot.begin") {
-      const id = String(message.transfer_id || "");
-      this.#snapshotTransfers.set(id, new Array(Number(message.chunks || 0)));
+    if (message.type === "snapshot.begin" || message.type === "snapshot.chunk" || message.type === "snapshot.end") {
+      if (this.#pending.size && !this.#closing && !this.#revoked)
+        this.#snapshotTransfers.receive(message, this.#requestSequence);
       return;
     }
-    if (message.type === "snapshot.chunk") {
-      const transfer = this.#snapshotTransfers.get(String(message.transfer_id || ""));
-      if (transfer) transfer[Number(message.index || 0)] = String(message.data || "");
-      return;
-    }
-    if (message.type === "snapshot.end") return;
     if (message.type === "response" && message.id) {
-      const pending = this.#pending.get(message.id);
+      const pending = this.takePending(message.id);
+      if (!pending || !message.ok) this.#snapshotTransfers.finish(message.result);
       if (!pending) return;
-      clearTimeout(pending.timer);
-      this.#pending.delete(message.id);
       if (message.ok) {
         try {
-          pending.resolve(this.hydrateSnapshot(message.result));
+          pending.resolve(this.#snapshotTransfers.finish(message.result, pending.sequence));
         } catch (error) {
           pending.reject(commandError(error as Error, pending.commandId));
         }
@@ -429,8 +462,7 @@ export class AgentWorker extends EventEmitter {
           { data: { ...(message.error?.data as object || {}),
             ...(pending.commandId ? { command_id: pending.commandId } : {}) } }));
       }
-      this.scheduleIdleDetach();
-      this.closeRetiredConnection();
+      this.afterRequest();
       return;
     }
     if (message.type === "event" || message.type === "run-result") {
@@ -467,24 +499,6 @@ export class AgentWorker extends EventEmitter {
     this.emit("reset");
   }
 
-  private hydrateSnapshot(result: unknown): unknown {
-    if (!result || typeof result !== "object" || Array.isArray(result)) return result;
-    const value = result as Record<string, unknown>;
-    const transferId = typeof value.snapshot_transfer_id === "string"
-      ? value.snapshot_transfer_id : null;
-    if (!transferId) return result;
-    const chunks = this.#snapshotTransfers.get(transferId);
-    this.#snapshotTransfers.delete(transferId);
-    if (!chunks || chunks.some((chunk) => chunk === undefined)) {
-      throw new Error(`Incomplete qì agent snapshot transfer: ${transferId}`);
-    }
-    const snapshot = JSON.parse(chunks.join(""));
-    if (Object.keys(value).length === 1) return snapshot;
-    const hydrated: Record<string, unknown> = { ...value, snapshot };
-    delete hydrated.snapshot_transfer_id;
-    return hydrated;
-  }
-
   private closeRetiredConnection(): void {
     if (this.#retiring && this.#pending.size === 0) void this.close();
   }
@@ -493,11 +507,10 @@ export class AgentWorker extends EventEmitter {
     this.#diagnostics = `${this.#diagnostics}\n${error.message}`.slice(-20_000);
     for (const [id, pending] of this.#pending) {
       if (agentOnly && pending.scope === "daemon") continue;
-      clearTimeout(pending.timer);
+      this.takePending(id);
       pending.reject(commandError(error, pending.commandId));
-      this.#pending.delete(id);
     }
-    if (!agentOnly) this.#snapshotTransfers.clear();
+    this.#snapshotTransfers.prune(this.#pending.values().next().value?.sequence);
     this.#initialSnapshot = null;
     if (!this.#closed) this.#ready = null;
   }
