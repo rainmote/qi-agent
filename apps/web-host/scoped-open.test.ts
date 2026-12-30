@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import native, { type FSWatcher } from "node:fs";
 import fs, { appendFile, mkdir, mkdtemp, realpath, rename, rm, symlink, writeFile } from "node:fs/promises";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -164,6 +165,50 @@ test("cached RPC and receipt lookups reject replacement before dispatch, even af
     assert.deepEqual(f.workers, [path]);
   } finally { await f.cleanup(); }
 });
+
+for (const change of ["overwrite", "append", "watch error", "watch close", "watch quota", "network filesystem"]) {
+  test(`hot sibling ${change} cannot hide duplicate IDs from cached workers, opens or receipts`, async () => {
+    const f = await fixture(), sibling = join(f.directory, "other.jsonl"), watchers: FSWatcher[] = [];
+    const watch = native.watch, statfs = fs.statfs;
+    try {
+      await writeFile(join(f.directory, "first.jsonl"), start("target"));
+      await writeFile(sibling, start("second"));
+      native.watch = ((...args: Parameters<typeof watch>) => {
+        if (change === "watch quota" && watchers.length) throw Object.assign(new Error("quota"), { code: "EMFILE" });
+        const handle = watch(...args);
+        watchers.push(handle);
+        return handle;
+      }) as typeof watch;
+      if (change === "network filesystem") fs.statfs = (async () => ({ type: 0x6969 })) as unknown as typeof statfs;
+      syncBuiltinESMExports();
+      await f.manager.list(f.workspace);
+      await f.open();
+      const reads = f.manager.catalog.statistics.directoryReads;
+      if (change === "watch error") watchers[0]?.emit("error", new Error("subscription lost"));
+      if (change === "watch close") watchers[0]?.close();
+      if (change === "append") await appendFile(sibling, JSON.stringify({ type: "session/fork", data: { session_id: "target" } }) + "\n");
+      else await writeFile(sibling, start("target"));
+      await assert.rejects(f.manager.worker("target", f.workspace.id, true), /ambiguous/i);
+      await assert.rejects(f.open(), /ambiguous/i);
+      await assert.rejects(f.manager.commandStatus("target", "receipt-1", f.workspace.id), /ambiguous/i);
+      assert.equal(f.workers.length, 1);
+      assert.ok(f.manager.catalog.statistics.directoryReads > reads);
+      if (change === "network filesystem") assert.equal(watchers.length, 0);
+      await writeFile(sibling, start("second"));
+      assert.equal((await f.open()).summary.id, "target");
+      if (change === "watch quota" || change === "network filesystem") {
+        const before = f.manager.catalog.statistics.directoryReads;
+        await f.open();
+        assert.ok(f.manager.catalog.statistics.directoryReads > before, "no fast path without coverage");
+      }
+    } finally {
+      native.watch = watch;
+      fs.statfs = statfs;
+      syncBuiltinESMExports();
+      await f.cleanup();
+    }
+  });
+}
 
 test("an open worker cannot be reused after same-ID inode replacement or a linked session directory", async () => {
   const f = await fixture();

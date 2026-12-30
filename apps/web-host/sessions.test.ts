@@ -190,6 +190,9 @@ test("same-ID archives have independent durable retry targets and never guess a 
     await manager.open("same", true, b.id);
     await manager.archive("same", b.id);
     assert.equal(await manager.worker("same", value.workspaceId), a.worker);
+    await assert.rejects(manager.worker("same"), /ambiguous/i);
+    await assert.rejects(manager.commandStatus("same", "shared-command"), /ambiguous/i);
+    assert.equal((await manager.reloadProviderSettings(["same"])).failures[0]?.code, "ambiguous_session");
     await assert.rejects(manager.archive("same"), /ambiguous/i);
     await value.registry.remove(b.id);
     await assert.rejects(manager.archive("same"), /ambiguous/i);
@@ -624,6 +627,35 @@ test("shutdown after archiving the last session uses a daemon control connection
   } finally {
     await rm(value.root, { recursive: true, force: true });
   }
+});
+
+test("catalog-only collisions survive removal without disabling a legacy unique ID", async () => {
+  const value = await fixture(), other = join(value.root, "other"), calls: string[] = [];
+  const manager = new SessionManager(value.registry, value.root, {}, (root, path) =>
+    new FakeWorker({}, async method => { if (method !== "session.snapshot") calls.push(method); return { root, path }; }));
+  try {
+    for (const root of [value.workspace, other]) {
+      const dir = join(root, ".qi-agent", "sessions");
+      await mkdir(dir, { recursive: true });
+      for (const id of root === other ? ["same", "unique"] : ["same"]) await writeFile(join(dir, id + ".jsonl"),
+        JSON.stringify({ type: "session/start", data: { session_id: id } }) + "\n");
+    }
+    const b = await value.registry.add(other);
+    await manager.listAll();
+    await value.registry.remove(value.workspaceId);
+    await manager.open("same", true, b.id);
+    await assert.rejects(manager.worker("same"), /ambiguous/i);
+    await assert.rejects(manager.commandStatus("same", "command-id"), /ambiguous/i);
+    await assert.rejects(manager.fork("same"), /ambiguous/i);
+    await assert.rejects(manager.archive("same"), /ambiguous/i);
+    assert.equal((await manager.reloadProviderSettings(["same"])).failures[0]?.code, "ambiguous_session");
+    assert.deepEqual(calls, []);
+    assert.equal((await manager.open("unique")).summary.workspaceId, b.id);
+    await (await manager.worker("unique")).call("session.rename");
+    await manager.commandStatus("unique", "command-id");
+    assert.deepEqual((await manager.reloadProviderSettings(["unique"])).applied, ["unique"]);
+    assert.deepEqual(calls, ["session.rename", "command.status", "provider.settings.reload"]);
+  } finally { await manager.closeAll(); await rm(value.root, { recursive: true, force: true }); }
 });
 
 test("provider retry isolates same-ID workers, preserves scoped failures and never hydrates a missing target", async () => {
