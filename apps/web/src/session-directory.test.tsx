@@ -46,6 +46,18 @@ test("a deep link can only be missing after its own catalog loads", () => {
   assert.equal(registerSession(confirmed, { ...row, workspaceId: "gone" }), confirmed);
 });
 
+test("an empty workspace never opens a default namesake, even before its catalog settles", () => {
+  const initial = sessionDirectory(metadata);
+  const local = { ...row, workspaceId: "a" };
+  const ready = registerSession(registerSession(initial, row), local);
+  for (const data of [initial, updateCatalog(initial, "a", c => ({ ...c, state: "error" })), ready]) {
+    const route = readNavigation(data, "#workspace=&session=same");
+    assert.deepEqual([route.session, route.pending, route.failed, route.missing], [undefined, false, false, true]);
+  }
+  assert.equal(readNavigation(ready, "#session=same").session, local);
+  assert.equal(readNavigation(ready, "#workspace=b&session=same").session, row);
+});
+
 test("history overtakes the bounded background queue and search keeps unresolved groups", () => {
   let data = sessionDirectory(metadata);
   for (const id of ["a", "b", "c"]) data = updateCatalog(data, id, old => ({ ...old, state: "loading" }));

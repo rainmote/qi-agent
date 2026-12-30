@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { api, uncertainOperation } from "./api";
 import { failedSubmissionDraft } from "./use-submission-recovery";
 
@@ -26,19 +26,68 @@ test("only recover the original user's message and same-project files in the sou
   assert.equal(failedSubmissionDraft({ ...operation, params: { ...payload, options: { "continuation-of": "run" } } }, session), null);
 });
 
+function journal(t: TestContext) {
+  const storage = new Map<string, string>();
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+    removeItem: (key: string) => storage.delete(key),
+  } });
+  t.after(() => {
+    if (previous) Object.defineProperty(globalThis, "sessionStorage", previous);
+    else Reflect.deleteProperty(globalThis, "sessionStorage");
+  });
+}
+
+for (const result of [undefined, null, {}, { request_id: "id" }, { accepted: false }, { accepted: "true" },
+  { accepted: true, request_id: " " }, { accepted: true, request_id: 4 }]) {
+  test(`a success envelope without turn admission retains the exact command (${JSON.stringify(result)})`, async t => {
+    journal(t);
+    const writes: string[] = [];
+    let status: unknown = { status: "completed", result };
+    t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
+      if (url.includes("/operations/")) return Response.json({ ok: true, result: status });
+      writes.push(String(init.body));
+      return Response.json({ ok: true, result });
+    });
+    await assert.rejects(api.rpc("same", "turn.submit", payload, workspace), uncertainOperation);
+    const original = JSON.parse(writes[0]);
+    assert.deepEqual(original.params, payload);
+    assert.deepEqual(api.pendingOperation("same", workspace), original);
+    await assert.rejects(api.operationStatus("same", workspace), uncertainOperation);
+    await assert.rejects(api.rpc("same", "turn.submit", payload, workspace), uncertainOperation);
+    assert.equal(writes.length, 1);
+    status = { status: "not_found" };
+    await assert.rejects(api.retryOperation("same", workspace), uncertainOperation);
+    assert.deepEqual(writes, [writes[0], writes[0]]);
+    assert.deepEqual(api.pendingOperation("same", workspace), original);
+    status = { status: "completed", result: { accepted: true, request_id: "worker-request" } };
+    assert.deepEqual(await api.operationStatus("same", workspace), status);
+    assert.equal(api.pendingOperation("same", workspace), null);
+  });
+}
+
+test("queued turns need queue identity or explicit acceptance, ordinary submits require acceptance", async t => {
+  journal(t);
+  let result: unknown;
+  t.mock.method(globalThis, "fetch", async () => Response.json({ ok: true, result }));
+  for (const method of ["turn.steer", "turn.follow-up"]) {
+    result = { id: "queued", message: payload.message };
+    await api.rpc("same", method, payload, workspace);
+    result = { accepted: true };
+    await api.rpc("same", method, payload, workspace);
+    result = {};
+    await assert.rejects(api.rpc(method, method, payload, workspace), uncertainOperation);
+    assert.deepEqual(api.pendingOperation(method, workspace)?.params, payload);
+  }
+  result = { id: "queued" };
+  await assert.rejects(api.rpc("same", "turn.submit", payload, workspace), uncertainOperation);
+});
+
 for (const outcome of ["failed", "pending", "uncertain", "disconnect", "status-offline", "already-failed", "navigated", "gateway", "malformed"]) {
   test(`manual retry preserves the captured submission and settles only conclusive failures (${outcome})`, async t => {
-    const storage = new Map<string, string>();
-    const previous = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
-    Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: {
-      getItem: (key: string) => storage.get(key) ?? null,
-      setItem: (key: string, value: string) => storage.set(key, value),
-      removeItem: (key: string) => storage.delete(key),
-    } });
-    t.after(() => {
-      if (previous) Object.defineProperty(globalThis, "sessionStorage", previous);
-      else Reflect.deleteProperty(globalThis, "sessionStorage");
-    });
+    journal(t);
     const bodies: string[] = [];
     let checks = 0;
     t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {

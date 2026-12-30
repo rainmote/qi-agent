@@ -1,5 +1,29 @@
 // Reviewed UI case catalog. IDs and assertion names are part of acceptance.
 export const composerSpecs = [
+  { id: 'composer-first-rejection', width: 1250, height: 810, assertions: [
+    'first rejection recovers text and original attachment in its source only', 'reopening a pending turn releases only its own lock',
+    'newer draft requires confirmation before replacement', 'no implicit upload or resubmission',
+  ] },
+  { id: 'composer-scoped-drafts', width: 1250, height: 810, assertions: [
+    'ordinary text and attachments stay together', 'namesake sessions have independent editors', 'navigation does not submit',
+  ] },
+  { id: 'composer-dispatch-guard', width: 1250, height: 810, assertions: [
+    'approval during trust blocks dispatch and preserves input', 'phase changes cannot convert an in-flight send',
+    'a pending approval blocks an explicit retry after its status check',
+  ] },
+  { id: 'composer-first-snapshot', width: 1250, height: 810, assertions: [
+    'new worker approval is visible before sending', 'draft is retained in the opened session', 'no approval or turn sent',
+  ] },
+  { id: 'composer-unknown-admission', width: 1250, height: 810, assertions: [
+    'missing, null and empty receipts keep the original journal', 'reload and malformed completion never resubmit',
+    'only fresh manual retry reuses the exact frozen operation',
+  ] },
+  { id: 'runtime-context-idle', width: 1250, height: 810, assertions: [
+    'idle fill cannot cancel a message refresh', 'late idle fill cannot replace a message refresh',
+  ] },
+  { id: 'progressive-empty-workspace', width: 1250, height: 810, assertions: [
+    'explicit empty workspace opens no session', 'omitted and valid workspaces resolve normally', 'no creation or submission',
+  ] },
   { id: 'provider-reload-workspaces', width: 1280, height: 840, assertions: [
     'reload preserves the failed workspace and session', 'pending report survives switching same-ID workspaces',
     'successes and warnings stay distinct across projects', 'ambiguous legacy failures remain visible without dispatch',
