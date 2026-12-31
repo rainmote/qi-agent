@@ -92,6 +92,22 @@ export const composerSpecs = [
   { id: 'trusted-resize-1280to480', width: 1280, height: 840, trust: 'allow', long: true, resize: true },
   { id: 'trusted-height-only', width: 900, height: 840, trust: 'allow', long: true, resize: true },
   { id: 'trusted-running-expand', width: 900, height: 480, trust: 'allow', long: true, phase: 'model', expand: true },
+  ...['empty', 'deepseek', 'other', 'changed'].map(setup => ({ id: `composer-first-model-${setup}`,
+    width: setup === 'empty' ? 320 : 1280, height: 840, setup, assertions: [
+      'first screen is usable without creating a session', 'no horizontal overflow',
+      ...(setup === 'empty' ? ['setup and cancel keep text and attachment', 'save refreshes the draft without sending']
+        : ['configured model is visible without a setup dialog', 'settings are reachable from the model menu']),
+      ...(setup === 'changed' ? ['missing selection cannot send to a different provider']
+        : ['live provider identity selected before one submit', 'lost receipt is checked without replay']),
+    ] })),
+  { id: 'composer-provider-offline', width: 390, height: 844, assertions: [
+    'directory failure offers read-only retry', 'retry and settings reopen keep the draft without creating a session',
+    'configured alternatives can be selected before sending',
+  ] },
+  { id: 'composer-provider-repair', width: 390, height: 844, assertions: [
+    'latest provider failure links to models', 'saving credentials does not retry or discard a newer draft',
+    'explicit continuation uses the failed run once and keeps the draft',
+  ] },
 ];
 
 export const composerAssertions = [
@@ -159,6 +175,19 @@ export const transcriptSpecs = [
   { id: 'transcript-scroll-cap-320', width: 320, height: 600, mode: 'standard', kind: 'scroll',
     assertions: ['overflowing group is scrollable', 'panel capped at half viewport', 'last tool reachable', ...common] },
 ];
+
+// Keep the original reload and clear flows as separate regression cases.
+function extendTranscript(id, extra) {
+  const spec = transcriptSpecs.find(row => row.id === id);
+  return { ...spec, id: 'opt3-' + id, assertions: [...spec.assertions, ...extra] };
+}
+transcriptSpecs.push(
+  extendTranscript('transcript-interruption-320', ['failure offers model settings in its recovery area']),
+  extendTranscript('transcript-default-live', [
+    'durable answer replaces preview before the terminal', 'next step can stream the same text',
+  ]),
+);
+
 export const suites = {
   composer: { script: 'composer-browser.mjs', specs: composerSpecs.map(spec => ({ ...spec, assertions: spec.mcp ? [...composerAssertions, "local MCP preview", "explicit MCP exposure and revoke", "incremental MCP preserves selection"] : spec.assertions || composerAssertions })) },
   transcript: { script: 'transcript-browser.mjs', specs: transcriptSpecs },

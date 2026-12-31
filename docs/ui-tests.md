@@ -22,7 +22,7 @@ npm run test:web-headless
 npm run test:web-headless -- --suite composer --ui-root /absolute/production-assets
 ```
 
-单引擎或单套件通过只代表所选范围，不代表完整 UI 验收。默认 `--suite all --browser all`，每个浏览器必须执行 `ui-cases.mjs` 的完整场景清单。原有 **19 个输入区、导航和 MCP 场景 + 30 个对话过程场景** 全部保留。与 App 新增 5 个输入区场景组合后，每引擎为 24 + 30，双引擎共 108 个场景。每个引擎、每套场景限时 180 秒；无自动重试。
+单引擎或单套件通过只代表所选范围，不代表完整 UI 验收。默认 `--suite all --browser all`，每个浏览器必须执行 `ui-cases.mjs` 的完整场景清单。每个引擎保留原有 41 个输入区场景和 30 个对话过程场景，新增 6 个首发与恢复场景和 2 个对话过程场景。每个引擎共 47 + 32 个场景，双引擎共执行 158 次。每个引擎、每套场景限时 180 秒；无自动重试。
 
 ## 用例目录
 
@@ -43,6 +43,11 @@ npm run test:web-headless -- --suite composer --ui-root /absolute/production-ass
 | `transcript-paged-recovery` | 跨页恢复草稿、核对作业，完整加载原记录后才允许确认重送，清空后隐藏操作 |
 | `transcript-resend-320` | 仅丢弃的 follow-up 可确认重送，取消保留草稿，孤立预留禁止重试，接纳运行在重载后可查 |
 | `transcript-draft-recovery` | 同文排队仅丢弃项可恢复；附件失效、取消覆盖、双击、清空、跨会话迟到校验均不提交 |
+| `composer-first-model-{empty,deepseek,other,changed}`（4） | 配置或取消保留草稿与附件，首发选中对应提供方，选择失效时不误发，丢回执只核对 |
+| `composer-provider-offline` | 目录离线时可在草稿和设置中重读，保留同名模型的提供方选择 |
+| `composer-provider-repair` | 401 后保存设置不自动重发，双击继续只恢复原失败轮次一次，保留后续草稿与附件 |
+| `opt3-transcript-interruption-320` | 失败卡保留唯一继续操作，检查模型设置位于相邻恢复区域，结果未知时不可继续 |
+| `opt3-transcript-default-live` | 终态前持久化正文替代预览，下一步仍能流式显示相同文本 |
 | `transcript-interruption-320` | 两次刷新保留落盘与未知回执、可展开原记录，仅后续模型错误可继续 |
 | `transcript-session-review` | 待处理离线提示、刷新后空状态、显式正文查询、虚拟时间线跳转早期页且无运行写入 |
 | `transcript-history-anchor` | 10,000 条长对话的全量与分页首屏耗时、字节、游标和翻页锚点偏移不超过 8 CSS 像素 |

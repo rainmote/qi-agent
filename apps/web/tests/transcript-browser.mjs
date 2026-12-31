@@ -30,6 +30,19 @@ async function expandGroups(page) {
     if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
   }
 }
+// Record both phases before the original clear. The assertions below run first.
+async function recordPhase(page, row, phase) {
+  const selector = text => page.locator(text).filter({ hasText: '首条结果' });
+  const screenshot = row.id + '-' + phase + '.png';
+  (row.metrics ??= {})[phase] = {
+    durable: await selector('.message-assistant:not(.is-streaming)').count(),
+    preview: await selector('.is-streaming').count(),
+    outcomes: await page.locator('.run-outcome').count(),
+    screenshot,
+  };
+  await page.screenshot({ path: resolve(output, screenshot), fullPage: true, animations: 'disabled' });
+}
+
 async function notify(page, ...events) {
   await page.evaluate(events => {
     const source = window.sources.findLast(s => !s.closed && s.url.includes('/events?'));
@@ -160,7 +173,8 @@ try {
         assert.equal(await page.getByText('fresh evidence').count(), 0);
       }
       else if (['draft', 'interruption', 'resend'].includes(row.kind)) {
-        await checkRecovery({ page, controls, kind: row.kind, check, dispatch, module });
+        await checkRecovery({ page, controls, kind: row.kind, check, dispatch, module,
+          checkModelSettings: row.id === 'opt3-transcript-interruption-320' });
       } else if (row.kind === 'paged-recovery') {
         const restore = page.getByRole('button', { name: '恢复到草稿' });
         const resend = page.getByRole('button', { name: '原样重送' });
@@ -417,7 +431,27 @@ try {
         await notify(page, ['interaction/resolved', { id: 'gate', revision: 2 }], partial(6, '错误前'),
           ['remote/run-result', { ok: false, error: { message: '模拟请求失败' } }]);
         await page.locator('.timeline .inline-error').filter({ hasText: '模拟请求失败' }).waitFor();
-        await dispatch(page, [{ id: 'clear-stream', seq: events.length + 1, type: 'session/clear', data: {} }]);
+        if (row.id === 'opt3-transcript-default-live') {
+          // A worker can persist the answer before the final idle state or run outcome arrives.
+          await notify(page, partial(7, '首条结果'));
+          await page.locator('.is-streaming').filter({ hasText: '首条结果' }).waitFor();
+          await dispatch(page, [
+            { id: 'start8', seq: events.length + 1, type: 'step/start', data: { step: 8 } },
+            { id: 'reply8', seq: events.length + 2, type: 'message', data: {
+              'run-id': 'ui-run', step: 8, message: { role: 'assistant', content: '首条结果' } } },
+          ]);
+          await page.locator('.message-assistant:not(.is-streaming)').filter({ hasText: '首条结果' }).waitFor();
+          await settle(page);
+          check('durable answer replaces preview before the terminal', await page.getByText('首条结果', { exact: true }).count() === 1);
+          await recordPhase(page, row, 'persisted');
+          await dispatch(page, [{ id: 'start9', seq: events.length + 3, type: 'step/start', data: { step: 9 } }]);
+          await notify(page, partial(8, '首条结果')); await settle(page);
+          check('next step can stream the same text', await page.locator('.is-streaming').filter({ hasText: '首条结果' }).count() === 1);
+          await recordPhase(page, row, 'next-step');
+          await dispatch(page, [{ id: 'clear-stream', seq: events.length + 4, type: 'session/clear', data: {} }]);
+        } else {
+          await dispatch(page, [{ id: 'clear-stream', seq: events.length + 1, type: 'session/clear', data: {} }]);
+        }
         await settle(page);
         assert.equal(await page.locator('[data-row-id="__live-stream__"]').count(), 0, 'clear cancels pending text');
         assert.equal(await input.inputValue(), '保留草稿');

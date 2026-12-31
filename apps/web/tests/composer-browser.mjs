@@ -312,6 +312,152 @@ async function attach(page, name) {
   await page.getByRole('button', { name: `移除 ${name}`, exact: true }).waitFor();
 }
 
+async function firstModelFixture(page, controls, { snapshot }, setup) {
+  const provider = (id, name, configured) => ({ id, name, protocol: 'openai-completions', baseUrl: 'http://127.0.0.1:1/v1',
+    builtin: id !== 'local', apiKeyConfigured: configured, authType: 'api-key', authStatus: configured ? 'configured' : 'missing',
+    models: [{ id: 'deepseek-flash', name: 'Flash' }] });
+  const deepseek = provider('deepseek', 'DeepSeek', ['deepseek', 'changed', 'repair'].includes(setup));
+  const providers = [deepseek, provider('openai', 'OpenAI API', false)];
+  if (setup === 'other') providers.push(provider('local', 'Local', true));
+  const entry = p => ({ id: p.id + '--worker', 'settings-provider-id': p.id, 'provider-name': p.name,
+    model: p.models[0].id, 'display-name': 'Flash' });
+  const target = entry(setup === 'other' ? providers.at(-1) : deepseek);
+  const fallback = entry(providers[1]);
+  controls.modelCatalog = { current: setup === 'repair' ? target : fallback,
+    providers: setup === 'changed' ? [fallback] : [fallback, target] };
+  const respond = (route, result) => route.fulfill({ json: { ok: true, result } });
+  await page.route('**/api/providers', route => {
+    if (route.request().method() === 'GET') return respond(route, { providers, presets: [] });
+    controls.providerSaves++;
+    const { id, apiKey } = route.request().postDataJSON();
+    assert.equal(id, 'deepseek'); assert.equal(apiKey, 'fixture-only');
+    Object.assign(deepseek, { apiKeyConfigured: true, authStatus: 'configured' });
+    return respond(route, { ...deepseek, reload: { scope: 'open-web-sessions', applied: setup === 'repair' ? ['A'] : [], failures: [] } });
+  });
+  const workerSnapshot = () => ({ ...snapshot('A', 0), models: controls.modelCatalog });
+  const selections = [];
+  await page.route('**/api/sessions/A/rpc*', route => {
+    const { method, params } = route.request().postDataJSON();
+    if (method === 'session.snapshot') return respond(route, workerSnapshot());
+    if (method !== 'model.select') return route.fallback();
+    selections.push(params.provider);
+    controls.modelCatalog.current = controls.modelCatalog.providers.find(model => model.id === params.provider);
+    return respond(route, controls.modelCatalog.current);
+  });
+  return { workerSnapshot, selections, target };
+}
+
+async function checkFirstModel(page, controls, module, { setup }) {
+  const { base, sessions, workspaceId, settle } = module;
+  const { workerSnapshot, selections, target } = await firstModelFixture(page, controls, module, setup);
+  controls.sessions = [];
+  controls.dropSubmit = true;
+  const creates = [], receipts = [];
+  await page.route('**/api/sessions', route => {
+    creates.push(route.request().postDataJSON()); controls.sessions = [sessions[0]];
+    return route.fulfill({ json: { ok: true, result: { session: sessions[0], snapshot: workerSnapshot() } } });
+  });
+  page.on('request', request => { if (request.url().includes('/operations/')) receipts.push(new URL(request.url()).pathname); });
+  const input = page.locator('.composer textarea');
+  const button = name => page.getByRole('button', { name, exact: true });
+  const trigger = page.locator('.model-trigger').filter({ hasText: `${target['provider-name']} / Flash` });
+  await page.goto(base);
+  await input.fill('首条任务'); await attach(page, 'task.txt');
+  await page.locator('.preset-trigger:enabled').waitFor(); await settle(page);
+  assert.equal(await page.getByRole('dialog').count(), 0);
+  if (setup === 'empty') {
+    assert.ok(await button('配置模型').isVisible(), 'Unconfigured draft must expose setup next to send');
+    await button('配置模型').click();
+    await button('编辑 DeepSeek (deepseek)').waitFor(); await button('关闭设置').click();
+    assert.equal(await input.inputValue(), '首条任务');
+    await input.press('Enter'); await button('编辑 DeepSeek (deepseek)').click();
+    await page.getByLabel('API 密钥', { exact: true }).fill('fixture-only'); await button('保存').click();
+    await page.getByText(/配置已保存/).waitFor();
+  } else {
+    assert.ok(await trigger.isVisible(), `Draft must identify ${target['provider-name']} before first send`);
+    await trigger.click();
+    await page.getByRole('menuitem', { name: '管理模型' }).click();
+    await page.locator('.provider-settings-panel').waitFor();
+  }
+  await button('关闭设置').click(); await trigger.waitFor(); await settle(page);
+  assert.ok(await trigger.locator('.model-trigger-name').isVisible(), 'Show the configured provider on narrow drafts too');
+  assert.ok(await page.evaluate(() => {
+    const buttons = [...document.querySelectorAll('.composer-footer button')].map(b => b.getBoundingClientRect());
+    return buttons.every((b, i) => b.right <= innerWidth && b.left >= (i ? buttons[i - 1].right : 0));
+  }), 'Draft controls must not overlap');
+  assert.equal(controls.providerSaves, setup === 'empty' ? 1 : 0);
+  assert.deepEqual([creates.length, selections.length, controls.submissions.length], [0, 0, 0]);
+  assert.equal(await input.inputValue(), '首条任务'); assert.ok(await button('移除 task.txt').isVisible());
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  if (setup === 'other') await button('发送消息').evaluate(node => { node.click(); node.click(); });
+  else await input.press('Enter');
+  if (setup === 'changed') {
+    await page.getByText(/所选模型已不可用/).waitFor();
+    assert.deepEqual([creates.length, selections.length, controls.submissions.length], [1, 0, 0]);
+    assert.equal(await input.inputValue(), '首条任务'); assert.ok(await button('移除 task.txt').isVisible());
+    return;
+  }
+  await button('核对结果').waitFor();
+  assert.deepEqual(creates, [{ workspaceId, presetId: 'standard' }]);
+  assert.deepEqual(selections, [target.id]); assert.equal(controls.submissions.length, 1);
+  const first = controls.submissions[0];
+  assert.equal(first.params.message[0].text, '首条任务'); assert.equal(first.params.message[1].id, 'fixture-upload-1');
+  assert.deepEqual(await readJournal(page, workspaceId, 'A'), first);
+  await input.fill('接下来'); await input.press('Enter'); await button('核对结果').click();
+  await button('核对结果').waitFor({ state: 'hidden' }); await settle(page);
+  assert.deepEqual(receipts, [`/api/sessions/A/operations/${first.commandId}`]);
+  assert.equal(await input.inputValue(), '接下来'); assert.equal(controls.uploads.length, 1); assert.equal(controls.submissions.length, 1);
+}
+
+async function checkProviderOffline(page, controls, { base, settle }) {
+  controls.sessions = [];
+  let online = false, creates = 0;
+  const providers = ['deepseek', 'local'].map(id => ({ id, name: id, authStatus: 'configured', apiKeyConfigured: true,
+    authType: 'api-key', models: [{ id: 'shared', name: 'Shared' }], protocol: 'openai-completions', baseUrl: 'http://127.0.0.1:1/v1' }));
+  await page.route('**/api/providers', route => online ? route.fulfill({ json: { ok: true, result: { providers, presets: [] } } }) : route.abort());
+  await page.route('**/api/sessions', route => { creates++; return route.abort(); });
+  const button = name => page.getByRole('button', { name, exact: true });
+  await page.goto(base);
+  const input = page.locator('.composer textarea'); await input.fill('待发送'); await attach(page, 'offline.txt');
+  await page.locator('.preset-trigger:enabled').waitFor(); await settle(page);
+  assert.ok(await button('重新读取').isVisible(), 'retry the failed directory read without a reload');
+  online = true; await button('重新读取').click();
+  const trigger = page.locator('.model-trigger');
+  await trigger.filter({ hasText: 'deepseek / Shared' }).click(); await page.locator('[data-pane=model]').click();
+  await page.getByRole('menuitemradio', { name: 'local / Shared' }).click();
+  await trigger.filter({ hasText: 'local / Shared' }).click(); online = false;
+  await page.getByRole('menuitem', { name: '管理模型' }).click(); await page.locator('.provider-settings-panel .form-error').waitFor();
+  online = true; await button('重新读取').click(); await button('编辑 local (local)').waitFor();
+  await button('关闭设置').click(); await settle(page);
+  assert.match(await trigger.getAttribute('aria-label'), /local \/ Shared/);
+  assert.equal(await input.inputValue(), '待发送'); assert.ok(await button('移除 offline.txt').isVisible());
+  assert.deepEqual([creates, controls.uploads.length, controls.submissions.length], [0, 1, 0]);
+}
+
+async function checkProviderRepair(page, controls, module) {
+  const { workerSnapshot } = await firstModelFixture(page, controls, module, 'repair');
+  controls.snapshotOverride = { ...workerSnapshot(), events: [
+    { type: 'agent/run/start', data: { 'run-id': 'failed-first' } },
+    { type: 'message', data: { message: { role: 'user', content: '首条任务' } } },
+    { type: 'agent/run/end', data: { 'run-id': 'failed-first', status: 'failed', reason: 'provider-error', error: 'HTTP 401' } },
+  ].map((e, i) => ({ ...e, id: 'event-' + i, seq: i + 1, at: '2026-11-01T01:00:00Z' })) };
+  const button = name => page.getByRole('button', { name, exact: true });
+  await page.goto(module.base);
+  const input = page.locator('.composer textarea'); await input.fill('后续草稿'); await attach(page, 'later.txt');
+  await button('继续生成').waitFor();
+  assert.ok(await button('检查模型设置').isVisible(), 'Provider failure must offer model settings before retry');
+  await button('检查模型设置').click();
+  await button('编辑 DeepSeek (deepseek)').click(); await page.getByLabel('API 密钥', { exact: true }).fill('fixture-only');
+  await button('保存').click(); await page.getByText(/配置已保存/).waitFor(); await button('关闭设置').click();
+  assert.equal(controls.providerSaves, 1); assert.equal(controls.submissions.length, 0);
+  assert.equal(await input.inputValue(), '后续草稿');
+  await button('继续生成').evaluate(node => { node.click(); node.click(); });
+  await page.getByText('已请求继续生成', { exact: true }).waitFor(); await module.settle(page);
+  assert.deepEqual(controls.submissions.map(s => s.params), [{ message: '继续生成', options: { 'continuation-of': 'failed-first' } }]);
+  assert.equal(await input.inputValue(), '后续草稿'); assert.ok(await button('移除 later.txt').isVisible());
+  assert.equal(controls.uploads.length, 1);
+}
+
 async function checkFirstRejection(page, controls, { base, workspaceId, open, gate, settle }) {
   const input = page.locator('.session-view .composer textarea');
   const button = name => page.getByRole('button', { name, exact: true });
@@ -1087,6 +1233,8 @@ try {
   report.browserVersion = browser.version();
   const { fixture, snapshot, base, errors } = module;
   const checks = new Map([
+    ...specs.filter(spec => spec.setup).map(spec => [spec.id, checkFirstModel]),
+    ['composer-provider-repair', checkProviderRepair], ['composer-provider-offline', checkProviderOffline],
     ['composer-first-rejection', checkFirstRejection], ['composer-scoped-drafts', checkScopedDrafts],
     ['composer-dispatch-guard', checkDispatchGuard], ['composer-first-snapshot', checkFirstSnapshot],
     ['composer-unknown-admission', checkAdmission], ['runtime-context-idle', checkContextIdle],
@@ -1125,6 +1273,14 @@ try {
         else {
           await checkSidebarProjects(page, controls, module, row.width);
           if (row.width === 1440) await checkDuplicateId(page, controls, module);
+        }
+        if (row.setup || row.id.startsWith('composer-provider-')) {
+          row.metrics = {
+            providerSaves: controls.providerSaves, uploads: controls.uploads.length,
+            submissions: controls.submissions.map(({ method, params }) => ({
+              method, continuationOf: params.options?.['continuation-of'] ?? null,
+            })),
+          };
         }
         row.assertions = Object.fromEntries(row.assertions.map(name => [name, true]));
         row.screenshot = row.id + '.png';
@@ -1311,8 +1467,10 @@ try {
   }
   report.errors.push(...errors);
   assert(!interrupted, 'Run interrupted');
-  assert.equal(report.cases.length, 41);
-  assert(report.cases.every(row => row.status === 'PASS'), 'All 41 scenarios must pass');
+  const firstRun = report.cases.filter(row => row.id.startsWith('composer-first-model-') || row.id.startsWith('composer-provider-'));
+  assert.equal(report.cases.length - firstRun.length, 41);
+  assert.equal(firstRun.length, 6);
+  assert(report.cases.every(row => row.status === 'PASS'), 'All 47 scenarios must pass');
   assert.deepEqual(report.errors, []);
   report.status = 'PASS';
 } catch (error) { report.status = 'FAIL'; report.error = String(error.stack || error); }
