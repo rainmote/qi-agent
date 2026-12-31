@@ -5,7 +5,12 @@ import { ComposerStats } from "./ComposerStats";
 import { uiText as t } from "./i18n";
 import { desktopDirectory } from "./desktop-directory";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { uncertainOperation, type PendingOperation, api, type Bootstrap } from "./api";
+import { uncertainOperation, api, isMessageTurn } from "./api";
+import { sameSession, visibleGroups, type SessionIdentity } from "./session-directory";
+import { useSessionNavigation, writeNavigation, type NavigationMode } from "./use-session-navigation";
+import { useCatalogQueue, useWebStartup } from "./use-web-startup";
+import { LoadingSkeleton, LoadFailure } from "./StartupStatus";
+export { defaultPresetId, selectablePresets } from "./use-web-startup";
 import { availableChoice, isModelEntry, modelLabel, readModelChoice, saveModelChoice } from "./model-choice";
 import { RequestScope } from "./request-scope";
 import { BrandMark } from "./BrandMark";
@@ -22,9 +27,16 @@ import { WorkspaceLinkProvider } from "./WorkspaceLinks";
 import { resendSource } from "./resend";
 import { draftDisabledReason, recoverDraft } from "./draft-recovery";
 import type { DurableEvent } from "./types";
-import { applyHostEvent, fromSnapshot, prependHistory, staleSnapshot, type Projection } from "./projection";
+import { useSessionEvents, useSessionProjection } from "./use-session-events";
+import { useSessionRuntime } from "./use-session-runtime";
+import { useProviderReload } from "./use-provider-reload";
+import { useDraftModels } from "./use-draft-models";
+import { wasReloaded } from "./provider-reload";
+import { fromSnapshot, prependHistory, staleSnapshot } from "./projection";
 import { Timeline } from "./Timeline";
-import { continuableRun, isContinuationRequest } from "./run-continuation";
+import { canDispatch, prepareDraft, turnRequest } from "./session-submission";
+import { useSubmissionRecovery } from "./use-submission-recovery";
+import { continuableRun } from "./run-continuation";
 import { RunOverview } from "./RunOverview";
 import { SubagentMenu, SubagentPanel } from "./SubagentPanel";
 import { collapseTiming, foldedReplies, transcriptView, type CollapseTiming, type FoldedReplies, type TranscriptView } from "./transcript-display";
@@ -34,50 +46,23 @@ import { DesktopBrowser } from "./DesktopBrowser";
 import { TerminalPanel } from "./TerminalPanel";
 import { officeCancellationEvent } from "./office-result";
 import { corePreview } from "./desktop-edition";
-import { ComposerAttachments, ComposerReferences, type AttachmentRef } from "./ComposerAttachments";
+import { ComposerAttachments, ComposerReferences } from "./ComposerAttachments";
 import { AutomationPanel } from "./AutomationPanel";
 import { OrchestrationPanel } from "./OrchestrationPanel";
 import { PluginPanel } from "./PluginPanel";
 import type { PluginSlot } from "./PluginSlots";
-import type { AgentPresetSummary, ContextStatus, HostEvent, ModelEntry, PolicyStatus, RuntimeStatus, SessionSnapshot, SessionSummary, SubagentStatus, Workspace } from "./types";
+import type { AgentPresetSummary, ModelEntry, PolicyStatus, RuntimeStatus, SessionSnapshot, SessionSummary, Workspace } from "./types";
 
 type Theme = "dark" | "light" | "system";
 type ConversationView = "chat" | "trajectory";
 type CommandResult = { output?: unknown; error?: string; ui?: string };
 type AgentPresetId = string;
-type NavigationMode = "push" | "replace" | "restore";
 
 function workbenchControls(panel: HTMLElement): HTMLElement[] {
   return [...panel.querySelectorAll<HTMLElement>("button, input, select, textarea, a[href], summary, iframe, [tabindex]")]
     .filter(element => element.tabIndex >= 0 && !element.matches(":disabled")
       && !element.closest("[inert], [data-focus-boundary]") && element.getClientRects().length > 0
       && getComputedStyle(element).visibility !== "hidden");
-}
-
-function writeNavigation(workspaceId: string | null, sessionId: string | null, mode: NavigationMode) {
-  if (!workspaceId || mode === "restore") return;
-  const url = new URL(window.location.href);
-  const route = new URLSearchParams({ workspace: workspaceId });
-  if (sessionId) route.set("session", sessionId);
-  url.hash = route.toString();
-  if (url.href !== window.location.href) window.history[mode === "push" ? "pushState" : "replaceState"](null, "", url);
-}
-
-type SessionIdentity = Pick<SessionSummary, "workspaceId" | "id">;
-function sameSession(a?: SessionIdentity | null, b?: SessionIdentity | null) {
-  return !!a && !!b && a.workspaceId === b.workspaceId && a.id === b.id;
-}
-
-function readNavigation(data: Bootstrap) {
-  const route = new URLSearchParams(window.location.hash.slice(1));
-  const requestedWorkspace = route.get("workspace");
-  const workspaceId = data.workspaces.find(workspace => workspace.id === requestedWorkspace)?.id || data.activeWorkspaceId;
-  const sessions = data.catalogs.find(catalog => catalog.workspaceId === workspaceId)?.sessions || [];
-  const requestedSession = route.get("session");
-  const explicit = route.has("workspace") || route.has("session");
-  const session = explicit ? sessions.find(entry => entry.workspaceId === (requestedWorkspace ?? workspaceId)
-    && entry.id === requestedSession) : sessions.find(entry => entry.workspaceId === workspaceId);
-  return { workspaceId, session, missing: Boolean((requestedWorkspace && requestedWorkspace !== workspaceId) || (requestedSession && !session)) };
 }
 
 function sessionAge(at: string | null | undefined): string {
@@ -113,16 +98,6 @@ export function commandOutputNotice(output: unknown): string {
 export function matchingCommands(commands: RuntimeStatus["commands"] | undefined, composer: string) {
   if (!commands || !composer.startsWith("/") || /\s/.test(composer)) return [];
   return commands.filter((command) => `/${command.name}`.startsWith(composer)).slice(0, 7);
-}
-
-export function selectablePresets(presets: AgentPresetSummary[]): AgentPresetSummary[] {
-  return presets.filter((preset) => !preset.broken).sort((left, right) =>
-    (left.order ?? Number.MAX_SAFE_INTEGER) - (right.order ?? Number.MAX_SAFE_INTEGER)
-      || left.name.localeCompare(right.name, "zh-CN"));
-}
-
-export function defaultPresetId(presets: AgentPresetSummary[]): string | null {
-  return presets.find((preset) => preset.id === "standard")?.id || presets[0]?.id || null;
 }
 
 export function creatorDraftPresetId(presets: AgentPresetSummary[]): string | null {
@@ -201,7 +176,6 @@ export function App() {
     document.body.style.setProperty("--qi-code-font-size", `${preferences.codeFontSize}px`);
     document.body.style.setProperty("--qi-terminal-font-size", `${preferences.terminalFontSize}px`);
   }, [preferences]);
-  const started = useRef(false);
   const sidebarElement = useRef<HTMLElement>(null);
   const mainElement = useRef<HTMLElement>(null);
   const workbenchElement = useRef<HTMLElement>(null);
@@ -215,53 +189,39 @@ export function App() {
   const [stopRequestPending, setStopRequestPending] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
   const noticeTimer = useRef<number | null>(null);
-  const [bootstrap, setBootstrap] = useState<Bootstrap | null>(null);
-  const bootstrapNavigation = useRef<{ workspaceId: string | null; sessionId: string | null } | null>(null);
-  const [presets, setPresets] = useState<AgentPresetSummary[]>([]);
+  const { bootstrap, metadataFailed, loadMetadata, presets, pendingPreset, setPendingPreset,
+    presetsFailed, loadPresets, refreshCatalog, confirmSession } = useWebStartup();
+  const selectedPreset = presets.find(preset => preset.id === pendingPreset);
+  const canCreate = !!selectedPreset;
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<SessionSummary | null>(null);
   const activeIdentity = useRef<SessionIdentity | null>(null);
-  activeIdentity.current = activeSession;
   const [draftSession, setDraftSession] = useState<SessionSummary | null>(null);
   const [reviewLocation, setLocation] = useState<{ row: string }>();
-  const [projection, setProjection] = useState<Projection | null>(null);
-  const [runtime, setRuntime] = useState<RuntimeStatus | null>(null);
-  const [subagents, setSubagents] = useState<SubagentStatus | null>(null);
+  const { projection, setProjection, live: liveProjection } = useSessionProjection();
   const [models, setModels] = useState<SessionSnapshot["models"]>(null);
-  const [policy, setPolicy] = useState<PolicyStatus | null>(null);
-  const [contextStatus, setContextStatus] = useState<ContextStatus | null>(null);
-  const [connected, setConnected] = useState(false);
   const [viewRevision, setViewRevision] = useState(0);
   const viewScope = useRef(new RequestScope());
-  const runtimeRequest = useRef(0);
-  const childRequest = useRef(0);
+  const sessionRuntime = useSessionRuntime(activeIdentity, viewScope.current);
+  const { runtime, setRuntime, subagents, clearChildren, contextStatus, applyContext, contextScope,
+    policy, setPolicy, pendingPolicy, setPendingPolicy, policyScope, loadContext, loadRuntime } = sessionRuntime;
   const navigationScope = useRef(new RequestScope());
-  const catalogScopes = useRef(new Map<string, RequestScope>());
-  const catalogScope = useCallback((id: string) => {
-    if (!catalogScopes.current.has(id)) catalogScopes.current.set(id, new RequestScope());
-    return catalogScopes.current.get(id)!;
-  }, []);
   const modelScope = useRef(new RequestScope());
-  const policyScope = useRef(new RequestScope());
   const captureOperation = () => {
     const view = viewScope.current.capture();
     const navigation = navigationScope.current.capture();
     return () => view() && navigation();
   };
   const [busy, setBusy] = useState(false);
+  // Block a second click before React commits busy, without locking a new view.
+  const sendInFlight = useRef<(() => boolean) | null>(null);
   const continuationInFlight = useRef(false);
   const continuedRuns = useRef(new Set<string>());
-  const [pendingOperation, setPendingOperation] = useState<PendingOperation | null>(null);
+  const { composer, setComposer, attachments, setAttachments, selectEditor, submitTurn, pendingOperation,
+    setPendingOperation, operationMissing, reconcile, restoreFailure } = useSubmissionRecovery(activeSession || draftSession, activeIdentity);
   const [officeCancellationBusy, setOfficeCancellationBusy] = useState(false);
   useEffect(() => { setOfficeCancellationBusy(false); }, [pendingOperation?.commandId]);
-  const [operationMissing, setOperationMissing] = useState(false);
   const openingCursor = useRef<string | undefined>(undefined);
-  const [composer, setComposer] = useState("");
-  const restoredText = useRef<string | null>(null);
-  useLayoutEffect(() => {
-    if (composer !== restoredText.current) restoredText.current = null;
-  }, [composer]);
-  const [attachments, setAttachments] = useState<AttachmentRef[]>([]);
   const [uploading, setUploading] = useState(false);
   const [workbench, setWorkbench] = useState<"files" | "browser" | "terminal" | "automation" | "plugins" | "orchestration" | null>(null);
   const [browserNewTabSerial, setBrowserNewTabSerial] = useState(0);
@@ -275,8 +235,6 @@ export function App() {
   const [commandIndex, setCommandIndex] = useState(0);
   const [pendingModel, setPendingModel] = useState<string | null>(null);
   const [pendingThinking, setPendingThinking] = useState<string | null>(null);
-  const [pendingPolicy, setPendingPolicy] = useState<PolicyStatus["mode"] | null>(null);
-  const [pendingPreset, setPendingPreset] = useState<AgentPresetId>("standard");
   const [sidebarCollapsed, setSidebarCollapsed] = useState(() =>
     (localStorage.getItem("qi-agent.sidebar") || localStorage.getItem("dao.sidebar")) === "collapsed");
   const [mobileSidebar, setMobileSidebar] = useState(false);
@@ -331,7 +289,36 @@ export function App() {
     };
   }, [workbench, workspaceId]);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"general" | "models" | null>(null);
+  const settingsOpen = settingsTab !== null;
+  const setSettingsOpen = (open: boolean) => setSettingsTab(open ? "general" : null);
+  const openModelSettings = () => setSettingsTab("models");
+  const standardDraft = !activeSession && !!workspaceId && selectedPreset?.id === "standard" && selectedPreset.trust === "system";
+  const draftModels = useDraftModels(standardDraft, models, pendingModel);
+  const menu = draftModels.catalog || models;
+  const selectedModel = menu?.providers.find(entry => entry.id === pendingModel) || menu?.current || null;
+  const priorChoice = models?.providers.find(entry => entry.id === pendingModel);
+  const sameModel = selectedModel && (selectedModel.id === pendingModel || (priorChoice && availableChoice([selectedModel], priorChoice)));
+  const selectedThinking = sameModel && selectedModel?.["thinking-levels"]?.includes(pendingThinking || "")
+    ? pendingThinking : selectedModel?.["thinking-level"];
+  const providerViewCurrent = captureOperation();
+  const providerReload = useProviderReload(bootstrap, async (current, receipt) => {
+    if (!activeSession) draftModels.refresh();
+    const source = activeSession || draftSession;
+    // model.list can reconnect a detached worker. Only refresh the view that
+    // received this update, never a failed target or a same-ID neighbour.
+    if (!source || !providerViewCurrent() || (receipt && !wasReloaded(receipt, source))) return;
+    const modelCurrent = modelScope.current.capture();
+    const next = await api.rpc<{ current: ModelEntry | null; providers: ModelEntry[] }>(source.id, "model.list", {}, source.workspaceId);
+    if (!current() || !providerViewCurrent() || !modelCurrent()) return;
+    setModels(next);
+    const selected = (activeSession ? next.providers.find(entry => entry.id === pendingModel)
+      : availableChoice(next.providers, selectedModel)) || next.current;
+    setPendingModel(selected?.id || null);
+    if (selected?.id !== pendingModel || !selected?.["thinking-levels"]?.includes(pendingThinking || "")) {
+      setPendingThinking(selected?.["thinking-level"] || null);
+    }
+  });
   const [settingsInitialFocus, setSettingsInitialFocus] = useState<string>();
   useEffect(() => { if (!settingsOpen) setSettingsInitialFocus(undefined); }, [settingsOpen]);
   const [shortcutsOpen, setShortcutsOpen] = useState(false), shortcutsReturnToSettings = useRef(false);
@@ -368,7 +355,6 @@ export function App() {
   const [sortBy, setSortBy] = useState<"recent" | "name">("recent");
   const [viewMenuOpen, setViewMenuOpen] = useState(false);
   const [sessionMenu, setSessionMenu] = useState<SessionIdentity | null>(null);
-  const [failedCatalog, setFailedCatalog] = useState<string | null>(null);
   const [conversationView, setConversationView] = useState<ConversationView>("chat");
   const [theme, setTheme] = useState<Theme>(() =>
     ((localStorage.getItem("qi-agent.theme") || localStorage.getItem("dao.theme")) as Theme | null)
@@ -378,7 +364,7 @@ export function App() {
   const [approvalError, setApprovalError] = useState<{ key: string; message: string } | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  useEffect(() => { setAttachments([]); setUploading(false); setWorkbench(null); }, [workspaceId, activeSession?.id]);
+  useEffect(() => { setUploading(false); setWorkbench(null); }, [workspaceId, activeSession?.id]);
   useEffect(() => {
     let active = true; setPluginSlots([]);
     if (activeSession) void api.rpc<{ slots: PluginSlot[] }>(activeSession.id, "plugins.ui-slots", {}, activeSession.workspaceId)
@@ -387,20 +373,9 @@ export function App() {
   }, [workspaceId, activeSession?.id, workbench]);
 
   // Review belongs to the active workspace, independent of the sidebar filter.
-  const reviewSessions = bootstrap?.catalogs.find(catalog => catalog.workspaceId === workspaceId)?.sessions;
-  const workspaceGroups = useMemo(() => {
-    if (!bootstrap) return [];
-    const needle = search.trim().toLocaleLowerCase();
-    const catalogs = new Map(bootstrap.catalogs.map(catalog => [catalog.workspaceId, catalog.sessions]));
-    return bootstrap.workspaces.map(workspace => {
-      const sessions = (catalogs.get(workspace.id) || []).filter(session => session.workspaceId === workspace.id &&
-        (!needle || `${session.name || ""} ${session.label || ""}`.toLocaleLowerCase().includes(needle)));
-      sessions.sort(sortBy === "name"
-        ? (a, b) => String(a.name).localeCompare(String(b.name), "zh-CN")
-        : (a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt)));
-      return { workspace, sessions };
-    }).filter(group => !needle || group.sessions.length);
-  }, [bootstrap, search, sortBy]);
+  const currentCatalog = bootstrap?.catalogs.find(catalog => catalog.workspaceId === workspaceId);
+  const reviewSessions = currentCatalog?.sessions;
+  const workspaceGroups = useMemo(() => bootstrap ? visibleGroups(bootstrap, search, sortBy) : [], [bootstrap, search, sortBy]);
   const runSummary = useMemo(() => {
     const durationMs = projection?.summary.durationMs || 0;
     const timing = durationMs > 0 ? t("工具累计耗时 {0}s · ", (durationMs / 1_000).toFixed(1)) : "";
@@ -419,7 +394,6 @@ export function App() {
     const session = activeIdentity.current;
     if (uncertainOperation(error) && session) {
       setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
-      setOperationMissing(false);
     }
     flashNotice(error instanceof Error ? error.message : t("操作失败"), 5_000);
   }, [flashNotice]);
@@ -440,38 +414,6 @@ export function App() {
     query.addEventListener("change", apply);
     return () => query.removeEventListener("change", apply);
   }, [theme]);
-
-  const loadRuntime = useCallback(async (session: SessionIdentity) => {
-    const { id, workspaceId } = session;
-    // A delayed command continuation for another session must not invalidate
-    // the active session's newer read by advancing its request generation.
-    if (!sameSession(activeIdentity.current, session)) return;
-    const request = ++runtimeRequest.current;
-    const children = ++childRequest.current;
-    const current = viewScope.current.capture();
-    const policyCurrent = policyScope.current.capture();
-    const fallbackPolicy: PolicyStatus = {
-      // Workers that predate policy.status still use agent.edn's shipped
-      // :allow default. Keep their composer truthful while they age out.
-      mode: "allow",
-      modes: [
-        { id: "deny", label: "Read Only" },
-        { id: "ask", label: "Workspace Write" },
-        { id: "allow", label: "Full Access" },
-      ],
-    };
-    const [runtimeStatus, subagentStatus, policyStatus, context] = await Promise.all([
-      api.rpc<RuntimeStatus>(id, "runtime.status", {}, workspaceId),
-      api.rpc<SubagentStatus>(id, "subagent.status", {}, workspaceId),
-      api.rpc<PolicyStatus>(id, "policy.status", {}, workspaceId).catch(() => fallbackPolicy),
-      api.rpc<ContextStatus | null>(id, "context.status", {}, workspaceId).catch(() => null),
-    ]);
-    if (!current() || !sameSession(activeIdentity.current, session) || request !== runtimeRequest.current) return;
-    setRuntime(runtimeStatus);
-    if (context) setContextStatus(current => current || context);
-    if (children === childRequest.current) setSubagents(subagentStatus);
-    if (policyCurrent()) setPolicy(policyStatus);
-  }, []);
 
   const showDraftModels = useCallback((catalog: SessionSnapshot["models"], choice = readModelChoice(), effort: string | null = null) => {
     const preferred = availableChoice(catalog?.providers || [], choice);
@@ -496,41 +438,35 @@ export function App() {
   };
 
   const acceptSnapshot = useCallback((snapshot: SessionSnapshot, switchingWorkspace = false) => {
-    const prior = switchingWorkspace ? null : latestDraft.current.projection;
+    const prior = switchingWorkspace ? null : liveProjection.current;
     if (staleSnapshot(snapshot, prior)) return;
     if (prior?.sessionId === snapshot.session_id && snapshot.history && prior.history &&
         snapshot.history.generation !== prior.history.generation) {
-      ++childRequest.current;
-      setSubagents(null);
+      clearChildren();
       setLocation(undefined);
       if (activeIdentity.current) void loadRuntime(activeIdentity.current).catch(showError);
     }
     setProjection(current => fromSnapshot(snapshot, switchingWorkspace ? null : current));
     setModels(snapshot.models);
     setPolicy(snapshot.policy || null);
-    setContextStatus(snapshot.context || null);
+    applyContext(snapshot.context || null);
     setPendingModel(snapshot.models?.current?.id || null);
     setPendingThinking(snapshot.models?.current?.["thinking-level"] || null);
     setPendingPolicy(snapshot.policy?.mode || null);
     trust.setStatus(snapshot.trust || null);
-  }, [loadRuntime, showError]);
+  }, [loadRuntime, showError, applyContext, clearChildren]);
 
-  const acceptOpen = useCallback((session: SessionSummary, snapshot: SessionSnapshot, eventCursor?: string, navigation: NavigationMode = "push") => {
+  const applyOpen = useCallback((session: SessionSummary, snapshot: SessionSnapshot, eventCursor?: string,
+    navigation: NavigationMode = "push", fromDraft = false) => {
     trust.reset(); stopInFlight.current = false; setStopping(false); setStopRequestPending(false); setStopError(null);
     setLocation(undefined);
-    setFailedCatalog(null);
     openingCursor.current = eventCursor;
     setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
-    setOperationMissing(false);
     viewScope.current.advance();
     setViewRevision((revision) => revision + 1);
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
-    setRuntime(null); setSubagents(null);
-    // An unedited recovery belongs only to its source conversation.
-    if (workspaceId !== session.workspaceId || (!sameSession(activeIdentity.current, session) && restoredText.current !== null)) {
-      setComposer("");
-      restoredText.current = null;
-    }
+    setRuntime(null); clearChildren();
+    selectEditor(session.workspaceId, session.id, fromDraft);
     activeIdentity.current = session;
     setActiveSession(session);
     setDraftSession(null);
@@ -540,22 +476,11 @@ export function App() {
     setSessionMenu(null);
     setNotice(null);
     setConversationView("chat");
-    // A confirmed create/fork must be restorable before the slower catalog
-    // refresh returns. Only register it inside an already allowed workspace.
-    catalogScope(session.workspaceId).advance();
-    setBootstrap(current => {
-      if (!current?.workspaces.some(workspace => workspace.id === session.workspaceId)) return current;
-      const catalog = current.catalogs.find(catalog => catalog.workspaceId === session.workspaceId);
-      const nextCatalog = { workspaceId: session.workspaceId, sessions: catalog?.sessions.some(entry => entry.id === session.id)
-        ? catalog.sessions.map(entry => entry.id === session.id ? session : entry)
-        : [session, ...(catalog?.sessions || [])] };
-      return { ...current, catalogs: catalog ? current.catalogs.map(entry => entry === catalog ? nextCatalog : entry)
-        : [...current.catalogs, nextCatalog] };
-    });
+    confirmSession(session);
     writeNavigation(session.workspaceId, session.id, navigation);
     const current = viewScope.current.capture();
     void loadRuntime(session).catch((error) => { if (current()) showError(error); });
-  }, [acceptSnapshot, loadRuntime, showError, catalogScope, workspaceId]);
+  }, [acceptSnapshot, loadRuntime, showError, confirmSession, workspaceId, clearChildren, selectEditor]);
 
   const openReview = async (item: ReviewItem) => {
     if (workspaceId !== item.workspaceId) return;
@@ -567,7 +492,7 @@ export function App() {
       if (opened.session.workspaceId !== item.workspaceId || opened.session.id !== item.sessionId || opened.snapshot.session_id !== item.sessionId)
         throw new Error(t("会话已不可用"));
       const located = await locateReview(item, opened.snapshot, current);
-      if (!current() || staleSnapshot(located.snapshot, latestDraft.current.projection)) throw new Error(t("记录已变化，请刷新后重试。"));
+      if (!current() || staleSnapshot(located.snapshot, liveProjection.current)) throw new Error(t("记录已变化，请刷新后重试。"));
       acceptOpen(opened.session, located.snapshot, opened.eventCursor);
       setWorkbench(null);
       setLocation({ row: located.row });
@@ -579,140 +504,36 @@ export function App() {
     finally { if (current()) setBusy(false); }
   };
 
-  const openSession = useCallback(async (session: SessionSummary, navigation: NavigationMode = "push", initialRouteCurrent?: () => boolean) => {
-    const current = navigationScope.current.advance();
-    trust.reset();
-    setBusy(true);
-    try {
-      const opened = await api.openSession(session.id, session.workspaceId);
-      if (current() && (!initialRouteCurrent || initialRouteCurrent())) {
-        if (!sameSession(opened.session, session) || opened.snapshot.session_id !== session.id) throw new Error(t("会话已不可用"));
-        acceptOpen(opened.session, opened.snapshot, opened.eventCursor, navigation);
-      }
-    } catch (error) { if (current()) showError(error); }
-    finally { if (current()) setBusy(false); }
-  }, [acceptOpen, showError]);
-
-  useEffect(() => {
-    if (started.current) return;
-    started.current = true;
-    void Promise.all([api.bootstrap(), api.listPresets()]).then(([data, discovered]) => {
-      const available = selectablePresets(discovered);
-      const initialPreset = defaultPresetId(available);
-      if (!initialPreset) throw new Error(t("没有可用的 Agent 模式"));
-      setBootstrap(data);
-      setPresets(available);
-      setPendingPreset(initialPreset);
-      const route = readNavigation(data);
-      bootstrapNavigation.current = { workspaceId: route.workspaceId, sessionId: route.session?.id || null };
-      setWorkspaceId(route.workspaceId);
-      if (route.session) void openSession(route.session, "replace", () => {
-        const current = readNavigation(data);
-        return !current.missing && current.workspaceId === route.workspaceId && current.session?.id === route.session?.id;
-      });
-      else {
-        writeNavigation(route.workspaceId, null, "replace");
-        const saved = readModelChoice();
-        if (saved) {
-          const source = data.catalogs.find(catalog => catalog.workspaceId === route.workspaceId)?.sessions[0];
-          if (source) {
-            const current = captureOperation(), modelCurrent = modelScope.current.capture();
-            void api.rpc<SessionSnapshot["models"]>(source.id, "model.list", {}, source.workspaceId).then(catalog => {
-              if (current() && modelCurrent()) showDraftModels(catalog);
-            }).catch(error => { if (current()) showError(error); });
-          } else showDraftModels({ current: saved, providers: [saved] });
-        }
-      }
-      if (route.missing) flashNotice(t("历史位置中的会话或工作区已不可用，请重新选择。"), 8_000);
-    }).catch(showError);
-  }, [loadRuntime, openSession, showError, flashNotice, showDraftModels]);
-
-  useEffect(() => {
-    if (!activeSession) { setConnected(false); return; }
-    setConnected(false);
-    let disposed = false;
-    const view = viewScope.current.capture();
-    const currentSession = () => !disposed && view() && sameSession(activeIdentity.current, activeSession);
-    const close = api.events(activeSession.id, (event: HostEvent) => {
-      if (!currentSession()) return;
-      setProjection((current) => current ? applyHostEvent(current, event) : current);
-      if (event.durable && event.event === "session/name" && typeof event.data?.name === "string") {
-        const name = String(event.data.name);
-        setActiveSession(current => current && sameSession(current, activeSession) ? { ...current, name } : current);
-        setBootstrap((current) => current ? { ...current, catalogs: current.catalogs.map(catalog => catalog.workspaceId !== activeSession.workspaceId ? catalog : ({
-          ...catalog,
-          sessions: catalog.sessions.map(session => sameSession(session, activeSession)
-            ? { ...session, name }
-            : session),
-        })) } : current);
-      }
-      if (event.durable && event.event === "session/clear") {
-        ++childRequest.current;
-        setSubagents(null);
-        setLocation(undefined);
-      }
-      if (event.event?.startsWith("subagent/")) {
-        const request = ++childRequest.current;
-        void api.rpc<SubagentStatus>(activeSession.id, "subagent.status", {}, activeSession.workspaceId)
-          .then((status) => { if (currentSession() && request === childRequest.current) setSubagents(status); }).catch(() => undefined);
-      }
-      if (event.event === "agent/state" && event.data?.phase === "idle") {
-        void loadRuntime(activeSession).catch(() => undefined);
-      }
-      if (event.durable && ["message", "context/snapshot", "session/compaction", "session/clear"]
-        .includes(event.event || "")) {
-        void api.rpc<ContextStatus>(activeSession.id, "context.status", {}, activeSession.workspaceId)
-          .then((status) => { if (currentSession()) setContextStatus(status); }).catch(() => undefined);
-      }
-    }, (status) => { if (currentSession()) setConnected(status); }, (snapshot) => {
-      if (currentSession() && snapshot.session_id === activeSession.id) acceptSnapshot(snapshot);
-    }, (message) => { if (currentSession()) flashNotice(message, 12_000); }, openingCursor.current, activeSession.workspaceId);
-    return () => { disposed = true; close(); };
-  }, [activeSession?.workspaceId, activeSession?.id, viewRevision, acceptSnapshot, flashNotice, loadRuntime]);
+  const connected = useSessionEvents({ session: activeSession, active: activeIdentity, view: viewScope.current,
+    revision: viewRevision, cursor: openingCursor.current, runtime: sessionRuntime, setProjection, acceptSnapshot,
+    onRename: session => { setActiveSession(session); confirmSession(session); },
+    onClear: () => setLocation(undefined), flashNotice });
 
   useEffect(() => {
     if (conversationView === "trajectory") timeline.current?.scrollTo({ top: 0 });
   }, [activeSession?.id, conversationView]);
 
-  const refreshCatalog = useCallback(async (targetWorkspace = workspaceId) => {
-    if (!targetWorkspace) return;
-    const current = catalogScope(targetWorkspace).advance();
-    const view = viewScope.current.capture();
-    let next: SessionSummary[];
-    try { next = await api.listSessions(targetWorkspace); }
-    catch {
-      if (current() && view()) setFailedCatalog(targetWorkspace);
-      return;
-    }
-    if (current() && view()) setFailedCatalog(failed => failed === targetWorkspace ? null : failed);
-    if (!current()) return;
-    setBootstrap((data) => current() && data?.workspaces.some(workspace => workspace.id === targetWorkspace)
-      ? { ...data, catalogs: data.catalogs.map((catalog) =>
-        catalog.workspaceId === targetWorkspace ? { ...catalog, sessions: next } : catalog) } : data);
-  }, [workspaceId, catalogScope]);
-
-  const resetSessionView = useCallback((targetWorkspace: string | null, navigation: NavigationMode = "push") => {
+  const applyDraft = useCallback((targetWorkspace: string | null, navigation: NavigationMode = "push") => {
     trust.reset(); stopInFlight.current = false; setStopping(false); setStopRequestPending(false); setStopError(null);
-    navigationScope.current.advance();
     const current = viewScope.current.advance();
     setBusy(false); setResolving(false); setFullAccessDialogOpen(false);
-    setFailedCatalog(null);
     const sameWorkspace = targetWorkspace === workspaceId;
     const savedModel = readModelChoice();
     const savedCatalog = savedModel && { current: savedModel, providers: [savedModel] };
-    showDraftModels(sameWorkspace ? models : savedCatalog, savedModel);
+    showDraftModels(sameWorkspace && models ? models : savedCatalog, savedModel);
     setPendingPolicy(sameWorkspace ? policy?.mode || null : null);
     if (!sameWorkspace) { setRuntime(null); setPolicy(null); }
     setSessionMenu(null);
-    setPendingPreset(defaultPresetId(presets) || "standard");
+    setPendingPreset("");
     activeIdentity.current = null;
-    setPendingOperation(null); setOperationMissing(false);
-    setActiveSession(null); setDraftSession(null); setProjection(null); setConnected(false); setSubagents(null); setContextStatus(null);
+    setPendingOperation(null);
+    setActiveSession(null); setDraftSession(null); setProjection(null); clearChildren(); applyContext(null);
     setWorkspaceId(targetWorkspace);
     writeNavigation(targetWorkspace, null, navigation);
-    setComposer(""); setAttachments([]); setWorkbench(null); setCommandIndex(0); setDetailsOpen(false); setMobileSidebar(false); setConversationView("chat");
+    selectEditor(targetWorkspace);
+    setWorkbench(null); setCommandIndex(0); setDetailsOpen(false); setMobileSidebar(false); setConversationView("chat");
     const modelCurrent = modelScope.current.capture();
-    const policyCurrent = policyScope.current.capture();
+    const policyCurrent = policyScope.capture();
     const source = sameWorkspace ? activeSession
       : bootstrap?.catalogs.find(catalog => catalog.workspaceId === targetWorkspace)?.sessions[0];
     if (source) {
@@ -727,34 +548,19 @@ export function App() {
         if (policyCurrent()) { setPolicy(nextPolicy); setPendingPolicy(nextPolicy.mode); }
       }).catch((error) => { if (current()) showError(error); });
     }
-  }, [bootstrap, workspaceId, models, policy, presets, activeSession, showError, showDraftModels]);
-  const startNewSession = () => resetSessionView(workspaceId);
+  }, [bootstrap, workspaceId, models, policy, setPendingPreset, activeSession, showError, showDraftModels, selectEditor]);
+  const { openSession, acceptOpen, resetSessionView, requestedHash, restoring: restoringRoute, failedWorkspace, openFailure } =
+    useSessionNavigation({ directory: bootstrap, scope: navigationScope.current, applyOpen, applyDraft, setBusy, flashNotice });
+  useCatalogQueue(bootstrap, requestedHash, workspaceId, refreshCatalog);
+  useEffect(() => {
+    if (requestedHash !== null) { setSettingsOpen(false); setWorkspaceDialogOpen(false); }
+  }, [requestedHash]);
+  const startNewSession = () => { if (workspaceId) resetSessionView(workspaceId); };
   const openWorkspaceDraft = (id: string) => {
-    if (activeSession || id !== workspaceId) resetSessionView(id);
+    if (restoringRoute || activeSession || id !== workspaceId) resetSessionView(id);
     else setMobileSidebar(false);
     requestAnimationFrame(() => composerInput.current?.focus());
   };
-
-  useEffect(() => {
-    if (!bootstrap) return;
-    const restore = () => {
-      const route = readNavigation(bootstrap);
-      setSettingsOpen(false); setWorkspaceDialogOpen(false);
-      if (route.session) void openSession(route.session, route.missing ? "replace" : "restore");
-      else resetSessionView(route.workspaceId, route.missing ? "replace" : "restore");
-      if (route.missing) flashNotice(t("历史位置中的会话或工作区已不可用，请重新选择。"), 8_000);
-    };
-    window.addEventListener("popstate", restore);
-    // Navigation may arrive after bootstrap picked a route but before this
-    // first subscription. Reconcile once, using the same allowed-route path.
-    const initial = bootstrapNavigation.current;
-    bootstrapNavigation.current = null;
-    if (initial) {
-      const route = readNavigation(bootstrap);
-      if (route.missing || route.workspaceId !== initial.workspaceId || (route.session?.id || null) !== initial.sessionId) restore();
-    }
-    return () => window.removeEventListener("popstate", restore);
-  }, [bootstrap, openSession, resetSessionView, flashNotice]);
 
   const startCreatorDraft = () => {
     const creator = creatorDraftPresetId(presets);
@@ -780,10 +586,11 @@ export function App() {
     if (!sameSession(activeIdentity.current, session)) return;
     const { id, workspaceId } = session;
     const current = viewScope.current.capture();
-    const prior = latestDraft.current.projection;
+    const prior = liveProjection.current;
+    const contextCurrent = contextScope.capture();
     const snapshot = await api.rpc<SessionSnapshot>(id, "session.snapshot", { limit: 200 }, workspaceId);
     if (!current() || !sameSession(activeIdentity.current, session) || snapshot.session_id !== id) return;
-    if (staleSnapshot(snapshot, latestDraft.current.projection)) return;
+    if (staleSnapshot(snapshot, liveProjection.current)) return;
     setProjection(live => {
       // A review RPC can finish after newer SSE notifications. Preserve just
       // those live facts, never carry revision counters across a fresh open.
@@ -803,7 +610,7 @@ export function App() {
       }
       return next;
     });
-    setContextStatus(snapshot.context || null);
+    if (contextCurrent()) applyContext(snapshot.context || null);
     trust.setStatus(snapshot.trust || null);
   };
 
@@ -824,7 +631,6 @@ export function App() {
     void api.retireIfCleared(operation).then(result => {
       if (current && result.status === "retired") {
         setPendingOperation(api.pendingOperation(operation.sessionId, operation.workspaceId));
-        setOperationMissing(false);
       }
     }).catch(() => { /* Offline: retain the manual check and retry the read on reconnect. */ });
     return () => { current = false; };
@@ -833,8 +639,8 @@ export function App() {
     [activeSession?.workspaceId, activeSession?.id, pendingOperation]);
   const restoreBlocked = busy || uploading || stopping || !!pendingOperation;
   const restoring = useRef(false);
-  const latestDraft = useRef({ composer, attachments, projection, restoreBlocked });
-  useLayoutEffect(() => { latestDraft.current = { composer, attachments, projection, restoreBlocked }; });
+  const latestDraft = useRef({ composer, attachments, restoreBlocked });
+  useLayoutEffect(() => { latestDraft.current = { composer, attachments, restoreBlocked }; });
   const restoreQueued = async (event: DurableEvent) => {
     if (restoring.current || restoreBlocked || !workspaceId || !projection || projection.sessionId !== activeSession?.id
       || draftDisabledReason(projection, event)) return;
@@ -842,7 +648,7 @@ export function App() {
     const eligible = () => {
       const latest = latestDraft.current;
       return current() && !latest.restoreBlocked && latest.composer === composer && latest.attachments === attachments
-        && latest.projection && !draftDisabledReason(latest.projection, event);
+        && liveProjection.current && !draftDisabledReason(liveProjection.current, event);
     };
     restoring.current = true;
     try {
@@ -850,7 +656,6 @@ export function App() {
       if (!eligible() || (composer === draft.text && attachments.length === draft.files.length
         && attachments.every((file, index) => file.id === draft.files[index].id))) return;
       if ((composer || attachments.length) && !window.confirm(t("用未发送的消息和附件替换当前草稿？"))) return;
-      restoredText.current = draft.text;
       setComposer(draft.text);
       setAttachments(draft.files);
       composerInput.current?.focus();
@@ -860,71 +665,69 @@ export function App() {
   };
 
   const send = async (mode: "auto" | "queue" | "steer" = "auto") => {
-    if ((!composer.trim() && !attachments.length) || busy || uploading || stopping || !workspaceId || pendingOperation || projection?.interactions.length) return;
+    if ((!composer.trim() && !attachments.length) || busy || sendInFlight.current?.() || uploading || stopping || !workspaceId || pendingOperation
+      || projection?.interactions.length || restoringRoute || (!activeSession && !canCreate)) return;
     let current = captureOperation();
     const message = composer.trim();
     const running = Boolean(projection?.state.phase && projection.state.phase !== "idle");
     const delivery = mode === "auto" ? busySubmission(preferences.busyEnter, running) : running ? mode : "auto";
     const selectedAttachments = attachments;
     if (message.startsWith("/") && selectedAttachments.length) { flashNotice(t("命令不能携带附件，请先发送附件或移除附件。")); return; }
+    if (!message.startsWith("/")) {
+      if (draftModels.needsSetup) { openModelSettings(); return; }
+      if (!selectedModel && draftModels.loading) { flashNotice(t("正在读取提供方…")); return; }
+      if (!selectedModel && draftModels.failed) { draftModels.refresh(); return; }
+    }
+    sendInFlight.current = current;
     setBusy(true);
     let session = activeSession || draftSession;
-    let messageSubmitted = false;
+    let commandSubmitted = false;
     try {
       if (session && session.workspaceId !== workspaceId) throw new Error(t("会话已不可用"));
       // Freeze selected source text before journaling a mutation, so retries use identical content.
       const expanded = /@(file|session):"/.test(message) ? await api.resolveReferences(workspaceId, message) : message;
       if (!current()) return;
-      const content = selectedAttachments.length ? [...(expanded ? [{ type: "text", text: expanded }] : []), ...selectedAttachments] : expanded;
-      const requestedModel = models?.providers.find(entry => entry.id === pendingModel) || readModelChoice();
-      if (!activeSession && session && session.presetId !== pendingPreset) {
-        await api.archiveSession(session.id, session.workspaceId);
-        if (!current()) return;
-        session = null;
-        setDraftSession(null);
-      }
-      if (!session) {
-        const created = await api.createSession(workspaceId, undefined, pendingPreset);
-        if (!current()) return;
-        if (created.session.workspaceId !== workspaceId || created.snapshot.session_id !== created.session.id) throw new Error(t("会话已不可用"));
-        session = created.session;
-        setDraftSession(session);
-        showDraftModels(created.snapshot.models, requestedModel, pendingThinking);
-        setPolicy(created.snapshot.policy || null);
-      }
-      // Check the worker's effective store/profile, before commands or model work.
-      if (!await trust.check(session, current) || !current()) return;
-      if (!activeSession) {
-        // A previous send may have switched the draft worker before a later operation failed.
-        const draftCatalog = await api.rpc<SessionSnapshot["models"]>(session.id, "model.list", {}, session.workspaceId);
-        if (!current()) return;
-        const selected = availableChoice(draftCatalog?.providers || [], requestedModel);
-        if (selected && selected.id !== draftCatalog?.current?.id) {
-          await api.rpc(session.id, "model.select", { provider: selected.id }, session.workspaceId);
-          if (!current()) return;
-        }
-        if (pendingThinking && selected?.["thinking-levels"]?.includes(pendingThinking)
-          && pendingThinking !== selected["thinking-level"]) {
-          await api.rpc(session.id, "model.thinking.select", { level: pendingThinking }, session.workspaceId);
-          if (!current()) return;
-        }
-        if (pendingPolicy) await api.rpc(session.id, "policy.select", { mode: pendingPolicy }, session.workspaceId);
-        if (!current()) return;
-        const snapshot = await api.rpc<SessionSnapshot>(session.id, "session.snapshot", { limit: 200 }, session.workspaceId);
-        if (!current()) return;
-        if (snapshot.session_id !== session.id) throw new Error(t("会话已不可用"));
-        acceptOpen(session, snapshot);
+      if (activeSession) {
+        if (!await trust.check(activeSession, current) || !current()) return;
+        session = activeSession;
+      } else {
+        const model = selectedModel || readModelChoice();
+        const prepared = await prepareDraft({ workspaceId, worker: draftSession, preset: pendingPreset,
+          model, thinking: selectedThinking ?? null, policy: pendingPolicy, current, checkTrust: trust.check,
+          onWorker: (worker, snapshot) => {
+            session = worker;
+            setDraftSession(worker);
+            if (snapshot) {
+              showDraftModels(snapshot.models, model, selectedThinking);
+              setPolicy(snapshot.policy || null);
+            }
+          },
+        });
+        if (!prepared || !current()) return;
+        session = prepared.session;
+        acceptOpen(session, prepared.snapshot, undefined, "push", true);
         current = captureOperation();
+        sendInFlight.current = current;
         setBusy(true);
         // acceptOpen already registered the session. Listing is independent of dispatch.
         void refreshCatalog(workspaceId);
+        // The settings directory can change while the trust prompt is open. Show
+        // the worker's actual choice and keep the draft instead of sending elsewhere.
+        const confirmed = prepared.snapshot.models?.current;
+        if (!message.startsWith("/") && standardDraft && model?.["settings-provider-id"] && (!confirmed || !availableChoice([confirmed], model))) {
+          flashNotice(t("所选模型已不可用，请确认当前模型后再发送。"), 8_000);
+          return;
+        }
       }
-      if (!current()) return;
-      setComposer(""); setAttachments([]);
-      messageSubmitted = true;
+      const latest = latestDraft.current;
+      if (!current() || stopInFlight.current || latest.composer !== composer || latest.attachments !== selectedAttachments
+        || !canDispatch(session, activeIdentity.current, liveProjection.current, projection?.state)) return;
       if (message.startsWith("/")) {
         const result = await api.rpc<CommandResult>(session.id,
-          "command.execute", { command: message }, session.workspaceId);
+          "command.execute", { command: message }, session.workspaceId, () => {
+            commandSubmitted = true;
+            setComposer("");
+          });
         if (!current()) return;
         if (result.error) throw new Error(result.error);
         if (result.ui === "model-selector" && result.output && typeof result.output === "object") {
@@ -944,23 +747,18 @@ export function App() {
         if (message.startsWith("/computer")) await loadRuntime(session);
         const trustStatus = await api.rpc<import("./types").ProjectTrust>(session.id, "trust.status", {}, session.workspaceId);
         if (current()) trust.setStatus(trustStatus);
-      } else if (delivery === "steer") {
-        await api.rpc(session.id, "turn.steer", { message: content }, session.workspaceId);
-        if (current()) flashNotice(t("已接收，下一模型请求前生效"));
-      } else if (running) {
-        await api.rpc(session.id, "turn.follow-up", { message: content }, session.workspaceId);
       } else {
-        await api.rpc(session.id, "turn.submit", { message: content }, session.workspaceId);
+        await submitTurn(session, turnRequest(expanded, selectedAttachments, running, delivery));
+        if (current() && delivery === "steer") flashNotice(t("已接收，下一模型请求前生效"));
       }
     } catch (error) { if (current()) {
-      if (!messageSubmitted || !uncertainOperation(error)) { setComposer(message); setAttachments(selectedAttachments); }
-      if (uncertainOperation(error) && session) {
-        setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
-        setOperationMissing(false);
-      }
+      if (commandSubmitted && !uncertainOperation(error)) setComposer(composer);
       showError(error);
     } }
-    finally { if (current()) { setBusy(false); if (session) setPendingOperation(api.pendingOperation(session.id, session.workspaceId)); } }
+    finally {
+      if (sendInFlight.current === current) sendInFlight.current = null;
+      if (current()) { setBusy(false); if (session) setPendingOperation(api.pendingOperation(session.id, session.workspaceId)); }
+    }
   };
 
   const resendQueued = async (event: DurableEvent) => {
@@ -975,7 +773,7 @@ export function App() {
     setBusy(true);
     try {
       await recoverDraft(event.data.message, workspaceId);
-      const latest = latestDraft.current.projection;
+      const latest = liveProjection.current;
       const verified = latest && resendSource(latest, event);
       if (!current() || !verified || verified.receipt || latest?.state.phase !== "idle" || latest.interactions.length
         || verified.identity.generation !== source.identity.generation) return;
@@ -999,17 +797,16 @@ export function App() {
     setBusy(true);
     try {
       if (!await trust.check(activeSession, current) || !current()) return;
+      const live = liveProjection.current;
+      if (stopInFlight.current || !canDispatch(activeSession, activeIdentity.current, live)
+        || !live || continuableRun(live) !== runId) return;
       // Existing mutation journal and daemon admission retain request identity.
       // The worker fences this exact failure and does not append this UI label as user input.
       await api.rpc(sessionId, "turn.submit", { message: t("继续生成"), options: { "continuation-of": runId } }, activeSession.workspaceId);
       continuedRuns.current.add(key);
       if (current()) flashNotice(t("已请求继续生成"));
-    } catch (error) {
-      if (current()) {
-        if (uncertainOperation(error)) setOperationMissing(false);
-        showError(error);
-      }
-    } finally {
+    } catch (error) { if (current()) showError(error); }
+    finally {
       continuationInFlight.current = false;
       if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(sessionId, activeSession.workspaceId)); }
     }
@@ -1019,37 +816,19 @@ export function App() {
     if (!pendingOperation || busy) return;
     const operation = pendingOperation;
     const current = captureOperation();
+    const stillAllowed = () => {
+      if (!current()) return false;
+      if (!retry || !isMessageTurn(operation.method)) return true;
+      if (!activeSession || stopInFlight.current || operation.workspaceId !== activeSession.workspaceId
+        || operation.sessionId !== activeSession.id || (operation.method === "turn.submit") !== (projection?.state.phase === "idle")) return false;
+      return canDispatch(activeSession, activeIdentity.current, liveProjection.current, projection?.state);
+    };
     setBusy(true);
     try {
-      let confirmedResult: unknown;
-      if (retry) {
-        confirmedResult = await api.retryOperation(operation.sessionId, operation.workspaceId);
-        if (!current()) return;
-        setPendingOperation(null); setOperationMissing(false);
-        flashNotice(t("已核对并完成提交"));
-      } else {
-        const result = await api.operationStatus(operation.sessionId, operation.workspaceId);
-        if (!current()) return;
-        setOperationMissing(!operation.params.resend && result.status === "not_found");
-        if (result.status === "retired") {
-          setPendingOperation(api.pendingOperation(operation.sessionId, operation.workspaceId));
-          flashNotice(t("旧重送已归档，不会重试。可发送新消息。"));
-        } else if (result.status === "completed" || result.status === "failed") {
-          setPendingOperation(null);
-          if (result.status === "completed") confirmedResult = result.result;
-          if (result.status === "failed" && !isContinuationRequest(operation.params)
-            && ["turn.submit", "turn.steer", "turn.follow-up"].includes(operation.method)) {
-            const content = operation.params.message;
-            const text = typeof content === "string" ? content : Array.isArray(content)
-              ? content.filter(block => block?.type === "text" && typeof block.text === "string").map(block => block.text).join("\n") : "";
-            const files = Array.isArray(content) ? content.filter(block => block?.type === "attachment" && block.workspaceId === workspaceId).slice(0, 8) as AttachmentRef[] : [];
-            setComposer(value => value || text); setAttachments(value => value.length ? value : files);
-          }
-          flashNotice(operation.params.resend ? t("已核对重送接纳记录，请查看运行结果") : result.status === "completed" ? t("已确认原操作完成，无需重复提交")
-            : result.error?.message || t("已确认原操作失败，请检查后再操作"), 8_000);
-        } else flashNotice(result.status === "pending" ? t("仍在等待执行结果，请稍后再次核对")
-          : t("尚未找到接纳记录，可使用原提交编号重试"), 8_000);
-      }
+      const receipt = await reconcile(retry, stillAllowed);
+      if (!current() || !receipt) return;
+      flashNotice(receipt.notice, 8_000);
+      const confirmedResult = receipt.result;
       if (operation.method === "model.select" && isModelEntry(confirmedResult)) {
         rememberModel(confirmedResult);
         const catalog = await api.rpc<SessionSnapshot["models"]>(operation.sessionId, "model.list", {}, operation.workspaceId);
@@ -1100,7 +879,7 @@ export function App() {
       if (current()) {
         stopInFlight.current = false; setStopping(false); setStopRequestPending(false);
         if (uncertainOperation(error)) {
-          setPendingOperation(api.pendingOperation(id, activeSession.workspaceId)); setOperationMissing(false);
+          setPendingOperation(api.pendingOperation(id, activeSession.workspaceId));
         }
         setStopError(error instanceof Error ? error.message : t("停止失败，请重试。"));
         showError(error);
@@ -1145,7 +924,7 @@ export function App() {
   };
 
   const selectModel = async (id: string) => {
-    const entry = models?.providers.find(model => model.id === id);
+    const entry = menu?.providers.find(model => model.id === id);
     if (!entry || busy || pendingOperation) return;
     const viewCurrent = captureOperation();
     const selectionCurrent = modelScope.current.advance();
@@ -1162,8 +941,7 @@ export function App() {
       const selected = await api.rpc<ModelEntry>(session.id, "model.select", { provider: id }, session.workspaceId);
       if (!current()) return;
       confirmModel(selected);
-      void api.rpc<ContextStatus>(session.id, "context.status", {}, session.workspaceId)
-        .then(status => { if (current()) setContextStatus(status); }).catch(() => undefined);
+      void loadContext(session).catch(() => undefined);
     } catch (error) { if (current()) showError(error); }
     finally { if (current()) setBusy(false); }
   };
@@ -1174,7 +952,7 @@ export function App() {
     const selectionCurrent = modelScope.current.advance();
     const current = () => viewCurrent() && selectionCurrent();
     setPendingThinking(level);
-    if (!activeSession) return;
+    if (!activeSession) { setPendingModel(selectedModel?.id || null); return; }
     const applyLocal = (entry: ModelEntry) => ({ ...entry, "thinking-level": level });
     setModels((current) => current ? {
       current: current.current ? applyLocal(current.current) : null,
@@ -1193,7 +971,7 @@ export function App() {
 
   const selectPolicy = async (mode: PolicyStatus["mode"]) => {
     const viewCurrent = captureOperation();
-    const selectionCurrent = policyScope.current.advance();
+    const selectionCurrent = policyScope.advance();
     const current = () => viewCurrent() && selectionCurrent();
     setPendingPolicy(mode);
     const session = activeSession || draftSession;
@@ -1219,11 +997,13 @@ export function App() {
 
   const addWorkspace = async (path: string) => {
     const workspace = await api.addWorkspace(path);
-    const data = await api.bootstrap();
-    setBootstrap(data); resetSessionView(workspace.id);
+    const data = await loadMetadata();
+    if (!data?.workspaces.some(entry => entry.id === workspace.id)) return;
+    resetSessionView(workspace.id);
     setPendingPreset(pendingPreset);
     setWorkspaceDialogOpen(false);
     flashNotice(t("已添加并切换到工作区“{0}”", workspace.name));
+    if (!canCreate) return;
     const current = captureOperation();
     setBusy(true);
     try {
@@ -1241,9 +1021,8 @@ export function App() {
   const removeWorkspace = async (workspace: Workspace) => {
     if (!window.confirm(t("从 Web UI 移除工作区“{0}”？不会删除任何项目文件。", workspace.name))) return;
     await api.removeWorkspace(workspace.id);
-    const data = await api.bootstrap();
-    setBootstrap(data);
-    if (workspace.id === workspaceId) resetSessionView(data.activeWorkspaceId);
+    const data = await loadMetadata();
+    if (workspace.id === workspaceId) resetSessionView(data?.activeWorkspaceId || null);
   };
 
   const activeWorkspace = bootstrap?.workspaces.find((entry) => entry.id === workspaceId);
@@ -1265,7 +1044,7 @@ export function App() {
     catch (error) { if (current()) showError(error); }
     finally {
       if (current()) {
-        setPendingOperation(api.pendingOperation(session.id, session.workspaceId)); setOperationMissing(false);
+        setPendingOperation(api.pendingOperation(session.id, session.workspaceId));
         if (fromSettings) { setSettingsInitialFocus("[data-trust-trigger]"); setSettingsOpen(true); }
       }
     }
@@ -1276,8 +1055,6 @@ export function App() {
     }
   }, [phase, projection?.interactions.length, stopRequestPending]);
   const commandSuggestions = matchingCommands(runtime?.commands, composer);
-  const selectedModel = models?.providers.find((entry) => entry.id === pendingModel)
-    || models?.current || null;
 
   useEffect(() => setCommandIndex(0), [composer.split(/\s/, 1)[0], commandSuggestions.length]);
 
@@ -1318,7 +1095,7 @@ export function App() {
     // resizing when the run overview expands. Rebind when that row is inserted.
     for (const element of [input, view, ...Array.from(view?.children || [])]) if (element) observer.observe(element);
     return () => { observer.disconnect(); cancelAnimationFrame(frame); };
-  }, [activeSession?.id, composer, phase, pendingOperation, stopping]);
+  }, [activeSession?.id, composer, phase, pendingOperation, stopping, restoringRoute]);
 
   const chooseCommand = (index = commandIndex) => {
     const command = commandSuggestions[index];
@@ -1404,6 +1181,7 @@ export function App() {
     resolving={resolving} onResolve={resolveApproval} onStop={() => void stopRun()} stopping={stopping} stopError={stopError}
     error={approvalError?.key === `${activeSession?.workspaceId}:${activeSession?.id}:${projection.interactions[0].id}` ? approvalError.message : null} />;
 
+  const sessionKey = JSON.stringify([workspaceId, activeSession?.id]);
   const composerNode = <div className="composer-shell">
     {workspaceId && <ComposerReferences workspaceId={workspaceId} value={composer} onChange={setComposer}
       suggest={api.referenceSuggestions} disabled={busy || !!pendingOperation} />}
@@ -1413,8 +1191,18 @@ export function App() {
         ? t("清空前已接纳，运行 {0}。执行结果需另行核对。", entry.run)
         : t("清空前是否接纳仍未知，请核对外部记录。")}</p>)}
     </details>}
-    {failedCatalog && <div className="provider-reload-notice" role="status">{t("会话列表刷新失败")}
-      <button type="button" onClick={() => void refreshCatalog(failedCatalog)}>{t("刷新列表")}</button></div>}
+    {metadataFailed && <LoadFailure step="metadata" retry={loadMetadata} />}
+    {openFailure && <LoadFailure step="open" {...openFailure} />}
+    {presetsFailed && <LoadFailure step="presets" retry={loadPresets} />}
+    {draftModels.failed && !selectedModel && <div className="provider-reload-notice" role="status">
+      {t("无法读取提供方")} <button type="button" onClick={draftModels.refresh}>{t("重新读取")}</button>
+    </div>}
+    {currentCatalog?.state === "error" && <div className="provider-reload-notice" role="status">{t("会话列表刷新失败")}
+      <button type="button" onClick={() => void refreshCatalog(currentCatalog.workspaceId)}>{t("刷新列表")}</button></div>}
+    {restoreFailure && <div className="provider-reload-notice" role="status">
+      <span>{t("已确认原操作失败，请检查后再操作")}</span>
+      <button type="button" className="button ghost" disabled={busy || uploading} onClick={restoreFailure}>{t("恢复到草稿")}</button>
+    </div>}
     {pendingOperation && <div className="provider-reload-notice" role="status">
       <p>{t("上一项操作的结果尚未确认。核对完成前暂停新提交，以免重复执行。")}</p>
       {pendingOperation.method === "subagent.followup" && <p>{t("追问未确认，请核对消息 ID {0}", String(pendingOperation.params.message_id))}</p>}
@@ -1441,7 +1229,7 @@ export function App() {
       </div>}
     <div className={`composer ${phase !== "idle" ? "is-active" : ""} ${composer.trim() ? "has-content" : ""} ${projection?.interactions.length ? "has-approval" : ""}`} aria-busy={busy}>
       {!workbench && approvalNode}
-      <ComposerAttachments key={`${workspaceId}:${activeSession?.id || "draft"}`} workspaceId={workspaceId || ""}
+      <ComposerAttachments key={sessionKey} workspaceId={workspaceId || ""}
         inputRef={attachmentInput} items={attachments} onChange={setAttachments} upload={api.uploadAttachment}
         disabled={!workspaceId || busy || !!pendingOperation} onBusyChange={setUploading}>
       <div className="composer-editor"><textarea ref={composerInput} rows={1} value={composer} disabled={!workspaceId || busy} placeholder={workspaceId ? activeSession ? t("发消息或创建任务, / 调用指令, @ 文件或对话") : t("描述你想要构建的内容, / 调用指令, @ 文件或对话") : t("选择一个工作区开始")}
@@ -1484,16 +1272,20 @@ export function App() {
           {policy && <PermissionControl policy={policy} onChange={requestPolicy} trust={trust.status?.configured ? { allowed: trust.status.decision === "allow", disabled: busy, onManage: () => void manageTrust() } : undefined} />}
         </div>
         <div className="composer-right">
-          {!!models?.providers.length && <ModelControl models={models.providers}
-            selectedId={pendingModel || models.current?.id || null} thinkingLevel={pendingThinking} disabled={busy || !!pendingOperation}
-            onSelectModel={(provider) => void selectModel(provider)}
-            onSelectThinking={(level) => void selectThinking(level)} />}
+          {menu?.providers.length ? <ModelControl models={menu.providers}
+            selectedId={selectedModel?.id || null} thinkingLevel={selectedThinking} disabled={busy || !!pendingOperation}
+            onManage={openModelSettings} onSelectModel={(provider) => void selectModel(provider)}
+            onSelectThinking={(level) => void selectThinking(level)} />
+            : !activeSession && <button type="button" className="composer-control-trigger draft-model-settings"
+              disabled={busy || !!pendingOperation} aria-haspopup="dialog" onClick={openModelSettings}>
+              <Icon name="model" /><span>{draftModels.needsSetup ? t("配置模型") : t("管理模型")}</span>
+            </button>}
           {phase !== "idle" && activeSession && (composer.trim() || attachments.length > 0) && !projection?.interactions.length && <button type="button" className="busy-submit-button"
             disabled={busy || uploading || stopping || !!pendingOperation} aria-label={preferences.busyEnter === "steer" ? t("插话发送") : t("排队发送")}
             onClick={() => void send()}><Icon name="send" /></button>}
           {(phase !== "idle" || !!projection?.interactions.length || stopping) && activeSession ? <button type="button" className="send-button stop"
             disabled={stopping} aria-busy={stopping} onClick={() => void stopRun()} aria-label={stopping ? t("正在停止") : t("停止运行")}><Icon name="stop" /></button>
-            : <button type="button" className={`send-button ${busy ? "loading" : ""}`} disabled={(!composer.trim() && !attachments.length) || busy || uploading || !workspaceId || !!pendingOperation}
+            : <button type="button" className={`send-button ${busy ? "loading" : ""}`} disabled={(!composer.trim() && !attachments.length) || busy || uploading || !workspaceId || !!pendingOperation || (!activeSession && !canCreate)}
               aria-busy={busy} onClick={() => void send()} aria-label={busy ? t("正在发送") : t("发送消息")}><Icon name="send" /></button>}
         </div>
       </div>
@@ -1505,7 +1297,6 @@ export function App() {
     {stopError && !projection?.interactions.length && <p className="composer-error" role="alert">{stopError} <button type="button" onClick={() => void stopRun()}>{t("重试停止")}</button></p>}
   </div>;
 
-  const sessionKey = JSON.stringify([workspaceId, activeSession?.id]);
   return <WorkspaceLinkProvider value={workspaceId ? { workspaceId, contentUrl: api.workspaceFiles.contentUrl, open: path => {
     setFileRequest({ path, serial: ++fileSerial.current, scope: `${workspaceId}:${activeSession?.id || "draft"}` }); setWorkbench("files");
   } } : null}><div className={`app-shell ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${detailsOpen ? "details-open" : ""}`}>
@@ -1555,8 +1346,9 @@ export function App() {
         <nav className="session-nav" aria-label={t("会话列表")}>
           {workspaceId && <SessionReview key={JSON.stringify([workspaceId, viewRevision, origin, projection?.history?.checkout, reviewSessions?.map(s => s.id)])}
             workspaceId={workspaceId} busy={busy} onOpen={openReview} />}
-          {workspaceGroups.map(({ workspace, sessions }) => {
-            const hasDraft = !activeSession && workspace.id === workspaceId && !search.trim();
+          {!bootstrap && !metadataFailed && <LoadingSkeleton catalog />}
+          {workspaceGroups.map(({ workspace, sessions, state }) => {
+            const hasDraft = !restoringRoute && !activeSession && workspace.id === workspaceId && !search.trim();
             const labelId = `sidebar-project-${workspace.id}`;
             return <div key={workspace.id} className="sidebar-project" data-workspace-id={workspace.id} role="group" aria-labelledby={labelId}>
               <button type="button" className="sidebar-project-heading" title={workspace.path}
@@ -1579,10 +1371,12 @@ export function App() {
                   <button type="button" role="menuitem" onClick={() => { setSessionMenu(null); void archiveSession(session); }}><Icon name="archive" />{t("归档")}</button>
                 </div>}
               </div>)}
-              {!sessions.length && !hasDraft && <div className="empty-nav">{t("暂无会话")}</div>}
+              {(state === "waiting" || state === "loading") && <LoadingSkeleton catalog />}
+              {state === "error" && <LoadFailure step="catalog" retry={() => void refreshCatalog(workspace.id)} />}
+              {state === "ready" && !sessions.length && !hasDraft && <div className="empty-nav">{t("暂无会话")}</div>}
             </div>;
           })}
-          {!workspaceGroups.length && <div className="empty-nav">{search.trim() ? t("没有匹配的会话") : t("暂无会话")}</div>}
+          {bootstrap && !workspaceGroups.length && <div className="empty-nav">{search.trim() ? t("没有匹配的会话") : t("暂无会话")}</div>}
         </nav>
       </>}
       <div className="rail-workspace-actions">
@@ -1595,7 +1389,12 @@ export function App() {
 
     <main ref={mainElement} className="main-panel">
       {corePreview && <p className="desktop-preview-notice" role="note">{t("Core Preview · 支持对话、配置和原生终端。未包含 Office、pnpm 和扩展 Python 包；LCU 需另行接入，模型连接请在设置中配置。")}</p>}
-      {!activeSession ? <section className="new-session-view">
+      {restoringRoute ? <section className="new-session-view startup-panel">
+        <button className="mobile-nav-button" type="button" onClick={() => setMobileSidebar(true)} aria-label={t("打开导航")}><BrandMark size={24} /></button>
+        {metadataFailed ? <LoadFailure step="metadata" retry={loadMetadata} />
+          : failedWorkspace ? <LoadFailure step="catalog" retry={() => void refreshCatalog(failedWorkspace)} />
+          : openFailure ? <LoadFailure step="open" {...openFailure} /> : <LoadingSkeleton />}
+      </section> : !activeSession ? <section className="new-session-view">
         <button className="mobile-nav-button" type="button" onClick={() => setMobileSidebar(true)} aria-label={t("打开导航")}><BrandMark size={24} /></button>
         {workspaceId && <button type="button" className={`header-action draft-files-trigger ${workbench === "files" ? "active" : ""}`}
           aria-label={t("文件与变更")} title={t("文件与变更")} aria-expanded={workbench === "files"}
@@ -1653,7 +1452,7 @@ export function App() {
             onReview={() => void refreshSnapshot(activeSession).catch(showError)}
             onRestore={restoreQueued} restoreDisabled={restoreBlocked}
             onContinue={continuedRuns.current.has(`${activeSession.workspaceId}:${activeSession.id}:${continuableRun(projection)}`) ? undefined : id => void continueGeneration(id)}
-            continueDisabled={busy || uploading || stopping || !!pendingOperation} />}
+            onModelSettings={openModelSettings} continueDisabled={busy || uploading || stopping || !!pendingOperation} />}
           {conversationView === "trajectory" && <Trajectory onHistory={projection?.history?.more ? loadHistory : undefined} key={sessionKey} events={projection?.events || []} />}
         </div>
         <div className="composer-wrap">{composerNode}<ComposerStats partial={projection?.history?.more} summary={projection?.summary || { turns: 0, steps: 0, calls: 0, durationMs: 0 }}
@@ -1755,31 +1554,22 @@ export function App() {
         } catch (error) { if (current()) showError(error); throw error; }
         finally { if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(source.id, source.workspaceId)); } }
       } : undefined}
-      initialFocus={settingsInitialFocus}
+      initialTab={settingsTab}
+      initialFocus={settingsTab === "models" ? 'nav [aria-current="page"]' : settingsInitialFocus}
       trust={trust.status} onManageTrust={(activeSession || draftSession) && !busy ? () => void manageTrust(true) : undefined}
       onOpenShortcuts={() => openShortcuts(true)} onManagePlugins={activeSession ? () => { setSettingsOpen(false); setWorkbench("plugins"); } : undefined}
       view={stepsView} onViewChange={value => { setStepsView(value); localStorage.setItem("qi-agent.transcript-view", value); }}
       foldedReplies={repliesAfterCollapse} onFoldedRepliesChange={value => { setRepliesAfterCollapse(value); localStorage.setItem("qi-agent.folded-replies", value); }}
       collapseTiming={stepsCollapseTiming} onCollapseTimingChange={value => { setStepsCollapseTiming(value); localStorage.setItem("qi-agent.collapse-timing", value); }}
-      theme={theme} onThemeChange={setTheme} onClose={() => setSettingsOpen(false)}
+      theme={theme} onThemeChange={setTheme} onClose={() => {
+        setSettingsOpen(false);
+        if (settingsTab === "models" && !activeSession) requestAnimationFrame(() => composerInput.current?.focus());
+      }}
       policy={policy} onPolicyChange={mode => {
         if (needsFullAccessConfirmation(mode)) { setReturnToSettings(true); setSettingsOpen(false); }
         requestPolicy(mode);
       }}
-      onProvidersChanged={async () => {
-        const current = captureOperation();
-        const modelCurrent = modelScope.current.capture();
-        const source = activeSession || draftSession;
-        if (!source) return;
-        const next = await api.rpc<{ current: ModelEntry | null; providers: ModelEntry[] }>(source.id, "model.list", {}, source.workspaceId);
-        if (!current() || !modelCurrent()) return;
-        setModels(next);
-        const selected = next.providers.find(entry => entry.id === pendingModel) || next.current;
-        setPendingModel(selected?.id || null);
-        if (selected?.id !== pendingModel || !selected?.["thinking-levels"]?.includes(pendingThinking || "")) {
-          setPendingThinking(selected?.["thinking-level"] || null);
-        }
-      }}
+      providerReload={providerReload}
       onAddWorkspace={() => { setSettingsOpen(false); setWorkspaceDialogOpen(true); }} onRemoveWorkspace={removeWorkspace} />}
     {shortcutsOpen && <ShortcutReference onClose={closeShortcuts} context={{ workspace: !!workspaceId, session: !!activeSession, busy, codeView: preferences.codeView }} />}
     {workspaceDialogOpen && <WorkspaceDialog key={desktopWorkspacePath || "manual"} initialPath={desktopWorkspacePath || activeWorkspace?.path} onClose={() => setWorkspaceDialogOpen(false)} onSelect={addWorkspace} />}

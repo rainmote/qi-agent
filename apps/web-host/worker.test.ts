@@ -44,6 +44,25 @@ async function mockDaemon(handle?: (command: MockCommand, socket: Socket) => boo
   };
 }
 
+test("legacy hello without a config is usable only when no profile was requested", async () => {
+  const calls: string[] = [];
+  const daemon = await mockDaemon(command => { calls.push(command.method); return false; });
+  const { workspaceRoot, sessionPath, repositoryRoot, daemonEnvironment } = daemon.worker;
+  const checked = new AgentWorker(workspaceRoot, sessionPath, repositoryRoot, {
+    ...daemonEnvironment, allowLaunch: false, configPath: join(import.meta.dirname, "../../agent.edn"),
+  });
+  try {
+    assert.equal((await daemon.worker.start()).session_id, "test-session");
+    calls.length = 0;
+    await assert.rejects(checked.start(), /--config/);
+    assert.deepEqual(calls, ["daemon.hello"]);
+    assert.equal(checked.metrics.pendingRequests, 0);
+  } finally {
+    await checked.close();
+    await daemon.close();
+  }
+});
+
 test("worker replay detects initial, malformed, stale, future, and foreign cursors", async () => {
   const daemon = await mockDaemon();
   try {
@@ -286,5 +305,464 @@ test("idle detach respects multiple browser references and in-flight calls witho
     assert.ok(!calls.includes("agent.stop") && !calls.includes("interaction.resolve"));
     await daemon.worker.start();
     assert.equal(calls.filter(method => method === "agent.attach").length, 2);
+  } finally { await daemon.close(); }
+});
+
+function snapshotFrames(transfer_id: string, parts: string[]) {
+  const bytes = Buffer.byteLength(parts.join(""));
+  const begin = { type: "snapshot.begin", version: 1, transfer_id, chunks: parts.length, bytes };
+  const chunks = parts.map((data, index) => ({ type: "snapshot.chunk", version: 1, transfer_id, index, data }));
+  const end = { type: "snapshot.end", version: 1, transfer_id };
+  const response = (id: string, extra = {}) => ({ type: "response", version: 1, id, ok: true,
+    result: { ...extra, snapshot_transfer_id: transfer_id } });
+  return { begin, chunks, end, response, frames: [begin, ...chunks, end] };
+}
+
+function sendFrames(socket: Socket, frames: unknown[]) {
+  socket.write(frames.map(frame => JSON.stringify(frame)).join("\n") + "\n");
+}
+
+function assertReleased(worker: AgentWorker, pending = 0) {
+  const metrics = worker.metrics;
+  assert.equal(metrics.pendingRequests, pending);
+  assert.equal(metrics.snapshotTransfers, 0);
+  assert.equal(metrics.snapshotBytes, 0);
+  assert.equal(metrics.snapshotReservedBytes, 0);
+}
+
+test("large UTF-8 snapshots hydrate both attach and direct responses on a persistent connection", async () => {
+  const parts = ['{"session_id":"test-session","events":["', ...Array(8).fill("界🌐".repeat(8800)), '"]}'];
+  const expected = JSON.parse(parts.join(""));
+  const daemon = await mockDaemon((command, socket) => {
+    const attach = command.method === "agent.attach";
+    if (!attach && command.method !== "session.snapshot") return false;
+    const wire = snapshotFrames(command.request_id, parts);
+    sendFrames(socket, [...wire.frames, wire.response(command.request_id, attach ? { agent_id: "test-agent" } : {})]);
+    return true;
+  });
+  try {
+    assert.deepEqual((await daemon.worker.snapshot()).snapshot, expected);
+    assert.deepEqual((await daemon.worker.snapshot()).snapshot, expected);
+    assertReleased(daemon.worker);
+  } finally { await daemon.close(); }
+});
+
+test("snapshot framing rejects gaps even when truncated JSON parses, disorder, duplicate and incomplete frames", async () => {
+  const { begin, chunks: [a, b, c], end, frames, response } = snapshotFrames("bad", ['{"v":"', "中", '"}']);
+  const invalid = [
+    [begin, a, c, end], [begin, b, a, c, end], [begin, a, a, b, c, end],
+    [begin, a, b, c], [begin, a, b, end, c], [...frames, c], [begin, ...frames],
+    [{ ...begin, bytes: begin.bytes - 1 }, a, b, c, end],
+    [{ ...begin, bytes: begin.bytes + 1 }, a, b, c, end],
+    [begin, { ...a, index: -1 }, a, b, c, end], [begin, a, { ...b, data: 100 }, c, end],
+    [begin, a, b, { ...c, data: "xx" }, end],
+  ];
+  let next = 0;
+  const daemon = await mockDaemon((command, socket) => {
+    if (command.method !== "session.snapshot") return false;
+    sendFrames(socket, [...invalid[next++], response(command.request_id)]);
+    return true;
+  });
+  try {
+    for (const index of invalid.keys()) {
+      await assert.rejects(daemon.worker.callDaemon("session.snapshot"), /snapshot/i, `case ${index}`);
+      assertReleased(daemon.worker);
+    }
+    assert.deepEqual(await daemon.worker.callDaemon("daemon.status"), {});
+  } finally { await daemon.close(); }
+});
+
+test("repeated timeouts release snapshots and ignore late frames without detaching the subscriber", async () => {
+  const wire = snapshotFrames("late", ['{"v":"', "x".repeat(65536), '"}']);
+  let request = "";
+  const daemon = await mockDaemon((command, socket) => {
+    if (command.method !== "session.snapshot") return false;
+    request = command.request_id;
+    sendFrames(socket, [...wire.frames, { type: "event", event: "sent" }]);
+    return true;
+  });
+  const release = daemon.worker.subscribeClient();
+  const cursor = daemon.worker.eventCursor;
+  try {
+    for (let i = 0; i < 6; i++) {
+      const sent = once(daemon.worker, "event");
+      const timeout = assert.rejects(daemon.worker.callDaemon("session.snapshot", {}, 40), /timed out/);
+      await sent;
+      await timeout;
+      const flushed = once(daemon.worker, "event");
+      daemon.push([wire.response(request), ...wire.frames, { type: "event", event: "flushed" }]);
+      await flushed;
+      assertReleased(daemon.worker);
+    }
+    assert.equal(daemon.worker.metrics.timedOutRequests, 6);
+    assert.equal(daemon.worker.replayAfter(cursor).reset, null);
+  } finally { release(); await daemon.close(); }
+});
+
+test("late replies are discarded without parsing or evicting a concurrent transfer", async () => {
+  const old = snapshotFrames("old", ["not JSON"]);
+  const live = snapshotFrames("live", ['{"ok":true}']);
+  const ids: string[] = [];
+  const daemon = await mockDaemon((command, socket) => {
+    if (command.method !== "session.snapshot") return false;
+    ids.push(command.request_id);
+    if (ids.length === 2) sendFrames(socket, [old.begin, live.begin, ...old.chunks, ...live.chunks,
+      old.end, live.end, { type: "event", event: "buffered" }]);
+    return true;
+  });
+  const controller = new AbortController();
+  try {
+    const buffered = once(daemon.worker, "event");
+    const first = assert.rejects(daemon.worker.callDaemon("session.snapshot", {}, 5000, controller.signal),
+      { name: "AbortError" });
+    const second = daemon.worker.callDaemon("session.snapshot");
+    await buffered;
+    assert.equal(daemon.worker.metrics.snapshotTransfers, 2);
+    assert.equal(daemon.worker.metrics.pendingRequests, 2);
+    controller.abort();
+    await first;
+    const delivered = once(daemon.worker, "event");
+    daemon.push([old.response(ids[0]), { type: "event", event: "late" }]);
+    await delivered;
+    assert.equal(daemon.worker.metrics.snapshotBytes, live.begin.bytes);
+    assert.equal(daemon.worker.metrics.snapshotTransfers, 1);
+    daemon.push([live.response(ids[1])]);
+    assert.deepEqual(await second, { ok: true });
+    assertReleased(daemon.worker);
+  } finally { await daemon.close(); }
+});
+
+test("snapshot TTL is absolute and expired transfers cannot be revived by late chunks", async (t) => {
+  const wire = snapshotFrames("expire", ['{"a":', "1}"]);
+  let id = "";
+  const daemon = await mockDaemon((command, socket) => {
+    if (command.method !== "session.snapshot") return false;
+    id = command.request_id;
+    sendFrames(socket, [wire.begin, { type: "event", event: "ready" }]);
+    return true;
+  });
+  try {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ready = once(daemon.worker, "event");
+    const result = assert.rejects(daemon.worker.callDaemon("session.snapshot", {}, 90_000), /snapshot.*expired/);
+    await ready;
+    t.mock.timers.tick(29_000);
+    const received = once(daemon.worker, "event");
+    daemon.push([wire.chunks[0], { type: "event", event: "chunk" }]);
+    await received;
+    assert.equal(daemon.worker.metrics.snapshotBytes, 5);
+    t.mock.timers.tick(1001);
+    assertReleased(daemon.worker, 1);
+    assert.equal(daemon.worker.metrics.snapshotExpired, 1);
+    daemon.push([wire.chunks[1], wire.end, ...wire.frames, wire.response(id)]);
+    await result;
+    assertReleased(daemon.worker);
+  } finally { t.mock.timers.reset(); await daemon.close(); }
+});
+
+test("untrusted snapshot lengths and host-wide reservations fail explicitly without allocating the claim", async () => {
+  const max = 128 * 1024 * 1024;
+  const wire = snapshotFrames("over", ["{}"]);
+  const claims = [
+    { bytes: max + 1 }, { chunks: 2 ** 32, bytes: max }, { chunks: 1.5 }, { chunks: -1 },
+    { bytes: 0 }, { bytes: "2" }, { bytes: 1 },
+  ];
+  let next = 0;
+  const daemon = await mockDaemon((command, socket) => {
+    if (command.method !== "session.snapshot") return false;
+    const claim = claims[next++];
+    sendFrames(socket, [claim ? { ...wire.begin, ...claim } : wire.begin, ...wire.chunks,
+      wire.end, wire.response(command.request_id)]);
+    return true;
+  });
+  const other = await mockDaemon((command, socket) => {
+    if (command.method !== "session.snapshot") return false;
+    sendFrames(socket, [{ ...wire.begin, transfer_id: "one", bytes: max },
+      { ...wire.begin, transfer_id: "two", bytes: max }, { type: "event", event: "full" }]);
+    return true;
+  });
+  try {
+    for (const index of claims.keys()) {
+      await assert.rejects(daemon.worker.callDaemon("session.snapshot"),
+        index === 0 ? /snapshot.*limit/ : /snapshot/);
+      assertReleased(daemon.worker);
+    }
+    const ready = once(other.worker, "event");
+    const abort = new AbortController();
+    const held = assert.rejects(other.worker.callDaemon("session.snapshot", {}, 5000, abort.signal), { name: "AbortError" });
+    await ready;
+    assert.equal(other.worker.metrics.snapshotBytes, 0);
+    assert.equal(other.worker.metrics.snapshotReservedBytes, 2 * max);
+    await assert.rejects(daemon.worker.callDaemon("session.snapshot"), /snapshot.*capacity/);
+    abort.abort();
+    await held;
+    assertReleased(other.worker);
+    assert.equal(daemon.worker.metrics.hostSnapshotReservedBytes, 0);
+    assert.deepEqual(await daemon.worker.callDaemon("session.snapshot"), {});
+  } finally { await other.close(); await daemon.close(); }
+});
+
+for (const reason of ["disconnect", "revoke", "close", "worker exit", "invalid JSON", "abort", "failed response"]) {
+  test(`partial snapshot releases bytes on ${reason} and preserves mutation identity`, async () => {
+    const wire = snapshotFrames("partial", ['{"v":', "1}"]);
+    let client: Socket;
+    let id = "";
+    const daemon = await mockDaemon((command, socket) => {
+      if (command.method !== "turn.submit") return false;
+      id = command.request_id;
+      client = socket;
+      sendFrames(socket, [wire.begin, wire.chunks[0], { type: "event", event: "buffered" }]);
+      return true;
+    });
+    const controller = new AbortController();
+    try {
+      const ready = once(daemon.worker, "event");
+      const result = assert.rejects(daemon.worker.call("turn.submit", {}, 5000, "once", controller.signal),
+        (error: any) => error.data?.command_id === "once" &&
+          (reason === "failed response" ? error.message === "denied" : error.data?.status === "uncertain"));
+      await ready;
+      assert.equal(daemon.worker.metrics.snapshotBytes, 5);
+      if (reason === "disconnect") daemon.disconnect();
+      if (reason === "revoke") daemon.worker.revoke();
+      if (reason === "close") await daemon.worker.close();
+      if (reason === "worker exit") daemon.push([{ type: "event", event: "worker/exited" }]);
+      if (reason === "invalid JSON") client!.write("invalid\n");
+      if (reason === "abort") controller.abort();
+      if (reason === "failed response") daemon.push([{ id, type: "response", ok: false, error: { message: "denied" } }]);
+      await result;
+      if (reason === "worker exit") await daemon.worker.close();
+      assertReleased(daemon.worker);
+    } finally { await daemon.close(); }
+  });
+}
+
+test("serialization failure and pre-dispatch cancellation leave no pending call", async () => {
+  const daemon = await mockDaemon();
+  try {
+    await assert.rejects(daemon.worker.callDaemon("session.snapshot", { invalid: 1n }), /BigInt/);
+    await assert.rejects(daemon.worker.callDaemon("session.snapshot", {}, 1000, AbortSignal.abort()), { name: "AbortError" });
+    assertReleased(daemon.worker);
+  } finally { await daemon.close(); }
+});
+
+test("same session, transfer and command IDs stay scoped to each workspace connection and journal", async () => {
+  const journals = new Map<string, string>();
+  const held = new Map<string, { socket: Socket; id: string }>();
+  const clients = new Set<string>();
+  const ready = new EventEmitter();
+  const daemon = await mockDaemon((command, socket) => {
+    const reply = (result: unknown) => sendFrames(socket, [{ type: "response", id: command.request_id, ok: true, result }]);
+    if (command.method === "agent.list") {
+      reply(["a", "b"].map(agent_id => ({ agent_id, session_path: join(daemon.worker.workspaceRoot, agent_id, "same.jsonl") })));
+    } else if (command.method === "session.snapshot") {
+      const agent = command.agent_id!;
+      clients.add(command.client_id!);
+      held.set(agent, { socket, id: command.request_id });
+      sendFrames(socket, [...snapshotFrames("shared", [JSON.stringify({ agent })]).frames,
+        { type: "event", event: "buffered", agent_id: agent }]);
+      if (held.size === 2) ready.emit("both");
+    } else if (command.method === "turn.submit") {
+      journals.set(`${command.journal_id}:${command.command_id}`, command.agent_id!);
+      reply({ accepted: true });
+    } else if (command.method === "command.status") {
+      const agent = journals.get(`${command.journal_id}:${command.params?.command_id}`);
+      reply(agent ? { status: "completed", agent } : { status: "not_found" });
+    } else return false;
+    return true;
+  });
+  const root = daemon.worker.workspaceRoot;
+  const [a, b] = ["a", "b"].map(name => new AgentWorker(join(root, name), join(root, name, "same.jsonl"),
+    root, { runtimeDirectory: root, clientNamespace: "same-host", allowLaunch: false }));
+  const status = (worker: AgentWorker) => worker.callDaemon("command.status", { command_id: "same-command" });
+  try {
+    const both = once(ready, "both");
+    const buffered = Promise.all([once(a, "event"), once(b, "event")]);
+    const first = a.call("session.snapshot");
+    const second = b.call("session.snapshot");
+    await both;
+    await buffered;
+    assert.equal(clients.size, 2);
+    assert.equal(a.metrics.snapshotTransfers, 1);
+    assert.equal(b.metrics.snapshotTransfers, 1);
+    for (const [agent, result] of [["b", second], ["a", first]] as const) {
+      const { socket, id } = held.get(agent)!;
+      sendFrames(socket, [snapshotFrames("shared", []).response(id)]);
+      assert.deepEqual(await result, { agent });
+    }
+    assert.equal(a.replayAfter(b.eventCursor).reset, "generation");
+    assert.deepEqual(a.eventsAfter().map(event => event.agent_id), ["a"]);
+    assert.deepEqual(b.eventsAfter().map(event => event.agent_id), ["b"]);
+    await a.call("turn.submit", {}, 1000, "same-command");
+    assert.deepEqual(await status(b), { status: "not_found" });
+    await b.call("turn.submit", {}, 1000, "same-command");
+    await a.close();
+    assert.deepEqual(await status(a), { status: "completed", agent: "a" });
+    assert.deepEqual(await status(b), { status: "completed", agent: "b" });
+    assert.equal(journals.size, 2);
+    assertReleased(a);
+    assertReleased(b);
+  } finally { await a.close(); await b.close(); await daemon.close(); }
+});
+
+test("a rejected attach snapshot does not poison the next explicit open", async () => {
+  let attempts = 0;
+  const daemon = await mockDaemon((command, socket) => {
+    if (command.method !== "agent.attach" || ++attempts !== 1) return false;
+    const wire = snapshotFrames("first", ["{}"]);
+    sendFrames(socket, [wire.begin, ...wire.chunks, wire.response(command.request_id, { agent: {} })]);
+    return true;
+  });
+  try {
+    await assert.rejects(daemon.worker.start(), /snapshot/);
+    assertReleased(daemon.worker);
+    assert.equal((await daemon.worker.start()).session_id, "test-session");
+    assert.equal(attempts, 2);
+  } finally { await daemon.close(); }
+});
+
+test("unrelated status calls cannot pin expired reservations or admit late frames in either order", async (t) => {
+  const held: { socket: Socket; id: string }[] = [];
+  const large = { ...snapshotFrames("partial", ["{}"]).begin, bytes: 128 * 1024 * 1024, chunks: 2048 };
+  const partial = [large, { type: "snapshot.chunk", transfer_id: "partial", index: 0, data: "x".repeat(65536) }];
+  const handle = (command: MockCommand, socket: Socket) => {
+    if (command.method === "daemon.status" || command.method === "command.status") {
+      held.push({ socket, id: command.request_id });
+      if (command.params?.last) sendFrames(socket, [...partial, { type: "event", event: "ready" }]);
+    } else if (command.method === "session.snapshot") {
+      if (command.params?.last) sendFrames(socket, [...partial, { type: "event", event: "ready" }]);
+    } else return false;
+    return true;
+  };
+  const a = await mockDaemon(handle), b = await mockDaemon(handle);
+  const c = await mockDaemon((command, socket) => {
+    if (command.method !== "session.snapshot") return false;
+    const wire = snapshotFrames("partial", ["{}"]);
+    sendFrames(socket, [...wire.frames, wire.response(command.request_id)]);
+    return true;
+  });
+  try {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const ready = Promise.all([once(a.worker, "event"), once(b.worker, "event")]);
+    const statusA = a.worker.callDaemon("command.status");
+    const first = assert.rejects(a.worker.callDaemon("session.snapshot", { last: true }, 100), /timed out/);
+    const second = assert.rejects(b.worker.callDaemon("session.snapshot", {}, 100), /timed out/);
+    const statusB = b.worker.callDaemon("daemon.status", { last: true });
+    await ready;
+    const before = c.worker.metrics.hostSnapshotReservedBytes;
+    t.mock.timers.tick(101);
+    await Promise.all([first, second]);
+    const after = c.worker.metrics.hostSnapshotReservedBytes;
+    const flushed = Promise.all([once(a.worker, "event"), once(b.worker, "event")]);
+    for (const { socket } of held) sendFrames(socket, [...partial, { type: "event", event: "late" }]);
+    await flushed;
+    const remaining = [a.worker.metrics, b.worker.metrics];
+    const result = await c.worker.callDaemon("session.snapshot").catch(error => error.message);
+    for (const { socket, id } of held) sendFrames(socket, [{ type: "response", id, ok: true, result: {} }]);
+    await Promise.all([statusA, statusB]);
+    assert.equal(before, 256 * 1024 * 1024);
+    assert.equal(after, 0);
+    for (const metrics of remaining) {
+      assert.equal(metrics.pendingRequests, 1);
+      assert.equal(metrics.snapshotReservedBytes, 0);
+      assert.equal(metrics.snapshotBytes, 0);
+    }
+    assert.deepEqual(result, {});
+  } finally {
+    t.mock.timers.reset();
+    await Promise.all([a.close(), b.close(), c.close()]);
+  }
+});
+
+test("tagged transfers release on owner cancellation while a concurrent snapshot remains usable", async () => {
+  const live = snapshotFrames("live", ['{"kept":true}']);
+  const lost = snapshotFrames("lost", ["{}"]);
+  const ids: string[] = [];
+  const daemon = await mockDaemon((command, socket) => {
+    if (command.method !== "session.snapshot") return false;
+    ids.push(command.request_id);
+    if (ids.length === 2) sendFrames(socket, [
+      { ...live.begin, request_id: ids[0] }, { ...lost.begin, request_id: ids[1] },
+      ...live.chunks, ...lost.chunks, live.end, { type: "event", event: "buffered" },
+    ]);
+    return true;
+  });
+  try {
+    const abort = new AbortController();
+    const ready = once(daemon.worker, "event");
+    const kept = daemon.worker.callDaemon("session.snapshot");
+    const cancelled = assert.rejects(daemon.worker.callDaemon("session.snapshot", {}, 5000, abort.signal),
+      { name: "AbortError" });
+    await ready;
+    const before = daemon.worker.metrics.snapshotTransfers;
+    abort.abort();
+    await cancelled;
+    const after = daemon.worker.metrics.snapshotReservedBytes;
+    const flushed = once(daemon.worker, "event");
+    daemon.push([{ ...lost.begin, request_id: ids[1] }, ...lost.chunks, lost.end, { type: "event", event: "late" }]);
+    await flushed;
+    const late = daemon.worker.metrics.snapshotReservedBytes;
+    daemon.push([live.response(ids[0])]);
+    assert.deepEqual(await kept, { kept: true });
+    assert.equal(before, 2);
+    assert.equal(after, live.begin.bytes);
+    assert.equal(late, live.begin.bytes);
+    assertReleased(daemon.worker);
+  } finally { await daemon.close(); }
+});
+
+test("rejection overflow cannot revive a duplicate or evict a valid concurrent transfer", async () => {
+  const bad = snapshotFrames("duplicate", ["{}"]);
+  const good = snapshotFrames("accepted", ['{"safe":true}']);
+  const ids: string[] = [];
+  const daemon = await mockDaemon((command, socket) => {
+    if (command.method !== "session.snapshot") return false;
+    ids.push(command.request_id);
+    if (ids.length === 2) sendFrames(socket, [
+      good.begin, bad.begin, bad.begin,
+      ...Array.from({ length: 32 }, (_, i) => ({ ...bad.begin, transfer_id: "noise-" + i, bytes: 2 ** 31 })),
+      ...bad.frames, ...snapshotFrames("noise-31", ["{}"]).frames,
+      ...good.chunks, good.end, { type: "event", event: "buffered" },
+    ]);
+    if (ids.length === 3) sendFrames(socket, [...bad.frames, bad.response(command.request_id)]);
+    return true;
+  });
+  try {
+    const ready = once(daemon.worker, "event");
+    const rejected = assert.rejects(daemon.worker.callDaemon("session.snapshot"), /snapshot.*duplicate/);
+    const accepted = daemon.worker.callDaemon("session.snapshot");
+    await ready;
+    const metrics = daemon.worker.metrics;
+    daemon.push([bad.response(ids[0]), good.response(ids[1])]);
+    const [result] = await Promise.all([accepted, rejected]);
+    assert.deepEqual(result, { safe: true });
+    assert.equal(metrics.snapshotTransfers, 1);
+    assert.equal(metrics.snapshotReservedBytes, good.begin.bytes);
+    assert.equal(metrics.snapshotRejectionsHeld, 32);
+    assert.equal(metrics.snapshotAdmissionBlocked, true);
+    assert.equal(daemon.worker.metrics.snapshotRejectionsHeld, 0);
+    assert.equal(daemon.worker.metrics.snapshotAdmissionBlocked, false);
+    assert.deepEqual(await daemon.worker.callDaemon("session.snapshot"), {});
+    assertReleased(daemon.worker);
+  } finally { await daemon.close(); }
+});
+
+test("a mismatched or stale response cannot take a tagged snapshot from its owner", async () => {
+  const wire = snapshotFrames("shared", ['{"value":42}']);
+  const ids: string[] = [];
+  const daemon = await mockDaemon((command, socket) => {
+    if (command.method !== "session.snapshot") return false;
+    ids.push(command.request_id);
+    if (ids.length === 2) sendFrames(socket, [
+      { ...wire.begin, request_id: ids[0] }, ...wire.chunks, wire.end,
+      wire.response("late"), wire.response(ids[1]), wire.response(ids[0]),
+    ]);
+    return true;
+  });
+  try {
+    const owner = daemon.worker.callDaemon("session.snapshot");
+    const foreign = assert.rejects(daemon.worker.callDaemon("session.snapshot"), /snapshot request id/);
+    const [result] = await Promise.all([owner, foreign]);
+    assert.deepEqual(result, { value: 42 });
+    assertReleased(daemon.worker);
   } finally { await daemon.close(); }
 });

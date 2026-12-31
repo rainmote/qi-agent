@@ -10,7 +10,9 @@ import { transcript, progress, answer, commandSummaries, summaryOutput } from '.
 
 const output = resolve(process.env.QI_AGENT_BROWSER_ARTIFACTS);
 await mkdir(output, { recursive: false });
-const report = { status: 'RUNNING', engine: process.env.QI_AGENT_BROWSER_ENGINE || 'chromium', headless: true,
+const report = { status: 'RUNNING', engine: process.env.QI_AGENT_BROWSER_ENGINE || 'chromium', headless: true, suite: 'transcript',
+  sourceSha: process.env.QI_AGENT_UI_SOURCE_SHA, invocationId: process.env.QI_AGENT_UI_INVOCATION_ID,
+  runId: process.env.GITHUB_RUN_ID ?? null, runAttempt: process.env.GITHUB_RUN_ATTEMPT ?? null,
   scope: 'Core Preview production transcript; offline synthetic worker events', startedAt: new Date().toISOString(),
   cases: transcriptSpecs.map(spec => ({ ...spec, assertions: {}, status: 'NOT_RUN' })), errors: [], cleanup: {} };
 const save = () => writeFile(resolve(output, 'result.json'), JSON.stringify(report, null, 2) + '\n');
@@ -28,6 +30,28 @@ async function expandGroups(page) {
     if (await toggle.getAttribute('aria-expanded') !== 'true') await toggle.click();
   }
 }
+// Record both phases before the original clear. The assertions below run first.
+async function recordPhase(page, row, phase) {
+  const selector = text => page.locator(text).filter({ hasText: '首条结果' });
+  const screenshot = row.id + '-' + phase + '.png';
+  (row.metrics ??= {})[phase] = {
+    durable: await selector('.message-assistant:not(.is-streaming)').count(),
+    preview: await selector('.is-streaming').count(),
+    outcomes: await page.locator('.run-outcome').count(),
+    screenshot,
+  };
+  await page.screenshot({ path: resolve(output, screenshot), fullPage: true, animations: 'disabled' });
+}
+
+async function notify(page, ...events) {
+  await page.evaluate(events => {
+    const source = window.sources.findLast(s => !s.closed && s.url.includes('/events?'));
+    for (const [event, data] of events) source.dispatchEvent(new MessageEvent('worker', {
+      data: JSON.stringify({ type: 'event', event, data }),
+    }));
+  }, events);
+}
+
 async function dispatch(page, events, phase = 'idle') {
   await page.evaluate(({ events, phase }) => {
     const source = window.sources.findLast(source => !source.closed);
@@ -149,7 +173,8 @@ try {
         assert.equal(await page.getByText('fresh evidence').count(), 0);
       }
       else if (['draft', 'interruption', 'resend'].includes(row.kind)) {
-        await checkRecovery({ page, controls, kind: row.kind, check, dispatch, module });
+        await checkRecovery({ page, controls, kind: row.kind, check, dispatch, module,
+          checkModelSettings: row.id === 'opt3-transcript-interruption-320' });
       } else if (row.kind === 'paged-recovery') {
         const restore = page.getByRole('button', { name: '恢复到草稿' });
         const resend = page.getByRole('button', { name: '原样重送' });
@@ -391,6 +416,45 @@ try {
         check('default detailed', await page.locator('.virtualized-timeline').getAttribute('data-transcript-view') === 'detailed');
         check('live process flat', await page.locator('.process-group').count() === 0);
         check('all seven calls accessible once', await page.locator('.tool-batch-row').count() === 7);
+        const partial = (revision, content) => ['agent/state', { phase: 'model', revision,
+          'run-id': 'ui-run', 'partial-assistant': content }];
+        const input = page.locator('.composer-editor textarea');
+        await input.fill('保留草稿');
+        await notify(page, partial(4, '最新预览'), partial(3, '迟到的预览'));
+        await page.getByText('最新预览', { exact: true }).waitFor();
+        assert.equal(await page.getByText('迟到的预览').count(), 0);
+        assert(await input.evaluate(node => node === document.activeElement));
+        await notify(page, partial(5, '审批前'), ['interaction/request', {
+          id: 'gate', revision: 1, title: '待确认', message: '浏览器测试', items: [{ value: 'allow', label: '允许' }],
+        }]);
+        await page.locator('.approval-panel').waitFor();
+        await notify(page, ['interaction/resolved', { id: 'gate', revision: 2 }], partial(6, '错误前'),
+          ['remote/run-result', { ok: false, error: { message: '模拟请求失败' } }]);
+        await page.locator('.timeline .inline-error').filter({ hasText: '模拟请求失败' }).waitFor();
+        if (row.id === 'opt3-transcript-default-live') {
+          // A worker can persist the answer before the final idle state or run outcome arrives.
+          await notify(page, partial(7, '首条结果'));
+          await page.locator('.is-streaming').filter({ hasText: '首条结果' }).waitFor();
+          await dispatch(page, [
+            { id: 'start8', seq: events.length + 1, type: 'step/start', data: { step: 8 } },
+            { id: 'reply8', seq: events.length + 2, type: 'message', data: {
+              'run-id': 'ui-run', step: 8, message: { role: 'assistant', content: '首条结果' } } },
+          ]);
+          await page.locator('.message-assistant:not(.is-streaming)').filter({ hasText: '首条结果' }).waitFor();
+          await settle(page);
+          check('durable answer replaces preview before the terminal', await page.getByText('首条结果', { exact: true }).count() === 1);
+          await recordPhase(page, row, 'persisted');
+          await dispatch(page, [{ id: 'start9', seq: events.length + 3, type: 'step/start', data: { step: 9 } }]);
+          await notify(page, partial(8, '首条结果')); await settle(page);
+          check('next step can stream the same text', await page.locator('.is-streaming').filter({ hasText: '首条结果' }).count() === 1);
+          await recordPhase(page, row, 'next-step');
+          await dispatch(page, [{ id: 'clear-stream', seq: events.length + 4, type: 'session/clear', data: {} }]);
+        } else {
+          await dispatch(page, [{ id: 'clear-stream', seq: events.length + 1, type: 'session/clear', data: {} }]);
+        }
+        await settle(page);
+        assert.equal(await page.locator('[data-row-id="__live-stream__"]').count(), 0, 'clear cancels pending text');
+        assert.equal(await input.inputValue(), '保留草稿');
       } else if (row.kind === 'failure') {
         check('failure retained in turn', /1 失败/.test(await page.locator('.turn-process-toggle').innerText()));
         await expandTurn(page);
@@ -408,9 +472,20 @@ try {
       } else if (row.kind === 'focus') {
         const tool = page.locator('.tool-batch-row').last();
         await tool.focus(); const handle = await tool.elementHandle();
+        const partial = revision => ['agent/state', { phase: 'model', revision, 'run-id': 'ui-run',
+          'partial-assistant': '临时正文' + revision, 'partial-reasoning': '临时思考' }];
+        await notify(page, partial(4));
+        await page.getByText('临时正文4', { exact: true }).waitFor();
+        assert(await handle.evaluate(node => node === document.activeElement));
         const completed = transcript();
+        await notify(page, partial(5));
+        // dispatch's revision 3 is stale. The durable terminal alone retires the tail.
         await dispatch(page, completed.slice(events.length));
         await page.locator('.run-outcome').waitFor(); await settle(page);
+        assert.equal(await page.getByText(/临时正文/).count(), 0, 'terminal retires the pending frame');
+        assert.equal(await page.locator('.message-assistant').filter({ hasText: answer }).count(), 1);
+        await notify(page, ['agent/state', { phase: 'idle', revision: 6 }]);
+        await settle(page);
         check('focused control survives settlement', await handle.evaluate(node => node.isConnected && node === document.activeElement));
         await page.keyboard.press('Enter'); await page.locator('.tool-details').waitFor();
         const outer = page.locator('.turn-process-toggle'); await outer.click(); await outer.click();

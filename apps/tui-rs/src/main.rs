@@ -677,14 +677,8 @@ fn entrypoint() -> Result<()> {
         }
         Some("stop") => {
             let agent_id = positional(tail, 0).context("stop requires an agent id")?;
-            let mut attached = client::attach_or_create(
-                Some(agent_id),
-                repository_root.as_deref(),
-                config_path.as_deref(),
-                None,
-                None,
-            )?;
-            let result = attached.connection.call("agent.stop", json!({}))?;
+            let result =
+                client::stop_agent(agent_id, repository_root.as_deref(), config_path.as_deref())?;
             print_json(&result)
         }
         Some("new") => {

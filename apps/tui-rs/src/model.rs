@@ -334,6 +334,7 @@ pub struct UiProjection {
     pub notifications: Vec<Notification>,
     pub seen_event_ids: HashSet<String>,
     pub current_batch: Option<String>,
+    pub current_batch_run_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]

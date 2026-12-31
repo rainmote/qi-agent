@@ -111,6 +111,51 @@ test("web transport rejects malformed Host without terminating the server", { ti
   } finally { await fixture.close(); }
 });
 
+test("progressive bootstrap returns workspace metadata without starting or waiting for any catalog", async () => {
+  const fixture = await streamFixture();
+  const { host, base } = fixture;
+  const headers = { Authorization: "Bearer stream-test" };
+  let release!: () => void;
+  const held = new Promise<void>(resolve => { release = resolve; });
+  const calls: string[] = [];
+  const get = async (path: string) => {
+    const response = await fetch(base + path, { headers });
+    assert.equal(response.status, 200);
+    return (await response.json() as { result: unknown }).result;
+  };
+  try {
+    const path = join(host.workspaces.list()[0].path, "second");
+    await mkdir(path);
+    await host.workspaces.add(path);
+    const workspaces = host.workspaces.list();
+    const list = host.sessions.list.bind(host.sessions);
+    host.sessions.list = async workspace => {
+      calls.push(workspace.id);
+      if (workspace.id === workspaces[0].id) await held;
+      return list(workspace);
+    };
+    const target = workspaces[1], directory = join(target.path, ".qi-agent", "sessions");
+    await mkdir(directory, { recursive: true });
+    await writeFile(join(directory, "one.jsonl"), JSON.stringify({ type: "session/start", data: { session_id: "one" } }) + "\n");
+    const before = performance.now();
+    const progressive = await Promise.race([get("/api/bootstrap?progressive=1"),
+      new Promise<null>(resolve => setTimeout(() => resolve(null), 1000).unref())]);
+    const elapsed = performance.now() - before;
+    assert.deepEqual(calls, [], "Progressive bootstrap must not touch a catalog");
+    const metadata = { workspaces, activeWorkspaceId: workspaces[0].id,
+      catalogs: workspaces.map(({ id }) => ({ workspaceId: id, sessions: [] })) };
+    assert.deepEqual(progressive, metadata);
+    const rows = await get(`/api/sessions?workspace=${target.id}`) as { id: string }[];
+    assert.deepEqual(rows.map(row => row.id), ["one"]);
+    assert.deepEqual(calls, [target.id]);
+    console.log(JSON.stringify({ progressiveBootstrapMs: elapsed, catalogCalls: 0, workspaces: workspaces.length }));
+    release();
+    const legacy = { ...metadata, catalogs: [metadata.catalogs[0], { workspaceId: target.id, sessions: rows }] };
+    assert.deepEqual(await get("/api/bootstrap"), legacy);
+    assert.deepEqual(await get("/api/bootstrap?progressive=0"), legacy);
+  } finally { release(); await fixture.close(); }
+});
+
 test("token bootstrap commits a protected same-origin document before using the Strict cookie", async () => {
   const fixture = await streamFixture();
   try {
@@ -773,7 +818,7 @@ test("web host increments the port until one is available", async () => {
 
 test("provider save exposes reload failures and retry does not resave credentials", async () => {
   const fixture = await streamFixture();
-  const calls: Array<readonly string[] | undefined> = [];
+  const calls: Array<Parameters<typeof fixture.host.sessions.reloadProviderSettings>[0]> = [];
   fixture.host.sessions.reloadProviderSettings = async (ids) => {
     calls.push(ids);
     return { scope: "open-web-sessions", applied: ids ? ["failed"] : [], failures: ids ? []
@@ -793,6 +838,33 @@ test("provider save exposes reload failures and retry does not resave credential
     assert.deepEqual(retried.result.applied, ["failed"]);
     assert.deepEqual(calls, [undefined, ["failed"]]);
     assert.equal((await post("/api/providers/reload", { sessionIds: "invalid" })).status, 400);
+  } finally { await fixture.close(); }
+});
+
+test("provider retry accepts scoped and legacy IDs and validates the entire batch before dispatch", async () => {
+  const fixture = await streamFixture();
+  const calls: Array<Parameters<typeof fixture.host.sessions.reloadProviderSettings>[0]> = [];
+  fixture.host.sessions.reloadProviderSettings = async ids => {
+    calls.push(ids);
+    return { scope: "open-web-sessions", applied: [], failures: [] };
+  };
+  const post = (body: unknown) => fetch(`${fixture.base}/api/providers/reload`, {
+    method: "POST", headers: { Authorization: "Bearer stream-test", "Content-Type": "application/json", Origin: fixture.base },
+    body: JSON.stringify(body),
+  });
+  try {
+    const workspaceId = fixture.host.workspaces.list()[0].id, target = { sessionId: "same", workspaceId };
+    assert.equal((await post({ sessionIds: [target, "unique"] })).status, 200);
+    assert.equal((await post({ sessionIds: ["same"], workspaceId })).status, 200);
+    assert.deepEqual(calls, [[target, "unique"], [target]]);
+    for (const bad of [null, {}, [], "", " ", "x".repeat(257), { sessionId: "same" }, { workspaceId },
+      { ...target, workspaceId: null }, { ...target, workspaceId: " " }, { ...target, workspaceId: "a".repeat(257) },
+      { ...target, sessionId: 1 }, { ...target, sessionId: "" }, { ...target, sessionId: "z".repeat(257) }]) {
+      assert.equal((await post({ sessionIds: [target, bad] })).status, 400, JSON.stringify(bad));
+    }
+    for (const invalid of [{}, { sessionIds: Array(257).fill(target) }, { sessionIds: ["same"], workspaceId: null },
+      { sessionIds: [target], workspaceId: "conflicting" }]) assert.equal((await post(invalid)).status, 400);
+    assert.equal(calls.length, 2, "a malformed scope must never fall back to a legacy ID or partial dispatch");
   } finally { await fixture.close(); }
 });
 

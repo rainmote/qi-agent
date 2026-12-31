@@ -147,3 +147,25 @@ test("compact splits mixed reasoning from narration without mutating durable eve
   assert.equal(reasoning[0].content,undefined);
   assert.equal(JSON.stringify(original),before);
 });
+
+test("stream reasoning closes in place when an answer starts and leaves durable grouping intact", () => {
+  const timeline = buildTimeline(events([["message", user], ["tool/call", tool]]));
+  const before = JSON.stringify(timeline.rows);
+  const transcript = displayTranscript(timeline, "standard", new Map([["steps:e1", true]]));
+  const start = transcript.liveTail(true, false)[0];
+  const end = transcript.liveTail(true, true)[0];
+  assert(start.kind === "step-control" && end.kind === "step-control");
+  assert.equal(start.closed, false);
+  assert.equal(end.closed, true);
+  assert.equal(start.id, end.id);
+  assert(start.open && end.open);
+  assert.deepEqual(start.content, end.content);
+  assert.deepEqual(end.content.map(row => row.kind), ["tools", "message"]);
+  assert.equal(end.batch.calls.length, 1);
+  assert.equal(transcript.rows.length, 3);
+  assert.equal(transcript.tailStart, 1);
+  assert.equal(JSON.stringify(timeline.rows), before);
+  const flat = displayTranscript(timeline, "detailed", new Map());
+  assert.equal(flat.tailStart, flat.rows.length);
+  assert.deepEqual(flat.liveTail(true, true).map(row => row.kind), ["message"]);
+});

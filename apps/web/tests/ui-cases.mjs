@@ -1,5 +1,66 @@
 // Reviewed UI case catalog. IDs and assertion names are part of acceptance.
 export const composerSpecs = [
+  { id: 'composer-first-rejection', width: 1250, height: 810, assertions: [
+    'first rejection recovers text and original attachment in its source only', 'reopening a pending turn releases only its own lock',
+    'newer draft requires confirmation before replacement', 'no implicit upload or resubmission',
+  ] },
+  { id: 'composer-scoped-drafts', width: 1250, height: 810, assertions: [
+    'ordinary text and attachments stay together', 'namesake sessions have independent editors', 'navigation does not submit',
+  ] },
+  { id: 'composer-dispatch-guard', width: 1250, height: 810, assertions: [
+    'approval during trust blocks dispatch and preserves input', 'phase changes cannot convert an in-flight send',
+    'a pending approval blocks an explicit retry after its status check',
+  ] },
+  { id: 'composer-first-snapshot', width: 1250, height: 810, assertions: [
+    'new worker approval is visible before sending', 'draft is retained in the opened session', 'no approval or turn sent',
+  ] },
+  { id: 'composer-unknown-admission', width: 1250, height: 810, assertions: [
+    'missing, null and empty receipts keep the original journal', 'reload and malformed completion never resubmit',
+    'only fresh manual retry reuses the exact frozen operation',
+  ] },
+  ...['504', 'missing-result'].flatMap(turnReceipt => ['open-failed', 'reply-first', 'switched', 'namesake'].map(navigation => ({
+    id: `composer-${turnReceipt}-${navigation}`, width: 1250, height: 810, turnReceipt, navigation,
+    assertions: ['original command, message and attachment stay journaled', 'one upload and one submit without reopening the source',
+      ...(navigation === 'switched' || navigation === 'namesake'
+        ? ['destination draft stays editable and sendable without a foreign lock']
+        : ['failed open keeps the source locked with a new draft', 'manual check uses the original scoped command without replay'])],
+  }))),
+  { id: 'runtime-context-idle', width: 1250, height: 810, assertions: [
+    'idle fill cannot cancel a message refresh', 'late idle fill cannot replace a message refresh',
+  ] },
+  { id: 'progressive-empty-workspace', width: 1250, height: 810, assertions: [
+    'explicit empty workspace opens no session', 'omitted and valid workspaces resolve normally', 'no creation or submission',
+  ] },
+  { id: 'provider-reload-workspaces', width: 1280, height: 840, assertions: [
+    'reload preserves the failed workspace and session', 'pending report survives switching same-ID workspaces',
+    'successes and warnings stay distinct across projects', 'ambiguous legacy failures remain visible without dispatch',
+    'retry does not open, create, submit or save again',
+  ] },
+  { id: 'runtime-context-order', width: 1250, height: 810, assertions: [
+    'new context arrives while previous read is delayed', 'old response cannot replace newer context',
+    'stale view remains detached after reopening', 'one scoped stream remains active',
+  ] },
+  { id: 'progressive-draft-mode', width: 1250, height: 820, assertions: [
+    'draft mode works with either request order', 'discovered mode survives a concurrent draft reset',
+    'draft input and send stay usable without creating a session',
+  ] },
+  { id: 'progressive-routing', width: 1360, height: 840, assertions: [
+    'metadata and selected catalog first', 'skeleton never opens a provisional draft', 'existing session works before presets',
+    'search updates across slow and failed projects', 'independent retry preserves draft', 'history ignores superseded catalogs',
+    'no implicit submission or session creation',
+  ] },
+  { id: 'progressive-retry-mobile', width: 390, height: 844, assertions: [
+    'persistent bootstrap failure', 'current catalog and open retry independently', 'preset failure does not block existing sessions',
+    'draft waits for a valid mode', 'no replay on retry', 'no horizontal overflow',
+  ] },
+  { id: 'progressive-ten-projects', width: 1280, height: 810, assertions: [
+    'ten scoped lists requested', 'input receives text before slow catalog', 'failed catalog isolated', 'no implicit writes',
+  ] },
+  { id: 'composer-retry-recovery', width: 1250, height: 810, assertions: [
+    'reload checks before replay', 'retry preserves command and attachment IDs', 'rejection unlocks and restores the original draft',
+    'other sessions stay empty', 'lost retry remains locked until reconciled', 'late rejection stays with the source session',
+    'an unrelated draft is never silently overwritten',
+  ] },
   { id: 'mcp-import-selection', width: 1250, height: 760, trust: 'allow', mcp: true },
   ...[1440, 390].map(width => ({ id: `sidebar-projects-${width}`, width, height: 844, assertions: [
     'all project groups visible together', 'same-name session opens in its own project',
@@ -12,6 +73,7 @@ export const composerSpecs = [
   { id: 'remember-provider-model', width: 1250, height: 760, trust: 'allow', assertions: [
     'provider distinguishes same-name models', 'rejected switch keeps selection and reload respects the existing session',
     'fresh draft uses remembered model before first submission', 'draft retry uses the latest choice',
+    'reopened draft keeps its choice through provider request completion before close',
     'removed model falls back without selecting it',
     'trust and model selection precede first send', 'submission completes while catalog is pending',
     'catalog failure is separate and never resubmits or restores the message',
@@ -31,6 +93,22 @@ export const composerSpecs = [
   { id: 'trusted-resize-1280to480', width: 1280, height: 840, trust: 'allow', long: true, resize: true },
   { id: 'trusted-height-only', width: 900, height: 840, trust: 'allow', long: true, resize: true },
   { id: 'trusted-running-expand', width: 900, height: 480, trust: 'allow', long: true, phase: 'model', expand: true },
+  ...['empty', 'deepseek', 'other', 'changed'].map(setup => ({ id: `composer-first-model-${setup}`,
+    width: setup === 'empty' ? 320 : 1280, height: 840, setup, assertions: [
+      'first screen is usable without creating a session', 'no horizontal overflow',
+      ...(setup === 'empty' ? ['setup and cancel keep text and attachment', 'save refreshes the draft without sending']
+        : ['configured model is visible without a setup dialog', 'settings are reachable from the model menu']),
+      ...(setup === 'changed' ? ['missing selection cannot send to a different provider']
+        : ['live provider identity selected before one submit', 'lost receipt is checked without replay']),
+    ] })),
+  { id: 'composer-provider-offline', width: 390, height: 844, assertions: [
+    'directory failure offers read-only retry', 'retry and settings reopen keep the draft without creating a session',
+    'configured alternatives can be selected before sending',
+  ] },
+  { id: 'composer-provider-repair', width: 390, height: 844, assertions: [
+    'latest provider failure links to models', 'saving credentials does not retry or discard a newer draft',
+    'explicit continuation uses the failed run once and keeps the draft',
+  ] },
 ];
 
 export const composerAssertions = [
@@ -98,6 +176,19 @@ export const transcriptSpecs = [
   { id: 'transcript-scroll-cap-320', width: 320, height: 600, mode: 'standard', kind: 'scroll',
     assertions: ['overflowing group is scrollable', 'panel capped at half viewport', 'last tool reachable', ...common] },
 ];
+
+// Keep the original reload and clear flows as separate regression cases.
+function extendTranscript(id, extra) {
+  const spec = transcriptSpecs.find(row => row.id === id);
+  return { ...spec, id: 'opt3-' + id, assertions: [...spec.assertions, ...extra] };
+}
+transcriptSpecs.push(
+  extendTranscript('transcript-interruption-320', ['failure offers model settings in its recovery area']),
+  extendTranscript('transcript-default-live', [
+    'durable answer replaces preview before the terminal', 'next step can stream the same text',
+  ]),
+);
+
 export const suites = {
   composer: { script: 'composer-browser.mjs', specs: composerSpecs.map(spec => ({ ...spec, assertions: spec.mcp ? [...composerAssertions, "local MCP preview", "explicit MCP exposure and revoke", "incremental MCP preserves selection"] : spec.assertions || composerAssertions })) },
   transcript: { script: 'transcript-browser.mjs', specs: transcriptSpecs },

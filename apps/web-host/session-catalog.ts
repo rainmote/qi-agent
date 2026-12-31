@@ -2,6 +2,7 @@ import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, readdir, type FileHandle } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { SessionSummary, Workspace } from "./types.js";
+import { TranscriptWatches } from "./transcript-watches.js";
 
 interface SessionMetadata {
   id: string | null;
@@ -28,6 +29,9 @@ interface CatalogEntry {
   pending: Buffer;
   prefix: Buffer;
   tail: Buffer;
+  // The last complete start/fork can sit far from either end of a forked log.
+  // null requires a full read because that identity record exceeded the bound.
+  identityGuard?: { offset: number; bytes: Buffer } | null;
   workspaceId: string;
 }
 
@@ -43,6 +47,8 @@ export interface CatalogStatistics {
 
 const READ_CHUNK = 64 * 1024;
 const APPEND_GUARD = 1024;
+const LF = Buffer.from("\n");
+const MAX_CHANGE_ROUNDS = 8;
 
 function fingerprint(info: BigIntStats): Fingerprint {
   const size = Number(info.size);
@@ -63,6 +69,32 @@ function sameVersion(left: Fingerprint, right: Fingerprint): boolean {
     && left.mtimeNs === right.mtimeNs && left.ctimeNs === right.ctimeNs;
 }
 
+export const sessionKey = (workspaceId: string, id: string) => JSON.stringify([workspaceId, id]);
+
+function sessionDirectories(workspace: Workspace) {
+  return [".qi-agent", ".bb-agent"].map(name => join(workspace.path, name, "sessions"));
+}
+
+// Directory versions cover creation, rename and removal, including a legacy
+// directory appearing after the last scan. Never follow a linked metadata root.
+async function directoryVersion(directory: string): Promise<string> {
+  try {
+    const root = await lstat(dirname(directory), { bigint: true });
+    if (!root.isDirectory()) return "linked-root";
+    const info = await lstat(directory, { bigint: true });
+    if (!info.isDirectory()) return "linked-directory";
+    return [root.dev, root.ino, root.birthtimeNs, info.dev, info.ino, info.birthtimeNs,
+      info.mtimeNs, info.ctimeNs, info.size].join(":");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+    throw error;
+  }
+}
+
+async function directoryStamp(workspace: Workspace) {
+  return (await Promise.all(sessionDirectories(workspace).map(directoryVersion))).join("|");
+}
+
 function emptyMetadata(): SessionMetadata {
   return { id: null, name: null, label: null, eventCount: 0, messageCount: 0, updatedAt: null };
 }
@@ -72,6 +104,7 @@ export class SessionCatalog {
   readonly concurrency: number;
   #entries = new Map<string, CatalogEntry>();
   #ids = new Map<string, Set<string>>();
+  #indexes = new Map<string, { watches?: TranscriptWatches; ready: boolean }>();
   #describing = new Map<string, Promise<SessionSummary | null>>();
   #listing = new Map<string, Promise<SessionSummary[]>>();
   #invalidated = new Map<string, number>();
@@ -82,7 +115,7 @@ export class SessionCatalog {
     bytesRead: 0, parsedLines: 0, peakConcurrentReads: 0,
   };
 
-  constructor(concurrency = 8) {
+  constructor(concurrency = 8, private readonly observe?: (rows: SessionSummary[]) => Promise<void>) {
     if (!Number.isInteger(concurrency) || concurrency < 1) {
       throw new Error("Catalog concurrency must be a positive integer");
     }
@@ -106,21 +139,79 @@ export class SessionCatalog {
     return (await listing).map((summary) => ({ ...summary }));
   }
 
-  async find(id: string, workspaces: Workspace[]): Promise<SessionSummary | null> {
-    const allowed = new Set(workspaces.map((workspace) => workspace.id));
-    for (const path of [...(this.#ids.get(id) || [])]) {
-      const entry = this.#entries.get(path);
-      if (!entry || !allowed.has(entry.workspaceId)) continue;
-      const summary = await this.describe(path, entry.workspaceId);
-      if (summary?.id === id) return summary;
+  release(workspaceId?: string) {
+    for (const [id, index] of this.#indexes) {
+      if (workspaceId !== undefined && workspaceId !== id) continue;
+      index.watches?.close();
+      this.#indexes.delete(id);
+      this.#listing.delete(id);
     }
-    // A cold lookup or a moved transcript needs discovery. Warm, valid IDs
-    // touch only their own file, not every allowlisted workspace.
-    for (const workspace of workspaces) {
-      const found = (await this.list(workspace)).find((summary) => summary.id === id);
-      if (found) return found;
+  }
+
+  async find(id: string, workspaces: Workspace[], fresh = false): Promise<SessionSummary | null> {
+    const matches = await Promise.all(workspaces.map(workspace => this.findScoped(id, workspace, fresh)));
+    const found = matches.filter((row): row is SessionSummary => row !== null);
+    if (found.length > 1) throw new Error("Ambiguous session ID, specify a workspace");
+    return found[0] ?? null;
+  }
+
+  private async findScoped(id: string, workspace: Workspace, fresh: boolean): Promise<SessionSummary | null> {
+    const key = sessionKey(workspace.id, id);
+    const index = this.#indexes.get(workspace.id), watches = index?.watches;
+    if (!fresh && index?.ready && watches?.complete && watches.directoryStamp === await directoryStamp(workspace)) {
+      const paths = this.#ids.get(key);
+      if (paths?.size === 1) {
+        const path = paths.values().next().value!;
+        await watches.drain();
+        if (index.ready && watches.complete && await this.recheckChanges(workspace, watches, path)) {
+          const current = this.#ids.get(key), entry = this.#entries.get(path);
+          if (index.ready && index.watches === watches && watches.complete && !watches.dirty.size
+            && current?.size === 1 && current.has(path) && entry?.visibleMetadata.id === id)
+            return this.summary(path, entry);
+        }
+      }
     }
-    return null;
+    // A pre-dispatch check must not join a listing started before the wait.
+    if (fresh && this.#listing.has(workspace.id)) await this.#listing.get(workspace.id);
+    if (index && index !== this.#indexes.get(workspace.id)) throw new Error("Workspace access was revoked");
+    const rows = (await this.list(workspace)).filter(row => row.id === id);
+    if (rows.length > 1) throw new Error("Ambiguous session ID in this workspace");
+    return rows[0] ?? null;
+  }
+
+  // Keep membership checks separate from file revisions. A busy writer can
+  // advance many times during one large listing. Only revisit its own path.
+  private async recheckChanges(workspace: Workspace, watches: TranscriptWatches, target?: string) {
+    for (let round = 0; round < MAX_CHANGE_ROUNDS; round++) {
+      if (!watches.complete) return false;
+      const changes = new Map(watches.dirty);
+      if (round === 0 && target && !changes.has(target)) changes.set(target, 0);
+      const stable = await Promise.all([...changes].map(async ([path, version]) => {
+        const before = this.#entries.get(path);
+        // A coalesced describe may have started before this notification.
+        const pending = this.#describing.get(path);
+        if (pending) await pending;
+        const row = await this.describe(path, workspace.id);
+        const after = this.#entries.get(path);
+        if (!before || !after || !sameFile(before.fingerprint, after.fingerprint)
+          || before.visibleMetadata.id !== after.visibleMetadata.id || (row?.id ?? null) !== after.visibleMetadata.id)
+          return false;
+        if (watches.dirty.get(path) === version) watches.dirty.delete(path);
+        return true;
+      }));
+      if (!stable.every(Boolean) || watches.directoryStamp !== await directoryStamp(workspace)) return false;
+      await watches.drain();
+      if (!watches.dirty.size) return watches.complete;
+    }
+    // Fail closed on sustained churn of the files being verified. A full
+    // listing would only widen the race and starve unrelated requests.
+    throw new Error("Session transcript kept changing during verification");
+  }
+
+  fileIdentity(path: string): string {
+    const info = this.#entries.get(path)?.fingerprint;
+    if (!info) throw new Error("Session transcript identity changed");
+    return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
   }
 
   async describe(path: string, workspaceId: string): Promise<SessionSummary | null> {
@@ -138,16 +229,22 @@ export class SessionCatalog {
   }
 
   invalidate(path: string): void {
+    const entry = this.#entries.get(path);
+    if (entry) {
+      const index = this.#indexes.get(entry.workspaceId);
+      if (index) index.ready = false;
+    }
     this.#invalidated.set(path, (this.#invalidated.get(path) || 0) + 1);
     this.removeEntry(path);
   }
 
   private removeEntry(path: string): void {
-    const id = this.#entries.get(path)?.visibleMetadata.id;
-    if (id) {
-      const paths = this.#ids.get(id);
+    const entry = this.#entries.get(path);
+    if (entry?.visibleMetadata.id) {
+      const key = sessionKey(entry.workspaceId, entry.visibleMetadata.id);
+      const paths = this.#ids.get(key);
       paths?.delete(path);
-      if (!paths?.size) this.#ids.delete(id);
+      if (!paths?.size) this.#ids.delete(key);
     }
     this.#entries.delete(path);
   }
@@ -157,11 +254,15 @@ export class SessionCatalog {
     return id ? { ...metadata, id, path, workspaceId: entry.workspaceId } : null;
   }
 
-  private async scan(workspace: Workspace): Promise<SessionSummary[]> {
-    const directories = [
-      join(workspace.path, ".qi-agent", "sessions"),
-      join(workspace.path, ".bb-agent", "sessions"),
-    ];
+  private async scan(workspace: Workspace, attempt = 0): Promise<SessionSummary[]> {
+    const index = this.#indexes.get(workspace.id) ?? { ready: false, watches: undefined };
+    index.ready = false;
+    this.#indexes.set(workspace.id, index);
+    const check = () => {
+      if (this.#indexes.get(workspace.id) !== index) throw new Error("Workspace access was revoked");
+    };
+    const stamp = await directoryStamp(workspace);
+    const directories = sessionDirectories(workspace);
     const files = (await Promise.all(directories.map((directory) => this.limited(async () => {
       this.#statistics.directoryReads += 1;
       try {
@@ -175,12 +276,73 @@ export class SessionCatalog {
         throw error;
       }
     })))).flat();
+    check();
+    let watches = index.watches;
+    if (!watches?.covers(files) || watches.directoryStamp !== stamp) {
+      watches?.close();
+      index.watches = watches = new TranscriptWatches(stamp);
+      await watches.subscribe(files);
+      check();
+    }
+    // Don't certify an older read that was already in flight at subscription.
+    const pending = files.flatMap(path => this.#describing.get(path) ?? []);
+    if (pending.length) await Promise.all(pending);
+    await watches.drain();
+    check();
+    const covered = watches.complete;
     const present = new Set(files);
     for (const [path, entry] of this.#entries) {
       if (entry.workspaceId === workspace.id && !present.has(path)) this.invalidate(path);
     }
     const summaries = await Promise.all(files.map((path) => this.describe(path, workspace.id)));
-    return summaries.filter((summary): summary is SessionSummary => summary !== null);
+    const rows = summaries.filter((summary): summary is SessionSummary => summary !== null);
+    check();
+    await this.observe?.(rows);
+    check();
+    // Fresh checks still enumerate both directories and inspect every file.
+    // Losing coverage during a scan invalidates that scan. Without watches,
+    // keep the conservative second pass over all file versions.
+    const stable = covered ? await this.recheckChanges(workspace, watches)
+      : await this.verifyVersions(files, workspace.id) && stamp === await directoryStamp(workspace);
+    check();
+    if (!stable || (covered && (!watches.complete || watches.dirty.size)) || files.some((path, i) =>
+      this.#entries.get(path)?.visibleMetadata.id !== (summaries[i]?.id ?? null))) {
+      if (attempt < 2) return this.scan(workspace, attempt + 1);
+      throw new Error("Session directory changed while scanning");
+    }
+    index.ready = covered && summaries.every(row => row !== null);
+    // Content-only appends may have updated names and counts during validation.
+    return files.map(path => this.summary(path, this.#entries.get(path)!))
+      .filter((row): row is SessionSummary => row !== null);
+  }
+
+  private async verifyVersions(files: string[], workspaceId: string) {
+    let pending = files;
+    for (let round = 0; round < MAX_CHANGE_ROUNDS; round++) {
+      const changed: string[] = [];
+      const intact = await Promise.all(pending.map(path => this.limited(async () => {
+        const entry = this.#entries.get(path);
+        if (!entry) return false;
+        try {
+          const info = await lstat(path, { bigint: true });
+          if (!info.isFile()) return false;
+          const current = fingerprint(info);
+          if (!sameFile(entry.fingerprint, current)) return false;
+          if (!sameVersion(entry.fingerprint, current)) changed.push(path);
+          return true;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+          throw error;
+        }
+      })));
+      if (!intact.every(Boolean)) return false;
+      if (!changed.length) return true;
+      // Re-read and stat the changed subset. The scan still compares every
+      // final ID to its initial result and verifies directory membership.
+      await Promise.all(changed.map(path => this.describe(path, workspaceId)));
+      pending = changed;
+    }
+    throw new Error("Session transcript kept changing during verification");
   }
 
   private async limited<T>(operation: () => Promise<T>): Promise<T> {
@@ -211,19 +373,21 @@ export class SessionCatalog {
     return data.subarray(0, offset);
   }
 
-  private applyLine(metadata: SessionMetadata, line: Buffer): void {
+  /** Returns true for records which establish the transcript identity. */
+  private applyLine(metadata: SessionMetadata, line: Buffer): boolean {
     const text = line.toString("utf8").trim();
-    if (!text) return;
+    if (!text) return false;
     this.#statistics.parsedLines += 1;
     try {
       const event = JSON.parse(text) as {
         type?: string; at?: string; data?: Record<string, unknown>;
       } | null;
-      if (!event || typeof event !== "object" || Array.isArray(event)) return;
+      if (!event || typeof event !== "object" || Array.isArray(event)) return false;
       metadata.eventCount += 1;
       metadata.updatedAt = event.at || metadata.updatedAt;
-      if (event.type === "session/start" || event.type === "session/fork") {
-        metadata.id = String(event.data?.session_id || metadata.id || "") || null;
+      if ((event.type === "session/start" || event.type === "session/fork") && event.data?.session_id) {
+        metadata.id = String(event.data.session_id) || null;
+        return true;
       }
       if (event.type === "session/name") metadata.name = String(event.data?.name || "") || null;
       if (event.type === "session/label") metadata.label = String(event.data?.label || "") || null;
@@ -231,6 +395,7 @@ export class SessionCatalog {
     } catch {
       // A half-written final JSON object does not hide earlier valid events.
     }
+    return false;
   }
 
   private async refresh(path: string, workspaceId: string, generation: number,
@@ -258,17 +423,18 @@ export class SessionCatalog {
       file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
       const before = fingerprint(await file.stat({ bigint: true }));
       let incremental = Boolean(previous && sameFile(previous.fingerprint, before)
-        && before.size > previous.fingerprint.size);
+        && before.size > previous.fingerprint.size && previous.identityGuard !== null
+        && previous.pending.length <= APPEND_GUARD);
       if (incremental && previous) {
-        // Transcripts are append-only. Bounded prefix/end guards additionally
-        // catch truncate-and-regrow and common in-place replacements between
-        // scans. An arbitrary edit of the old interior requires invalidation;
-        // our writers never perform that operation.
+        // Growth alone cannot establish that the effective fork ID survived.
         const prefix = await this.readRange(file, 0, previous.prefix.length);
         const tail = await this.readRange(file,
           previous.fingerprint.size - previous.tail.length, previous.tail.length);
-        incremental = prefix.equals(previous.prefix) && tail.equals(previous.tail);
+        const guard = previous.identityGuard;
+        incremental = prefix.equals(previous.prefix) && tail.equals(previous.tail)
+          && (!guard || (await this.readRange(file, guard.offset, guard.bytes.length)).equals(guard.bytes));
       }
+      let identityGuard = incremental ? previous?.identityGuard : undefined;
       if (incremental) this.#statistics.incrementalReads += 1;
       else this.#statistics.fullReads += 1;
       const metadata = incremental && previous ? { ...previous.metadata } : emptyMetadata();
@@ -289,13 +455,20 @@ export class SessionCatalog {
         let end: number;
         while ((end = bytes.indexOf(0x0a, start)) !== -1) {
           const part = bytes.subarray(start, end);
+          let line = part;
           if (fragments.length) {
             fragments.push(part);
-            this.applyLine(metadata, Buffer.concat(fragments, fragmentBytes + part.length));
+            line = Buffer.concat(fragments, fragmentBytes + part.length);
             fragments = [];
             fragmentBytes = 0;
-          } else {
-            this.applyLine(metadata, part);
+          }
+          if (this.applyLine(metadata, line)) {
+            // Store a bounded copy including the surrounding line breaks. Keep
+            // it even when the record is in today's tail, which moves on growth.
+            const newline = position - bytes.length + end;
+            if (newline < APPEND_GUARD) identityGuard = undefined;
+            else if (line.length + 2 > APPEND_GUARD) identityGuard = null;
+            else identityGuard = { offset: newline - line.length - 1, bytes: Buffer.concat([LF, line, LF]) };
           }
           start = end + 1;
         }
@@ -324,15 +497,16 @@ export class SessionCatalog {
       // pending so adding its newline later cannot count it twice.
       if (pending.length) this.applyLine(visibleMetadata, pending);
       const entry: CatalogEntry = {
-        fingerprint: before, metadata, visibleMetadata, pending, prefix, tail, workspaceId,
+        fingerprint: before, metadata, visibleMetadata, pending, prefix, tail, identityGuard, workspaceId,
       };
       if (generation !== (this.#invalidated.get(path) || 0)) return null;
       this.removeEntry(path);
       this.#entries.set(path, entry);
       if (visibleMetadata.id) {
-        const paths = this.#ids.get(visibleMetadata.id) || new Set<string>();
+        const key = sessionKey(workspaceId, visibleMetadata.id);
+        const paths = this.#ids.get(key) || new Set<string>();
         paths.add(path);
-        this.#ids.set(visibleMetadata.id, paths);
+        this.#ids.set(key, paths);
       }
       return this.summary(path, entry);
     } catch (error) {

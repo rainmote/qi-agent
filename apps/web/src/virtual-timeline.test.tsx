@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { captureAnchor, restoreAnchor, timelineLayout, visibleRange } from "./virtual-timeline";
+import { captureAnchor, joinedLayout, restoreAnchor, timelineLayout, visibleRange } from "./virtual-timeline";
 
 const rows = Array.from({ length: 10_000 }, (_, index) => ({ id: `row-${index}`, estimate: 100 }));
 
@@ -41,4 +41,37 @@ test("empty layouts and removed anchors recover without invalid offsets", () => 
   assert.deepEqual(visibleRange(empty, 0, 500), { start: 0, end: 0 });
   assert.equal(captureAnchor(empty, 0), null);
   assert.equal(restoreAnchor(empty, { id: "gone", offset: 40 }), null);
+});
+
+test("a separate live layout has the same windows and anchors as a single list at every split", () => {
+  const records = rows.slice(0, 6);
+  const measured = new Map([["row-2", { width: 700, height: 189.5 }]]);
+  const layout = (items: typeof records) => timelineLayout(items, measured, 700);
+  const full = layout(records);
+  for (let split = 0; split <= records.length; split++) {
+    const joined = joinedLayout(layout(records.slice(0, split)), layout(records.slice(split)));
+    assert.equal(joined.total, full.total);
+    assert.deepEqual(full.offsets.map((_, i) => joined.offset(i)), full.offsets);
+    for (const top of [-38, 0, 99, 100, 192, 370, 389.5, 501, 700]) {
+      assert.deepEqual(joined.range(top, 180, 50), visibleRange(full, top, 180, 50));
+      const anchor = captureAnchor(full, top);
+      assert.deepEqual(joined.capture(top), anchor);
+      assert.equal(joined.restore(anchor), restoreAnchor(full, anchor));
+    }
+  }
+  const empty = joinedLayout(layout([]), layout([]));
+  assert.deepEqual(empty.range(0, 400), { start: 0, end: 0 });
+  assert.equal(empty.capture(0), null);
+});
+
+test("growing the live answer preserves an anchor in either segment; a clear retires both", () => {
+  const history = timelineLayout(rows, new Map(), 700);
+  const live = (estimate: number) => joinedLayout(history, timelineLayout([{ id: "stream", estimate }], new Map(), 700));
+  const before = live(200), after = live(4000);
+  for (const top of [500_013, history.total + 21]) {
+    const anchor = before.capture(top);
+    assert.equal(after.restore(anchor), top);
+    const empty = timelineLayout([], new Map(), 700);
+    assert.equal(joinedLayout(empty, empty).restore(anchor), null);
+  }
 });

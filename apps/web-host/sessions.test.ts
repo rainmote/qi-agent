@@ -114,6 +114,100 @@ test("duplicate IDs reject unscoped recovery and resolve receipts by the request
   }
 });
 
+test("one blocked open or exit cannot block or detach the same session ID in a second project", async () => {
+  const value = await fixture();
+  const other = join(value.root, "other");
+  let enter!: () => void, release!: () => void;
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const reloads: string[] = [];
+  const manager = new SessionManager(value.registry, value.root, {}, root => {
+    const worker = new FakeWorker({ session_id: "same" }, async method => {
+      if (method === "provider.settings.reload") reloads.push(root);
+      return { session_id: "same" };
+    });
+    if (root === value.workspace) worker.start = async () => { enter(); await gate; return worker.startResult; };
+    return worker;
+  });
+  try {
+    for (const root of [value.workspace, other]) {
+      const dir = join(root, ".qi-agent", "sessions");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "same.jsonl"), JSON.stringify({ type: "session/start", data: { session_id: "same" } }) + "\n");
+    }
+    const b = await value.registry.add(other);
+    const first = manager.open("same", true, value.workspaceId);
+    await entered;
+    const second = manager.open("same", true, b.id);
+    let timer!: NodeJS.Timeout;
+    const early = await Promise.race([second, new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), 1000); })]);
+    clearTimeout(timer);
+    release();
+    const [a] = await Promise.allSettled([first, second]);
+    assert.ok(early, "B must open while A is blocked");
+    if (a.status !== "fulfilled") throw a.reason;
+    assert.notEqual(early.worker, a.value.worker);
+    assert.equal((await manager.open("same", true, b.id)).worker, early.worker);
+    await assert.rejects(manager.worker("same"), /ambiguous/i);
+    assert.equal((await manager.reloadProviderSettings(["same"])).failures.length, 1);
+    assert.deepEqual(reloads, []);
+    await manager.reloadProviderSettings();
+    assert.deepEqual(reloads.sort(), [value.workspace, other].sort());
+    a.value.worker.emit("exit");
+    assert.equal((await manager.reloadProviderSettings(["same"])).failures.length, 1);
+    assert.equal(reloads.length, 2, "an ID-only retry for disconnected A must not be redirected to B");
+    assert.equal(await manager.worker("same", b.id), early.worker);
+    const next = await manager.worker("same", value.workspaceId, true);
+    assert.notEqual(next, a.value.worker);
+    await value.registry.remove(b.id);
+    assert.equal(await manager.worker("same", value.workspaceId), next);
+    await assert.rejects(manager.worker("same", b.id, true));
+  } finally { release(); await manager.closeAll(); await rm(value.root, { recursive: true, force: true }); }
+});
+
+test("same-ID archives have independent durable retry targets and never guess a project", async () => {
+  const value = await fixture(), other = join(value.root, "other");
+  const archived: string[] = [];
+  const create = () => new SessionManager(value.registry, value.root, {}, (root, path) =>
+    new FakeWorker({ session_id: "same" }, async (method, params) => {
+      if (method !== "session.archive") return { session_id: "same" };
+      assert.equal(params?.session_path, path);
+      const target = String(params?.archive_path);
+      assert.equal(target, join(root, ".qi-agent", "archive", "sessions", "same.jsonl"));
+      if (!archived.includes(root)) { await mkdir(dirname(target), { recursive: true }); await rename(path, target); }
+      archived.push(root);
+      return { archived: true, session_path: target };
+    }));
+  let manager = create();
+  try {
+    for (const root of [value.workspace, other]) {
+      const dir = join(root, ".qi-agent", "sessions");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "same.jsonl"), JSON.stringify({ type: "session/start", data: { session_id: "same" } }) + "\n");
+    }
+    const b = await value.registry.add(other);
+    const a = await manager.open("same", true, value.workspaceId);
+    await manager.open("same", true, b.id);
+    await manager.archive("same", b.id);
+    assert.equal(await manager.worker("same", value.workspaceId), a.worker);
+    await assert.rejects(manager.worker("same"), /ambiguous/i);
+    await assert.rejects(manager.commandStatus("same", "shared-command"), /ambiguous/i);
+    assert.equal((await manager.reloadProviderSettings(["same"])).failures[0]?.code, "ambiguous_session");
+    await assert.rejects(manager.archive("same"), /ambiguous/i);
+    await value.registry.remove(b.id);
+    await assert.rejects(manager.archive("same"), /ambiguous/i);
+    assert.deepEqual(archived, [other], "losing B's lease must not redirect its retry to A");
+    await value.registry.add(other);
+    await manager.archive("same", value.workspaceId);
+    await manager.closeAll();
+    manager = create();
+    await assert.rejects(manager.archive("same"), /ambiguous/i);
+    await manager.archive("same", b.id);
+    await manager.archive("same", value.workspaceId);
+    assert.deepEqual(archived, [other, value.workspace, other, value.workspace]);
+  } finally { await manager.closeAll(); await rm(value.root, { recursive: true, force: true }); }
+});
+
 test("catalog keeps legacy .bb-agent sessions visible", async () => {
   const value = await fixture();
   const directory = join(value.workspace, ".bb-agent", "sessions");
@@ -361,6 +455,29 @@ test("archive retries after a lost acknowledgement and host restart, and prevent
   }
 });
 
+test("an archive retry after restart cannot dispatch to a replacement with the same logical ID", async () => {
+  const value = await fixture(), path = join(value.workspace, ".qi-agent", "sessions", "retry.jsonl");
+  const content = JSON.stringify({ type: "session/start", data: { session_id: "retry" } }) + "\n";
+  let dispatches = 0;
+  const create = () => new SessionManager(value.registry, value.root, {}, () => new FakeWorker({}, async () => {
+    dispatches++;
+    throw new Error("writer still running");
+  }));
+  let manager = create();
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, content);
+    await assert.rejects(manager.archive("retry", value.workspaceId), /writer still running/);
+    await manager.closeAll();
+    const replacement = join(value.root, "replacement");
+    await writeFile(replacement, content);
+    await rename(replacement, path);
+    manager = create();
+    await assert.rejects(manager.archive("retry", value.workspaceId), /identity|replaced/i);
+    assert.equal(dispatches, 1);
+  } finally { await manager.closeAll(); await rm(value.root, { recursive: true, force: true }); }
+});
+
 test("persisted archive retries cannot bypass workspace boundaries or target a replaced session", async () => {
   const value = await fixture();
   const path = join(value.workspace, ".qi-agent", "sessions", "replaced.jsonl");
@@ -510,6 +627,127 @@ test("shutdown after archiving the last session uses a daemon control connection
   } finally {
     await rm(value.root, { recursive: true, force: true });
   }
+});
+
+test("catalog-only collisions survive removal without disabling a legacy unique ID", async () => {
+  const value = await fixture(), other = join(value.root, "other"), calls: string[] = [];
+  const manager = new SessionManager(value.registry, value.root, {}, (root, path) =>
+    new FakeWorker({}, async method => { if (method !== "session.snapshot") calls.push(method); return { root, path }; }));
+  try {
+    for (const root of [value.workspace, other]) {
+      const dir = join(root, ".qi-agent", "sessions");
+      await mkdir(dir, { recursive: true });
+      for (const id of root === other ? ["same", "unique"] : ["same"]) await writeFile(join(dir, id + ".jsonl"),
+        JSON.stringify({ type: "session/start", data: { session_id: id } }) + "\n");
+    }
+    const b = await value.registry.add(other);
+    await manager.listAll();
+    await value.registry.remove(value.workspaceId);
+    await manager.open("same", true, b.id);
+    await assert.rejects(manager.worker("same"), /ambiguous/i);
+    await assert.rejects(manager.commandStatus("same", "command-id"), /ambiguous/i);
+    await assert.rejects(manager.fork("same"), /ambiguous/i);
+    await assert.rejects(manager.archive("same"), /ambiguous/i);
+    assert.equal((await manager.reloadProviderSettings(["same"])).failures[0]?.code, "ambiguous_session");
+    assert.deepEqual(calls, []);
+    assert.equal((await manager.open("unique")).summary.workspaceId, b.id);
+    await (await manager.worker("unique")).call("session.rename");
+    await manager.commandStatus("unique", "command-id");
+    assert.deepEqual((await manager.reloadProviderSettings(["unique"])).applied, ["unique"]);
+    assert.deepEqual(calls, ["session.rename", "command.status", "provider.settings.reload"]);
+  } finally { await manager.closeAll(); await rm(value.root, { recursive: true, force: true }); }
+});
+
+test("provider retry isolates same-ID workers, preserves scoped failures and never hydrates a missing target", async () => {
+  const value = await fixture(), other = join(value.root, "other");
+  const roots = [value.workspace, other], calls: string[] = [];
+  let failB = true, created = 0;
+  const manager = new SessionManager(value.registry, value.root, {}, root => {
+    created++;
+    return new FakeWorker({ session_id: "same" }, async method => {
+      if (method !== "provider.settings.reload") return {};
+      calls.push(root);
+      if (root === other && failB) throw new Error("B timeout");
+      return { warnings: ["fixture warning"] };
+    });
+  });
+  try {
+    for (const root of roots) {
+      const dir = join(root, ".qi-agent", "sessions");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "same.jsonl"), JSON.stringify({ type: "session/start", data: { session_id: "same" } }) + "\n");
+    }
+    const a = { workspaceId: value.workspaceId, sessionId: "same" };
+    const b = { workspaceId: (await value.registry.add(other)).id, sessionId: "same" };
+    const first = await manager.open("same", true, a.workspaceId);
+    await manager.open("same", true, b.workspaceId);
+    const global = await manager.reloadProviderSettings();
+    assert.deepEqual(calls.splice(0), roots);
+    assert.deepEqual(global.applied, ["same"]);
+    assert.deepEqual(global.appliedTargets, [a]);
+    assert.deepEqual(global.failures, [{ ...b, sessionName: "same", message: "B timeout" }]);
+    assert.deepEqual(global.warnings, [{ ...a, sessionName: "same", message: "fixture warning" }]);
+    failB = false;
+    const retry = await manager.reloadProviderSettings(global.failures.map(({ workspaceId, sessionId }) => ({ workspaceId: workspaceId!, sessionId })));
+    assert.deepEqual(calls.splice(0), [other]);
+    assert.deepEqual(retry.appliedTargets, [b]);
+    assert.equal(retry.warnings?.[0].workspaceId, b.workspaceId);
+    assert.deepEqual(retry.failures, []);
+    const both = await manager.reloadProviderSettings([a, b, a]);
+    assert.deepEqual(calls.splice(0).sort(), [...roots].sort());
+    assert.deepEqual(both.appliedTargets, [a, b]);
+    for (const detached of [false, true]) {
+      if (detached) first.worker.emit("exit");
+      const rejected = await manager.reloadProviderSettings(["same", "same"]);
+      assert.deepEqual(rejected.applied, []);
+      assert.equal(rejected.failures.length, 1);
+      assert.equal(rejected.failures[0].code, "ambiguous_session");
+      assert.equal(rejected.failures[0].workspaceId, undefined);
+      assert.deepEqual(calls, []);
+    }
+    const missing = await manager.reloadProviderSettings([a, { ...b, workspaceId: "unknown" }]);
+    assert.deepEqual(missing.failures.map(f => f.workspaceId), [a.workspaceId, "unknown"]);
+    assert.deepEqual(calls, []);
+    assert.equal(created, 2);
+    assert.deepEqual((await manager.reloadProviderSettings([b])).appliedTargets, [b]);
+    assert.deepEqual(calls.splice(0), [other]);
+    await value.registry.remove(b.workspaceId);
+    assert.equal((await manager.reloadProviderSettings([b])).failures[0].workspaceId, b.workspaceId);
+    assert.deepEqual(calls, []);
+    assert.equal(created, 2);
+  } finally { await manager.closeAll(); await rm(value.root, { recursive: true, force: true }); }
+});
+
+test("provider retry does not credit a replacement worker after revocation during reload", async () => {
+  const value = await fixture(), target = { workspaceId: value.workspaceId, sessionId: "unique" };
+  const path = join(value.workspace, ".qi-agent", "sessions", "one.jsonl");
+  let release!: () => void, enter!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const called = new Promise<void>(resolve => { enter = resolve; });
+  let attempts = 0;
+  const manager = new SessionManager(value.registry, value.root, {}, () => new FakeWorker({ session_id: "unique" }, async method => {
+    if (method === "provider.settings.reload") { attempts++; enter(); await gate; }
+    return {};
+  }));
+  try {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, JSON.stringify({ type: "session/start", data: { session_id: "unique" } }) + "\n");
+    await manager.open("unique", true, target.workspaceId);
+    const pending = manager.reloadProviderSettings(["unique"]);
+    await called;
+    await value.registry.remove(target.workspaceId);
+    await value.registry.add(value.workspace);
+    await manager.open("unique", true, target.workspaceId);
+    release();
+    const result = await pending;
+    assert.deepEqual(result.applied, []);
+    assert.equal(result.failures[0].workspaceId, target.workspaceId);
+    assert.equal(attempts, 1);
+    const next = await manager.reloadProviderSettings(["unique", target, "unique"]);
+    assert.deepEqual(next.applied, ["unique"]);
+    assert.deepEqual(next.appliedTargets, [target]);
+    assert.equal(attempts, 2);
+  } finally { release(); await manager.closeAll(); await rm(value.root, { recursive: true, force: true }); }
 });
 
 test("provider reload reports partial failures and retries only selected sessions", async () => {

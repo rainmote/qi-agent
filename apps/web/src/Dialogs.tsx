@@ -9,6 +9,7 @@ import { shortcutForEvent, useWebPreferences } from "./web-preferences";
 import { version as webVersion } from "../../../package.json";
 import type { PolicyStatus } from "./types";
 import { ProviderSettingsPanel } from "./ProviderSettingsPanel";
+import type { ProviderReloadState } from "./use-provider-reload";
 import { ComputerUsePanel, type ComputerCommand } from "./ComputerUsePanel";
 import type { Interaction, ProjectTrust, RuntimeStatus, Workspace } from "./types";
 import { collapseTimings, transcriptViews, type CollapseTiming, type FoldedReplies, type TranscriptView } from "./transcript-display";
@@ -249,8 +250,8 @@ function ContentFontControl({ expanded, onToggle, controls }: { expanded: boolea
 }
 
 export function SettingsDialog({ workspaces, runtime, theme, onThemeChange, onClose, view, onViewChange, collapseTiming, onCollapseTimingChange, foldedReplies = "all", onFoldedRepliesChange,
-  onAddWorkspace, onRemoveWorkspace, onProvidersChanged, policy, onPolicyChange, onOpenShortcuts, onManagePlugins, trust, onManageTrust, initialFocus, onComputerCommand, onRefreshRuntime }: {
-  workspaces: Workspace[]; runtime: RuntimeStatus | null;
+  onAddWorkspace, onRemoveWorkspace, providerReload, policy, onPolicyChange, onOpenShortcuts, onManagePlugins, trust, onManageTrust, initialFocus, initialTab = "general", onComputerCommand, onRefreshRuntime }: {
+  workspaces: Workspace[]; runtime: RuntimeStatus | null; initialTab?: SettingsTab;
   policy?: PolicyStatus | null; onPolicyChange?: (mode: PolicyStatus["mode"]) => void;
   theme: "dark" | "light" | "system"; onThemeChange: (theme: "dark" | "light" | "system") => void;
   view: TranscriptView; onViewChange: (view: TranscriptView) => void;
@@ -258,7 +259,7 @@ export function SettingsDialog({ workspaces, runtime, theme, onThemeChange, onCl
   collapseTiming: CollapseTiming; onCollapseTimingChange: (timing: CollapseTiming) => void;
   onClose: () => void; onAddWorkspace: () => void;
   onRemoveWorkspace?: (workspace: Workspace) => Promise<void>;
-  onProvidersChanged?: () => Promise<void> | void;
+  providerReload: ProviderReloadState;
   onOpenShortcuts?: () => void; onManagePlugins?: () => void;
   trust?: ProjectTrust | null; onManageTrust?: () => void;
   initialFocus?: string;
@@ -266,7 +267,7 @@ export function SettingsDialog({ workspaces, runtime, theme, onThemeChange, onCl
   onRefreshRuntime?: () => Promise<void>;
 }) {
   const preferences = useWebPreferences();
-  const [tab, setTab] = useState<SettingsTab>("general");
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [fontsOpen, setFontsOpen] = useState(false);
   const [pluginQuery, setPluginQuery] = useState(""), [toolQuery, setToolQuery] = useState("");
   const matches = (query: string, ...values: Array<string | undefined>) => values.join(" ").toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
@@ -349,7 +350,7 @@ export function SettingsDialog({ workspaces, runtime, theme, onThemeChange, onCl
             </div>)}</div>
           </section>
         </>}
-        {tab === "models" && <ProviderSettingsPanel onChanged={onProvidersChanged} />}
+        {tab === "models" && <ProviderSettingsPanel reload={providerReload} />}
         {tab === "plugins" && <section><div className="section-title-row"><div><h3>{t("插件")}</h3><p>{runtime ? t("{0} 个已加载插件", runtime.plugins.length) : t("打开会话后显示")}</p></div>
           <button type="button" className="settings-preference-trigger" disabled={!onManagePlugins} onClick={onManagePlugins}>{t("管理插件")}</button></div>
           <input className="settings-catalog-search" type="search" aria-label={t("搜索插件")} placeholder={t("搜索插件")} value={pluginQuery} onChange={event => setPluginQuery(event.target.value)} disabled={!runtime} />

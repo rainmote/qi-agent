@@ -1,11 +1,14 @@
 (ns qi.cli
-  (:require [qi.command :as command]
+  (:require [cheshire.core :as json]
+            [qi.cli-model :as model]
+            [qi.command :as command]
             [qi.env :as qenv]
             [qi.kernel :as kernel]
             [qi.plugin :as plugin]
             [qi.protocol :as protocol]
             [qi.provenance :as provenance]
             [qi.plugins.trust :as trust]
+            [clojure.java.io :as io]
             [clojure.string :as str]))
 
 (defn- session-plugin-index [plugins]
@@ -16,8 +19,10 @@
     plugins)))
 
 (def usage
-  (let [command (or (qenv/get "QI_AGENT_COMMAND" "BB_AGENT_COMMAND") "qi-agent")]
+  (let [command (or (qenv/get "QI_AGENT_COMMAND" "BB_AGENT_COMMAND") "bb qi-agent")]
     (str "Babashka plugin LLM agent\n\n"
+         "  " command " doctor [--config PATH] [--provider ID] [--mode json]  (offline model check)\n"
+         "  " command " --provider deepseek --once \"6 * 7?\"  (requires DEEPSEEK_API_KEY)\n"
          "  " command " [--config agent.edn] --once \"prompt\"\n"
          "  " command " [--config agent.edn] --provider PROVIDER --once \"prompt\"\n"
          "  " command " [--config agent.edn] --mode json --once \"prompt\"\n"
@@ -26,15 +31,17 @@
          "  " command " [--config agent.edn]\n"
          "  " command " [--config agent.edn] --list\n"
          "  " command " --session PATH [--once \"prompt\"]\n"
+         "  " command " --session PATH --continue RUN_ID  (latest model failure or output limit)\n"
          "  " command " --session PATH --fork DESTINATION\n"
          "  " command " --session PATH --compact\n"
          "  " command " --session PATH --session-info\n")))
 
 (defn- parse-args [args]
   (loop [remaining args
-         options {:config "agent.edn"}]
+         options {}]
     (if-let [argument (first remaining)]
       (case argument
+        "doctor" (recur (next remaining) (assoc options :doctor true))
         "--config" (if-let [path (second remaining)]
                      (recur (nnext remaining) (assoc options :config path))
                      (throw (ex-info "--config requires a path" {})))
@@ -45,6 +52,10 @@
                       (recur (nnext remaining)
                              (assoc options :session path))
                       (throw (ex-info "--session requires a path" {})))
+        "--continue" (let [id (second remaining)]
+                       (when (or (str/blank? id) (:continue options))
+                         (throw (ex-info "--continue requires one failed run ID" {})))
+                       (recur (nnext remaining) (assoc options :continue id)))
         "--fork" (if-let [path (second remaining)]
                    (recur (nnext remaining) (assoc options :fork path))
                    (throw (ex-info "--fork requires a destination" {})))
@@ -76,7 +87,13 @@
         "--help" (assoc options :help true)
         "-h" (assoc options :help true)
         (throw (ex-info (str "Unknown argument: " argument) {})))
-      options)))
+      (do
+        (when (and (:continue options)
+                   (or (= :rpc (:mode options))
+                       (some options [:prompt :list :fork :compact :session-info :doctor])
+                       (not (and (:session options) (.isFile (io/file (:session options)))))))
+          (throw (ex-info "Use --continue RUN_ID with an existing --session PATH and no other action." {})))
+        options))))
 
 (defn- with-session-path [config path]
   (if-not path
@@ -134,15 +151,29 @@
   (doseq [{:keys [name description]} (command/commands ctx)]
     (println (str " /" name " - " description))))
 
-(defn- run-and-print! [ctx run prompt]
+(defn- run-and-print! [ctx run]
   (when-let [streaming (kernel/service ctx :output/streaming)]
     ((:reset! streaming)))
-  (let [result (run prompt)
+  (let [result (run)
         streaming (kernel/service ctx :output/streaming)
         streamed? (and streaming ((:printed? streaming)))]
     (when-not streamed?
       (println (:content result)))
     result))
+
+(defn- run-once! [ctx store {:keys [prompt continue mode]}]
+  (let [agent-run (kernel/require-service ctx :agent/run)
+        run #(if continue (agent-run nil {:continuation-of continue}) (agent-run prompt))]
+    (try
+      (if (= :json mode) (protocol/json-run! ctx run) (run-and-print! ctx run))
+      (catch Throwable error
+        (let [{:keys [status reason run-id]} (ex-data error)]
+          (when (and (:path store) run-id (= :failed status)
+                     (#{:provider-error :output-limit} reason) (empty? ((:diagnostics store)))
+                     (model/previous-request store run-id))
+            (binding [*out* *err*]
+              (println "After checking delivery, keep the provider options and use --session PATH with --continue" run-id))))
+        (throw error)))))
 
 (defn- session-info [store]
   {:session-id (:session-id store)
@@ -203,21 +234,53 @@
                       (println "Error:" (ex-message error))))))
               (recur))))))))
 
+(defn- doctor! [profile-path {:keys [mode] :as options}]
+  (when (or (= :rpc mode) (seq (dissoc options :config :provider :mode :doctor)))
+    (throw (ex-info "Use doctor only with --config, --provider or --mode json." {})))
+  (let [{:keys [provider model providers selection credentials environment network local-ready next]
+         :as result}
+        (try
+          (let [profile (plugin/read-config profile-path)]
+            (model/doctor profile (model/selection profile options)))
+          (catch Exception error
+            ;; A parser exception may quote private settings from the input.
+            {:type "doctor" :network :not-checked :local-ready false :selection :unavailable
+             :next (case (:code (ex-data error))
+                     :invalid-provider-config "Check :base-url and :model in the selected profile."
+                     :credential-scope "Check the credential binding, API endpoint and protocol."
+                     :insecure-credentials "Check the owner and permissions of the provider settings file."
+                     "Check --config, the model plugins and the provider settings file.")}))]
+    (if (= mode :json)
+      (println (json/generate-string result))
+      (do
+        (println "Model:" (if provider (str (name provider) " / " model) "unavailable")
+                 (str "(" (name selection) ")"))
+        (println "Credentials:" (if credentials (name credentials) "unknown") (or environment ""))
+        (println "Network:" (name network) "(offline check only)")
+        (println "Available:" (str/join ", " (map #(str (name (:id %)) " / " (:model %)) providers)))
+        (println next)))
+    (when-not local-ready
+      (throw (ex-info "Model setup is incomplete." {:code :model-setup})))
+    result))
+
 (defn -main [& args]
-  (let [{profile-path :config
-         session-info? :session-info
-         :keys [prompt list help session fork compact provider mode
-                approval-mode]}
-        (parse-args args)]
-    (if help
-      (println usage)
+  (let [{session-info? :session-info
+         :keys [prompt list help session fork compact doctor mode approval-mode] :as options}
+        (parse-args args)
+        profile-path (or (:config options) "agent.edn")]
+    (cond
+      help (println usage)
+      doctor (doctor! profile-path options)
+      :else
       (let [mode (or mode :print)
-            config (-> (plugin/read-config profile-path)
+            profile (plugin/read-config profile-path)
+            choice (model/selection profile options)
+            config (-> profile
                        (with-session-path session)
                        (for-mode mode)
                        (with-remote-interaction mode)
                        (with-approval-mode approval-mode))
-            entry-provenance (provenance/for-entry config {:provider provider :mode mode})
+            entry-provenance (provenance/for-entry config {:provider (:provider choice) :mode mode})
             config (if-let [index (session-plugin-index (:plugins config))]
                      (assoc-in config [:plugins index :config :provenance] entry-provenance)
                      config)
@@ -226,22 +289,19 @@
                                 {:allow-external-plugins
                                  allow-external-plugins})]
           (try
-            (when provider
-              ((:select! (kernel/require-service ctx :llm/registry))
-               provider))
             (let [store (kernel/require-service ctx :session/store)]
+              (when choice
+                (let [entry (model/select! ctx choice)]
+                  (model/check-history! store entry choice options)
+                  (model/announce! choice entry)))
               (cond
                 list (print-inventory ctx)
                 fork (println (pr-str ((:fork! store) fork)))
                 compact (println (pr-str ((:compact! store))))
                 session-info? (println (pr-str (session-info store)))
                 (= :rpc mode) (protocol/rpc! ctx)
-                (= :json mode)
-                (if prompt
-                  (protocol/json-once! ctx prompt)
-                  (throw (ex-info "JSON mode requires --once PROMPT" {})))
-                prompt (run-and-print!
-                        ctx (kernel/require-service ctx :agent/run) prompt)
+                (or prompt (:continue options)) (run-once! ctx store options)
+                (= :json mode) (throw (ex-info "JSON mode requires --once PROMPT or --continue RUN_ID" {}))
                 :else (interactive! ctx)))
             (finally
               (kernel/dispose-all! ctx))))))))

@@ -41,7 +41,7 @@ export function recoveryEvents(kind, workspaceId) {
   return events;
 }
 
-export async function checkRecovery({ page, controls, kind, check, dispatch, module }) {
+export async function checkRecovery({ page, controls, kind, check, dispatch, module, checkModelSettings }) {
   if (kind === 'resend') {
     const button = page.getByRole('button', { name: '原样重送' });
     const input = page.locator('.composer-editor textarea');
@@ -97,6 +97,13 @@ export async function checkRecovery({ page, controls, kind, check, dispatch, mod
     }
     check('only model failure continues', await page.locator('.run-outcome.failed button').count() === 1
       && await page.locator('.run-outcome.uncertain button').count() === 0);
+    if (checkModelSettings) {
+      const failure = page.locator('.run-outcome.failed');
+      check('failure offers model settings in its recovery area', await failure.getByRole('button', { name: '继续生成', exact: true }).count() === 1
+        && await page.locator('.run-outcome.failed + .run-recovery').getByRole('button', { name: '检查模型设置', exact: true }).count() === 1
+        && await failure.locator('button:not([aria-haspopup="dialog"])').count() === 1
+        && await page.locator('.run-outcome.uncertain button').count() === 0);
+    }
     await card.locator('summary').first().click();
     await card.locator('pre').filter({ hasText: 'ORIGINAL_RECEIPT' }).waitFor();
     check('original evidence accessible', (await card.innerText()).includes('review-3'));

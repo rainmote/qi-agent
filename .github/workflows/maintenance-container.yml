@@ -3,6 +3,7 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - '.github/scripts/web-e2e-report.mjs'
       - 'package.json'
       - 'package-lock.json'
       - 'apps/desktop/**'
@@ -15,6 +16,7 @@ on:
   push:
     branches: [main, feat/unattended-readiness]
     paths:
+      - '.github/scripts/web-e2e-report.mjs'
       - 'package.json'
       - 'package-lock.json'
       - 'apps/desktop/**'

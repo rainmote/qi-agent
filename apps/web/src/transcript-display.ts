@@ -35,22 +35,29 @@ function memberIds(rows: TimelineRow[]): string[] {
     ...(row.kind === "tools" ? row.batch.calls.map(call => `call:${call.id}`) : [])]);
 }
 
+// The row has a stable identity when the answer starts. Its text belongs to
+// the current frame, never a durable event or a cached process group.
+export const liveReasoningRow: TimelineRow = {
+  id: "__live-stream__:reasoning", kind: "message",
+  event: { id: "__live-stream__", type: "message", seq: 0, at: "", data: { message: { role: "assistant" } } },
+};
+
 /** Group adjacent process records across model steps, with replies and inputs as boundaries.
  * Follows Harness conversation-nodes: all modes share membership; only disclosure differs. */
 function processGroups(rows: Array<TimelineRow | TurnControl>, mode: TranscriptView,
   choices: ReadonlyMap<string, boolean>, focusedRow: string | null,
-  hiddenReasoning: ReadonlySet<string>, flatRows: ReadonlySet<string>, activeRows: ReadonlySet<string>, focusedFlatRow: string | null): TranscriptRow[] {
+  hiddenReasoning: ReadonlySet<string>, flatRows: ReadonlySet<string>, activeRows: ReadonlySet<string>, focusedFlatRow: string | null) {
   const result: TranscriptRow[] = [];
   let members: TimelineRow[] = [];
-  const flush = (closed = true) => {
+  const appendGroup = (result: TranscriptRow[], members: TimelineRow[], closed: boolean) => {
     if (!members.length) return;
-    const content = members.filter(row => row.kind !== "message" ||
+    const content = members.filter(row => row === liveReasoningRow || row.kind !== "message" ||
       Boolean((row.event.data.message as Record<string, unknown>).reasoning_content ||
         (row.event.data.message as Record<string, unknown>).reasoning));
-    if (!content.length) { members = []; return; }
-    if (mode === "verbose" || (mode === "detailed" && (content.every(row => flatRows.has(row.id.replace(/:reasoning$/, "")))
+    if (!content.length) return;
+    if (mode === "verbose" || (mode === "detailed" && (content.every(row => row === liveReasoningRow || flatRows.has(row.id.replace(/:reasoning$/, "")))
       || content.some(row => row.id === focusedFlatRow)))) {
-      result.push(...content); members = []; return;
+      result.push(...content); return;
     }
     const id = `steps:${members[0].id}`, ids = memberIds(members);
     const open = choices.get(id) ?? (focusedRow !== null && focusedRow !== id && ids.includes(focusedRow));
@@ -62,6 +69,9 @@ function processGroups(rows: Array<TimelineRow | TurnControl>, mode: TranscriptV
     const reasoningCount = content.filter(row => row.kind === "message").length;
     result.push({ id, kind: "step-control", open, members: ids, batch: { id, calls }, reasoningCount, content, closed });
     if (open) result.push(...content);
+  };
+  const flush = () => {
+    appendGroup(result, members, true);
     members = [];
   };
   for (const row of rows) {
@@ -79,18 +89,32 @@ function processGroups(rows: Array<TimelineRow | TurnControl>, mode: TranscriptV
       (message?.role === "assistant" && !hasMessageContent(message.content))) members.push(row as TimelineRow);
     else { flush(); result.push(row); }
   }
-  flush(!members.some(row => activeRows.has(row.id.replace(/:reasoning$/, ""))));
-  return result;
+  // Only the final uninterrupted process can acquire streaming reasoning.
+  // Keep the original rows API for readers that do not render a live tail.
+  const tailStart = result.length;
+  appendGroup(result, members, !members.some(row => activeRows.has(row.id.replace(/:reasoning$/, ""))));
+  // Flat durable tools remain in the history index, even for a very long
+  // active process. Only the grouped form needs a replacement header.
+  if (result.length > tailStart && result[tailStart].kind !== "step-control") {
+    return { rows: result, tailStart: result.length, liveTail: (reasoning: boolean) => reasoning ? [liveReasoningRow] : [] };
+  }
+  function liveTail(reasoning: boolean, answer: boolean) {
+    const tail: TranscriptRow[] = [];
+    appendGroup(tail, reasoning ? [...members, liveReasoningRow] : members, answer);
+    return tail;
+  }
+  return { rows: result, tailStart, liveTail };
 }
 
 /** Fold only settled, uninterrupted turns; retain answers, decisions and failure outcomes. */
 export function displayTranscript(model: TimelineModel, mode: TranscriptView,
-  choices: ReadonlyMap<string, boolean>, focusedRow: string | null = null, timing: CollapseTiming = "completion", replies: FoldedReplies = "all", focusedFlatRow: string | null = null): {
-    rows: TranscriptRow[]; hiddenReasoning: ReadonlySet<string>; activeRows: ReadonlySet<string>;
-  } {
+  choices: ReadonlyMap<string, boolean>, focusedRow: string | null = null, timing: CollapseTiming = "completion", replies: FoldedReplies = "all", focusedFlatRow: string | null = null) {
   const rows: Array<TimelineRow | TurnControl> = [];
   const hiddenReasoning = new Set<string>();
+  const finalAssistantIds = new Set<string>();
+  const settledRuns = new Set<string>();
   const activeRows = new Set<string>();
+  const activeCalls = new Set<string>();
   const flatRows = new Set<string>();
   const lastUserInputIndex = model.rows.reduce((last, row, index) => row.kind === "message"
     && (row.event.data.message as Record<string, unknown>).role === "user" ? index : last, -1);
@@ -113,7 +137,7 @@ export function displayTranscript(model: TimelineModel, mode: TranscriptView,
       else if (row.kind === "context") process.add(row.id);
       else if (row.kind === "decision" && row.event.data.decision === "allow") process.add(row.id);
     }
-    if (finalId) { process.delete(finalId); process.delete(`${finalId}:reasoning`); }
+    if (finalId) { finalAssistantIds.add(finalId); process.delete(finalId); process.delete(`${finalId}:reasoning`); }
     const final = segment.find(row => row.id === finalId);
     const finalMessage = final?.kind === "message" ? final.event.data.message as Record<string, unknown> : undefined;
     const finalReasoning = Boolean(finalMessage?.reasoning_content || finalMessage?.reasoning);
@@ -164,9 +188,17 @@ export function displayTranscript(model: TimelineModel, mode: TranscriptView,
   };
   for (const [index, row] of model.rows.entries()) {
     segment.push(row);
-    if (row.kind === "outcome") flush(row.event.data.status === "completed", index);
+    if (row.kind === "outcome") {
+      settledRuns.add(String(row.event.data["run-id"]));
+      flush(row.event.data.status === "completed", index);
+    }
   }
-  for (const row of segment) { activeRows.add(row.id); flatRows.add(row.id); }
+  for (const row of segment) {
+    activeRows.add(row.id);
+    flatRows.add(row.id);
+    if (row.kind === "tools") for (const call of row.batch.calls) activeCalls.add(call.id);
+  }
   flush(false);
-  return { rows: processGroups(rows, mode, choices, focusedRow, hiddenReasoning, flatRows, activeRows, focusedFlatRow), hiddenReasoning, activeRows };
+  return { ...processGroups(rows, mode, choices, focusedRow, hiddenReasoning, flatRows, activeRows, focusedFlatRow),
+    hiddenReasoning, activeRows, activeCalls, finalAssistantIds, settledRuns };
 }

@@ -1520,6 +1520,25 @@ fn retained_child_is_listed_attachable_and_has_its_own_repl() {
         thread::sleep(Duration::from_millis(50));
     };
 
+    let mut cli = TestClient::connect(&harness.socket, "stop-child-client").unwrap();
+    let child_hint = cli
+        .call(
+            Some(&child_id),
+            "agent.stop",
+            json!({"claim_if_free": true}),
+            Some("direct-child"),
+        )
+        .unwrap_err();
+    assert_eq!(child_hint["data"]["type"], "subagent_attach_required");
+    let denied = cli
+        .call(
+            Some(&child_id),
+            "agent.stop",
+            json!({}),
+            Some("ordinary-child"),
+        )
+        .unwrap_err();
+    assert!(denied["message"].as_str().unwrap().contains("observer"));
     let attached = client
         .call(
             Some(&child_id),
@@ -3250,4 +3269,1087 @@ fn retained_child_repl_interrupt_bypasses_its_long_rpc() {
     assert_eq!(interrupted["interrupted"], true);
     assert!(started.elapsed() < Duration::from_secs(3));
     assert!(!finished.exists());
+}
+
+fn worker_info(harness: &Harness, agent: &Value) -> Value {
+    let path = harness
+        .root
+        .join("s/workers")
+        .join(format!("{}.json", agent["worker_id"].as_str().unwrap()));
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn stop_test_proxy(worker: &Value) {
+    let pid = worker["pid"].as_i64().unwrap() as i32;
+    assert!(pid > 1);
+    assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+    assert_eq!(unsafe { libc::kill(-pid, libc::SIGKILL) }, 0);
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    while unsafe { libc::kill(-pid, 0) } == 0 {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// Hold the actual BB children (not the daemon) during restart. A bounded fallback
+// also lets a regression return a measured slow hello instead of hanging cleanup.
+fn delay_replacements(harness: &mut Harness) {
+    let wrapper = harness.root.join("bb");
+    fs::write(
+        &wrapper,
+        r#"#!/bin/sh
+printf '%s\n' "$QI_AGENT_ID" >> "$FIXTURE/starts"
+i=0
+while [ ! -e "$FIXTURE/release" ] && [ ! -e "$FIXTURE/$QI_AGENT_ID" ] && [ "$i" -lt 80 ]; do
+  sleep 0.05
+  i=$((i+1))
+done
+PATH="$ORIGINAL_PATH" exec bb "$@"
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = std::env::var("PATH").unwrap();
+    harness.extra_env.extend([
+        ("FIXTURE".into(), harness.root.display().to_string()),
+        ("PATH".into(), format!("{}:{path}", harness.root.display())),
+        ("ORIGINAL_PATH".into(), path),
+    ]);
+}
+
+fn p95(times: &mut [Duration]) -> Duration {
+    times.sort_unstable();
+    times[(times.len() * 95).div_ceil(100) - 1]
+}
+
+#[test]
+fn progressive_restart_serves_hello_and_attach_with_eight_missing_and_one_slow_proxy() {
+    let mut harness = Harness::start_with_env(
+        "examples/tui-mock.edn",
+        &[
+            ("QI_AGENT_MAX_WORKERS", "10"),
+            ("QI_AGENT_IDLE_EVICTION_MINUTES", "off"),
+        ],
+    );
+    let mut setup = TestClient::connect(&harness.socket, "restart-setup").unwrap();
+    let mut roots = Vec::new();
+    for index in 0..10 {
+        let created = setup
+            .call(
+                None,
+                "agent.create",
+                json!({"workspace":harness.workspace()}),
+                Some(&format!("create-{index}")),
+            )
+            .unwrap();
+        let agent = created["agent"].clone();
+        if index < 8 {
+            stop_test_proxy(&worker_info(&harness, &agent));
+        }
+        roots.push(agent);
+    }
+    drop(setup);
+    delay_replacements(&mut harness);
+    let slow = worker_info(&harness, &roots[8]);
+    let slow_pid = slow["pid"].as_i64().unwrap() as i32;
+    let healthy = roots[9]["agent_id"].as_str().unwrap();
+    assert!(slow_pid > 1);
+    assert_eq!(unsafe { libc::kill(slow_pid, libc::SIGSTOP) }, 0);
+    let resume = thread::spawn(move || {
+        thread::sleep(Duration::from_secs(2));
+        assert_eq!(unsafe { libc::kill(slow_pid, libc::SIGCONT) }, 0);
+    });
+    let started = Instant::now();
+    harness.kill_and_restart_daemon();
+    let mut hello_times = Vec::new();
+    let mut attach_times = Vec::new();
+    let mut rss_kib = 0;
+    for index in 0..20 {
+        let start = Instant::now();
+        let mut client = TestClient::connect(&harness.socket, &format!("healthy-{index}")).unwrap();
+        client.call(None, "daemon.hello", json!({}), None).unwrap();
+        hello_times.push(start.elapsed());
+        if index == 0 {
+            eprintln!("cold restart to hello {:?}", started.elapsed());
+            assert!(
+                started.elapsed() < Duration::from_secs(1),
+                "hello waited for recovery"
+            );
+        }
+        let start = Instant::now();
+        let attached = client
+            .call(Some(healthy), "agent.attach", json!({}), None)
+            .unwrap();
+        attach_times.push(start.elapsed());
+        assert_eq!(attached["snapshot"]["generation"], 1);
+        assert_eq!(attached["snapshot"]["session_id"], roots[9]["session_id"]);
+        if let Ok(output) = Command::new("ps")
+            .args(["-o", "rss=", "-p", &harness.child.id().to_string()])
+            .output()
+            && let Ok(sample) = String::from_utf8_lossy(&output.stdout)
+                .trim()
+                .parse::<u64>()
+        {
+            rss_kib = rss_kib.max(sample);
+        }
+    }
+    let hello = p95(&mut hello_times);
+    let attach = p95(&mut attach_times);
+    eprintln!(
+        "n=20 hello p95={hello:?} healthy attach p95={attach:?} daemon max sampled RSS KiB={rss_kib}"
+    );
+    assert!(hello < Duration::from_secs(1) && attach < Duration::from_secs(1));
+    assert!(attach_times.last().unwrap() < &Duration::from_secs(1));
+    let starts = || fs::read_to_string(harness.root.join("starts")).unwrap_or_default();
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    while starts().lines().count() < 2 {
+        assert!(
+            Instant::now() < deadline,
+            "missing workers were not recovered in parallel"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+    let pending = starts();
+    assert!(
+        pending.lines().count() <= 3,
+        "background starts not bounded: {pending}"
+    );
+    let target = roots[..8]
+        .iter()
+        .find(|a| !pending.contains(a["agent_id"].as_str().unwrap()))
+        .unwrap();
+    let id = target["agent_id"].as_str().unwrap();
+    fs::write(harness.root.join(id), []).unwrap();
+    let now = Instant::now();
+    thread::scope(|scope| {
+        let socket = &harness.socket;
+        let clients: Vec<_> = (0..5)
+            .map(|n| {
+                scope.spawn(move || {
+                    let mut client = TestClient::connect(socket, &format!("join-{n}")).unwrap();
+                    client
+                        .call(Some(id), "agent.attach", json!({}), None)
+                        .unwrap()
+                })
+            })
+            .collect();
+        for client in clients {
+            let result = client.join().unwrap();
+            assert_eq!(result["snapshot"]["generation"], 2);
+            assert_eq!(result["snapshot"]["session_id"], target["session_id"]);
+        }
+    });
+    assert!(
+        now.elapsed() < Duration::from_secs(3),
+        "foreground attach queued behind blocked starts"
+    );
+    fs::write(harness.root.join("release"), []).unwrap();
+    resume.join().unwrap();
+    let mut client = TestClient::connect(&harness.socket, "verify-roots").unwrap();
+    loop {
+        let workers = client.call(None, "daemon.doctor", json!({}), None).unwrap();
+        if workers["workers"].as_array().unwrap().len() == 10 {
+            break;
+        }
+        assert!(Instant::now() < deadline, "missing workers after recovery");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(worker_info(&harness, &roots[8])["pid"], slow["pid"]);
+    let record = starts();
+    for root in &roots[..8] {
+        let id = root["agent_id"].as_str().unwrap();
+        assert_eq!(
+            record.lines().filter(|line| *line == id).count(),
+            1,
+            "{record}"
+        );
+        assert_eq!(worker_info(&harness, root)["generation"], 2);
+        let lock = fs::File::open(format!(
+            "{}.writer.lock",
+            root["session_path"].as_str().unwrap()
+        ))
+        .unwrap();
+        assert_eq!(
+            fs2::FileExt::try_lock_exclusive(&lock).unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+}
+
+#[test]
+fn direct_root_stop_is_conditional_journaled_and_does_not_wake_a_passive_writer() {
+    let harness = Harness::start_with_env(
+        "examples/tui-mock.edn",
+        &[("QI_AGENT_IDLE_EVICTION_MINUTES", "0.001")],
+    );
+    let mut owner = TestClient::connect(&harness.socket, "owner").unwrap();
+    let mut cli = TestClient::connect(&harness.socket, "cli").unwrap();
+    let created = owner
+        .call(
+            None,
+            "agent.create",
+            json!({"workspace":harness.workspace()}),
+            Some("new"),
+        )
+        .unwrap();
+    let agent = &created["agent"];
+    let id = agent["agent_id"].as_str().unwrap();
+    assert!(
+        cli.call(
+            None,
+            "agent.stop",
+            json!({"agent_id":id,"claim_if_free":true}),
+            Some("params-only")
+        )
+        .is_err()
+    );
+    assert!(
+        cli.call(
+            Some(id),
+            "agent.stop",
+            json!({"agent_id":"different","claim_if_free":true}),
+            Some("conflict")
+        )
+        .is_err()
+    );
+    let claim = json!({"claim_if_free":true});
+    owner
+        .call(Some(id), "agent.attach", json!({}), None)
+        .unwrap();
+    let denied = cli
+        .call(Some(id), "agent.stop", claim.clone(), Some("denied"))
+        .unwrap_err();
+    assert!(denied["message"].as_str().unwrap().contains("observer"));
+    owner
+        .call(Some(id), "agent.detach", json!({}), None)
+        .unwrap();
+    thread::sleep(Duration::from_millis(150));
+    owner
+        .call(None, "daemon.update", json!({}), Some("sweep"))
+        .unwrap();
+    assert_eq!(
+        owner.call(None, "agent.list", json!({}), None).unwrap()[0]["status"],
+        "inactive"
+    );
+    let before = worker_info(&harness, agent);
+    assert!(
+        cli.call(Some(id), "agent.stop", claim.clone(), None)
+            .is_err()
+    );
+    assert!(
+        cli.call(Some(id), "agent.stop", json!({}), Some("plain"))
+            .is_err()
+    );
+    assert!(
+        cli.call(
+            Some(id),
+            "agent.stop",
+            json!({"claim_if_free":"yes"}),
+            Some("invalid")
+        )
+        .is_err()
+    );
+    assert_eq!(
+        cli.call(Some(id), "agent.stop", claim.clone(), Some("denied"))
+            .unwrap_err(),
+        denied
+    );
+    let stopped = cli
+        .call(Some(id), "agent.stop", claim.clone(), Some("stop"))
+        .unwrap();
+    assert_eq!(
+        cli.call(Some(id), "agent.stop", claim, Some("stop"))
+            .unwrap(),
+        stopped
+    );
+    assert_eq!(worker_info(&harness, agent), before);
+    let listed = owner.call(None, "agent.list", json!({}), None).unwrap();
+    assert_eq!(listed[0]["status"], "stopped");
+    assert_eq!(listed[0]["controller_client_id"], Value::Null);
+    assert!(
+        owner
+            .call(Some(id), "agent.attach", json!({}), None)
+            .is_err()
+    );
+}
+
+fn restart_with_blocked_worker() -> (Harness, Value) {
+    let mut harness = Harness::start_with_env(
+        "examples/tui-mock.edn",
+        &[
+            ("QI_AGENT_MAX_WORKERS", "1"),
+            ("QI_AGENT_IDLE_EVICTION_MINUTES", "off"),
+        ],
+    );
+    let mut setup = TestClient::connect(&harness.socket, "setup").unwrap();
+    let agent = setup
+        .call(
+            None,
+            "agent.create",
+            json!({"workspace":harness.workspace()}),
+            Some("create"),
+        )
+        .unwrap()["agent"]
+        .clone();
+    stop_test_proxy(&worker_info(&harness, &agent));
+    delay_replacements(&mut harness);
+    harness.kill_and_restart_daemon();
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    while !harness.root.join("starts").exists() {
+        assert!(Instant::now() < deadline, "automatic recovery didn't start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    (harness, agent)
+}
+
+#[test]
+fn attach_and_stop_share_inflight_worker_and_enforce_quota() {
+    let (harness, agent) = restart_with_blocked_worker();
+    let id = agent["agent_id"].as_str().unwrap();
+    let mut owner = TestClient::connect(&harness.socket, "controller").unwrap();
+    owner
+        .call(Some(id), "agent.take_control", json!({}), Some("take"))
+        .unwrap();
+    let mut observer = TestClient::connect(&harness.socket, "observer").unwrap();
+    let full = observer
+        .call(
+            None,
+            "agent.create",
+            json!({"workspace":harness.workspace()}),
+            Some("full"),
+        )
+        .unwrap_err();
+    assert!(full["message"].as_str().unwrap().contains("quota"));
+    assert_eq!(
+        owner.call(None, "daemon.doctor", json!({}), None).unwrap()["workers"],
+        json!([])
+    );
+    thread::scope(|scope| {
+        let attach = scope.spawn(|| observer.call(Some(id), "agent.attach", json!({}), None));
+        let stop = scope.spawn(|| owner.call(Some(id), "agent.stop", json!({}), Some("stop")));
+        thread::sleep(Duration::from_millis(100));
+        assert!(
+            !stop.is_finished(),
+            "stop must not acknowledge a still-starting writer"
+        );
+        fs::write(harness.root.join("release"), []).unwrap();
+        stop.join().unwrap().unwrap();
+        if let Ok(snapshot) = attach.join().unwrap() {
+            assert_eq!(snapshot["controller"], false);
+            assert_eq!(snapshot["snapshot"]["generation"], 2);
+        }
+    });
+    assert_eq!(
+        fs::read_to_string(harness.root.join("starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+    assert_eq!(worker_info(&harness, &agent)["generation"], 2);
+    assert_eq!(
+        owner.call(None, "agent.list", json!({}), None).unwrap()[0]["status"],
+        "stopped"
+    );
+    assert!(
+        owner
+            .call(Some(id), "agent.attach", json!({}), None)
+            .is_err()
+    );
+    let lock = fs::File::open(format!(
+        "{}.writer.lock",
+        agent["session_path"].as_str().unwrap()
+    ))
+    .unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+}
+
+#[test]
+fn preserving_shutdown_drains_recovery_before_receipting() {
+    let (mut harness, agent) = restart_with_blocked_worker();
+    let mut client = TestClient::connect(&harness.socket, "close").unwrap();
+    let response = client
+        .call(
+            None,
+            "daemon.shutdown",
+            json!({"preserve_sessions":true}),
+            Some("close"),
+        )
+        .unwrap();
+    let receipt = PathBuf::from(response["receipt_path"].as_str().unwrap());
+    thread::sleep(Duration::from_millis(150));
+    assert!(!receipt.exists(), "success cannot precede cleanup");
+    fs::write(harness.root.join("release"), []).unwrap();
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    loop {
+        if let Some(status) = harness.child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let result: Value = serde_json::from_slice(&fs::read(receipt).unwrap()).unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(worker_info(&harness, &agent)["status"], "stopped");
+    let database = rusqlite::Connection::open(harness.root.join("s/supervisor.sqlite")).unwrap();
+    let status: String = database
+        .query_row(
+            "SELECT status FROM agents WHERE agent_id=?1",
+            [agent["agent_id"].as_str().unwrap()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(status, "inactive");
+}
+
+#[test]
+fn recovery_rejects_an_unrelated_descriptor_without_releasing_the_lease() {
+    let mut harness = Harness::start();
+    let mut client = TestClient::connect(&harness.socket, "identity").unwrap();
+    let created = client
+        .call(
+            None,
+            "agent.create",
+            json!({"workspace":harness.workspace()}),
+            Some("create"),
+        )
+        .unwrap();
+    let agent = &created["agent"];
+    let id = agent["agent_id"].as_str().unwrap();
+    let mut descriptor = worker_info(&harness, agent);
+    stop_test_proxy(&descriptor);
+    harness.child.kill().unwrap();
+    harness.child.wait().unwrap();
+    let path = harness
+        .root
+        .join("s/workers")
+        .join(format!("{}.json", agent["worker_id"].as_str().unwrap()));
+    let original = fs::read(&path).unwrap();
+    descriptor["agent_id"] = json!("another-root");
+    fs::write(&path, serde_json::to_vec(&descriptor).unwrap()).unwrap();
+    let database = rusqlite::Connection::open(harness.root.join("s/supervisor.sqlite")).unwrap();
+    database.execute(
+        "INSERT INTO leases(resource_type,resource_key,owner,expires_at_ms,uncertain_request_id) VALUES ('workspace-write',?1,?2,NULL,'unknown-writer')",
+        rusqlite::params![agent["workspace_id"].as_str().unwrap(), id],
+    ).unwrap();
+    harness.restart_daemon();
+    let mut client = TestClient::connect(&harness.socket, "verify-identity").unwrap();
+    let error = client
+        .call(Some(id), "agent.attach", json!({}), None)
+        .unwrap_err();
+    assert!(
+        error["message"]
+            .as_str()
+            .unwrap()
+            .contains("descriptor does not match")
+    );
+    assert_eq!(worker_info(&harness, agent), descriptor);
+    let owner: String = database
+        .query_row(
+            "SELECT owner FROM leases WHERE uncertain_request_id='unknown-writer'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(owner, id);
+    fs::write(path, original).unwrap();
+    let attached = client
+        .call(Some(id), "agent.attach", json!({}), None)
+        .unwrap();
+    assert_eq!(attached["snapshot"]["generation"], 2);
+}
+
+fn writer_held(agent: &Value) -> bool {
+    let file = fs::File::open(format!(
+        "{}.writer.lock",
+        agent["session_path"].as_str().unwrap()
+    ))
+    .unwrap();
+    match fs2::FileExt::try_lock_exclusive(&file) {
+        Ok(()) => false,
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => true,
+        Err(error) => panic!("cannot inspect writer lease: {error}"),
+    }
+}
+
+struct PausedProxy(i32);
+
+impl Drop for PausedProxy {
+    fn drop(&mut self) {
+        unsafe {
+            libc::kill(self.0, libc::SIGCONT);
+        }
+    }
+}
+
+#[test]
+fn slow_stop_keeps_writer_visible_and_reserved_through_timeout_and_restart() {
+    let mut harness = Harness::start_with_env(
+        "examples/tui-mock.edn",
+        &[
+            ("QI_AGENT_MAX_WORKERS", "1"),
+            ("QI_AGENT_IDLE_EVICTION_MINUTES", "off"),
+        ],
+    );
+    let mut setup = TestClient::connect(&harness.socket, "setup").unwrap();
+    let agent = setup
+        .call(
+            None,
+            "agent.create",
+            json!({"workspace":harness.workspace(), "include_snapshot":false}),
+            Some("one"),
+        )
+        .unwrap()["agent"]
+        .clone();
+    let id = agent["agent_id"].as_str().unwrap();
+    let descriptor = worker_info(&harness, &agent);
+    let pid = descriptor["pid"].as_i64().unwrap() as i32;
+    assert!(pid > 1);
+    assert_eq!(unsafe { libc::getpgid(pid) }, pid);
+    drop(setup);
+    harness.child.kill().unwrap();
+    harness.child.wait().unwrap();
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let paused = PausedProxy(pid);
+    let db = rusqlite::Connection::open(harness.root.join("s/supervisor.sqlite")).unwrap();
+    db.execute("INSERT INTO leases(resource_type,resource_key,owner,expires_at_ms,uncertain_request_id) VALUES ('workspace-write',?1,?2,NULL,'unresolved')",
+        rusqlite::params![agent["workspace_id"].as_str().unwrap(),id]).unwrap();
+    let leases = || {
+        db.query_row("SELECT COUNT(*) FROM leases WHERE owner=?1", [id], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    harness.restart_daemon();
+    let mut owner = TestClient::connect(&harness.socket, "ctrl").unwrap();
+    owner
+        .call(Some(id), "agent.take_control", json!({}), Some("take"))
+        .unwrap();
+    let mut inspect = TestClient::connect(&harness.socket, "inspect").unwrap();
+    // Leave the proxy paused through both the adoption and stop authentication
+    // timeouts. Inspect the same agent.list field used by candidateWriters.
+    let (during, error) = thread::scope(|scope| {
+        let stop = scope.spawn(|| owner.call(Some(id), "agent.stop", json!({}), Some("slow-stop")));
+        let deadline = Instant::now() + PROCESS_TIMEOUT;
+        loop {
+            let state: String = db
+                .query_row("SELECT status FROM agents WHERE agent_id=?1", [id], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            if matches!(state.as_str(), "stopping" | "stopped") {
+                break;
+            }
+            assert!(Instant::now() < deadline && !stop.is_finished());
+            thread::sleep(Duration::from_millis(15));
+        }
+        let during = inspect.call(None, "agent.list", json!({}), None).unwrap();
+        assert!(!stop.is_finished() && writer_held(&agent));
+        (during, stop.join().unwrap().unwrap_err())
+    });
+    assert_eq!(
+        during[0]["residency"], "resident",
+        "writer still holds the file"
+    );
+    assert_eq!(error["data"]["status"], "uncertain");
+    let journal = owner
+        .call(
+            None,
+            "command.status",
+            json!({"command_id":"slow-stop"}),
+            None,
+        )
+        .unwrap();
+    assert_eq!(journal["status"], "pending");
+    for restart in [false, true] {
+        if restart {
+            harness.kill_and_restart_daemon();
+            inspect = TestClient::connect(&harness.socket, "inspect-restart").unwrap();
+        }
+        let listed = inspect.call(None, "agent.list", json!({}), None).unwrap();
+        assert_eq!(listed[0]["status"], "stopping");
+        assert_eq!(listed[0]["residency"], "resident");
+        assert_ne!(listed[0]["lifecycle"], "archived");
+        assert_eq!(listed[0]["controller_client_id"], "ctrl");
+        assert_eq!(worker_info(&harness, &agent), descriptor);
+        assert_eq!(leases(), 1);
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(writer_held(&agent));
+        assert!(
+            inspect
+                .call(Some(id), "agent.attach", json!({}), None)
+                .is_err()
+        );
+        let denied = inspect
+            .call(
+                None,
+                "agent.create",
+                json!({"workspace":harness.workspace()}),
+                Some(if restart { "after" } else { "before" }),
+            )
+            .unwrap_err();
+        assert!(denied["message"].as_str().unwrap().contains("quota"));
+    }
+    drop(paused);
+    inspect
+        .call(None, "daemon.update", json!({}), Some("reconcile"))
+        .unwrap();
+    assert!(!writer_held(&agent));
+    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert_eq!(
+        worker_info(&harness, &agent)["generation"],
+        descriptor["generation"]
+    );
+    assert_eq!(leases(), 0);
+    let listed = inspect.call(None, "agent.list", json!({}), None).unwrap();
+    assert_eq!(listed[0]["status"], "stopped");
+    assert_eq!(listed[0]["lifecycle"], "archived");
+    assert!(listed[0]["controller_client_id"].is_null());
+    assert!(
+        inspect
+            .call(Some(id), "agent.attach", json!({}), None)
+            .is_err()
+    );
+}
+
+#[test]
+fn lowered_quota_adopts_two_but_cannot_replace_one_while_the_other_is_live() {
+    let mut harness = Harness::start_with_env(
+        "examples/tui-mock.edn",
+        &[
+            ("QI_AGENT_MAX_WORKERS", "2"),
+            ("QI_AGENT_IDLE_EVICTION_MINUTES", "off"),
+        ],
+    );
+    let mut setup = TestClient::connect(&harness.socket, "setup").unwrap();
+    let create = json!({"workspace":harness.workspace(),"include_snapshot":false});
+    let one = setup
+        .call(None, "agent.create", create.clone(), Some("one"))
+        .unwrap()["agent"]
+        .clone();
+    let two = setup
+        .call(None, "agent.create", create.clone(), Some("two"))
+        .unwrap()["agent"]
+        .clone();
+    let first = worker_info(&harness, &one);
+    let second = worker_info(&harness, &two);
+    harness
+        .extra_env
+        .iter_mut()
+        .find(|(k, _)| k == "QI_AGENT_MAX_WORKERS")
+        .unwrap()
+        .1 = "1".into();
+    harness.kill_and_restart_daemon();
+    let mut client = TestClient::connect(&harness.socket, "lowered").unwrap();
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    loop {
+        let workers = client.call(None, "daemon.doctor", json!({}), None).unwrap();
+        if workers["workers"].as_array().unwrap().len() == 2 {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert_eq!(worker_info(&harness, &one)["pid"], first["pid"]);
+    assert_eq!(worker_info(&harness, &two)["pid"], second["pid"]);
+    stop_test_proxy(&first);
+    while !client.call(None, "daemon.doctor", json!({}), None).unwrap()["workers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["alive"] == false)
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(15));
+    }
+    let denied = client
+        .call(None, "agent.create", create.clone(), Some("full"))
+        .unwrap_err();
+    assert!(denied["message"].as_str().unwrap().contains("quota"));
+    let denied = client.call(one["agent_id"].as_str(), "agent.attach", json!({}), None);
+    assert!(
+        denied.is_err(),
+        "dead reservation allowed a second writer above quota"
+    );
+    assert!(
+        denied.unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("quota")
+    );
+    assert_eq!(
+        worker_info(&harness, &one)["generation"],
+        first["generation"]
+    );
+    assert!(!writer_held(&one) && writer_held(&two));
+    let status = client.call(None, "daemon.status", json!({}), None).unwrap();
+    assert_eq!(status["worker_quota"], 1);
+    assert_eq!(status["worker_count"], 1);
+    client
+        .call(
+            two["agent_id"].as_str(),
+            "agent.stop",
+            json!({"claim_if_free":true}),
+            Some("retire"),
+        )
+        .unwrap();
+    let third = client
+        .call(None, "agent.create", create, Some("free"))
+        .unwrap();
+    assert!(writer_held(&third["agent"]));
+    assert!(!writer_held(&one) && !writer_held(&two));
+}
+
+#[test]
+fn legacy_early_stop_stays_reserved_until_both_process_and_writer_are_gone() {
+    let mut harness = Harness::start_with_env(
+        "examples/tui-mock.edn",
+        &[
+            ("QI_AGENT_MAX_WORKERS", "1"),
+            ("QI_AGENT_IDLE_EVICTION_MINUTES", "off"),
+        ],
+    );
+    let mut setup = TestClient::connect(&harness.socket, "setup").unwrap();
+    let create = json!({"workspace":harness.workspace(),"include_snapshot":false});
+    let agent = setup
+        .call(None, "agent.create", create.clone(), Some("one"))
+        .unwrap()["agent"]
+        .clone();
+    let id = agent["agent_id"].as_str().unwrap();
+    let identity = worker_info(&harness, &agent);
+    drop(setup);
+    harness.child.kill().unwrap();
+    harness.child.wait().unwrap();
+    // The previous implementation durably published this combination even
+    // when authentication failed. No evidence of RPC dispatch survived.
+    let db = rusqlite::Connection::open(harness.root.join("s/supervisor.sqlite")).unwrap();
+    db.execute("UPDATE agents SET status='stopped', lifecycle='archived', inactive_reason='explicit-stop', controller_client_id='owner' WHERE agent_id=?1", [id]).unwrap();
+    db.execute("INSERT INTO leases(resource_type,resource_key,owner,expires_at_ms) VALUES ('workspace-write',?1,?2,1)",
+        rusqlite::params![agent["workspace_id"].as_str().unwrap(), id]).unwrap();
+    harness.restart_daemon();
+    let mut client = TestClient::connect(&harness.socket, "inspect").unwrap();
+    let listed = client.call(None, "agent.list", json!({}), None).unwrap();
+    assert_eq!(listed[0]["residency"], "resident");
+    assert_eq!(listed[0]["controller_client_id"], "owner");
+    assert!(writer_held(&agent));
+    assert!(
+        client
+            .call(None, "agent.create", create.clone(), Some("live"))
+            .is_err()
+    );
+    // Swap the lock owner with the daemon down so observation cannot fall
+    // into the gap between process death and the injected lock holder.
+    harness.child.kill().unwrap();
+    harness.child.wait().unwrap();
+    stop_test_proxy(&identity);
+    let lock = fs::File::open(format!(
+        "{}.writer.lock",
+        agent["session_path"].as_str().unwrap()
+    ))
+    .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    harness.restart_daemon();
+    let mut client = TestClient::connect(&harness.socket, "inspect-lock").unwrap();
+    let update = client
+        .call(None, "daemon.update", json!({}), Some("locked"))
+        .unwrap();
+    assert_eq!(update["worker_count"], 1);
+    assert_eq!(
+        client.call(None, "agent.list", json!({}), None).unwrap()[0]["status"],
+        "stopping"
+    );
+    assert!(
+        client
+            .call(None, "agent.create", create, Some("locked-out"))
+            .is_err()
+    );
+    assert_eq!(
+        db.query_row(
+            "SELECT COUNT(*) FROM leases WHERE owner=?1 AND expires_at_ms IS NULL",
+            [id],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    drop(lock);
+    assert_eq!(
+        client
+            .call(None, "daemon.update", json!({}), Some("released"))
+            .unwrap()["worker_count"],
+        0
+    );
+    assert_eq!(
+        client.call(None, "agent.list", json!({}), None).unwrap()[0]["status"],
+        "stopped"
+    );
+    assert_eq!(
+        worker_info(&harness, &agent)["generation"],
+        identity["generation"]
+    );
+    assert_eq!(
+        db.query_row("SELECT COUNT(*) FROM leases WHERE owner=?1", [id], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap(),
+        0
+    );
+}
+
+fn preserved_cold_root() -> (Harness, Value) {
+    let mut harness = Harness::start_with_env(
+        "examples/tui-mock.edn",
+        &[
+            ("QI_AGENT_MAX_WORKERS", "1"),
+            ("QI_AGENT_IDLE_EVICTION_MINUTES", "off"),
+        ],
+    );
+    let mut setup = TestClient::connect(&harness.socket, "cold-setup").unwrap();
+    let agent = setup
+        .call(
+            None,
+            "agent.create",
+            json!({"workspace":harness.workspace(),"include_snapshot":false}),
+            Some("one"),
+        )
+        .unwrap()["agent"]
+        .clone();
+    let accepted = setup
+        .call(
+            None,
+            "daemon.shutdown",
+            json!({"preserve_sessions":true}),
+            Some("preserve"),
+        )
+        .unwrap();
+    drop(setup);
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    while harness.child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(20));
+    }
+    let receipt: Value =
+        serde_json::from_slice(&fs::read(accepted["receipt_path"].as_str().unwrap()).unwrap())
+            .unwrap();
+    assert_eq!(receipt["shutdown_id"], accepted["shutdown_id"]);
+    assert_eq!(receipt["ok"], true);
+    assert!(!writer_held(&agent));
+    (harness, agent)
+}
+
+fn queue_read(client: &mut TestClient, agent: &Value, method: &str, request_id: &str) {
+    let request = json!({
+        "version":1,"type":"command","request_id":request_id,
+        "agent_id":agent["agent_id"],"client_id":client.client_id,
+        "method":method,"params":{}
+    });
+    serde_json::to_writer(&mut client.writer, &request).unwrap();
+    client.writer.write_all(b"\n").unwrap();
+}
+
+#[test]
+fn cold_attach_crash_keeps_the_writer_visible_and_adopts_without_replacement() {
+    let (mut harness, agent) = preserved_cold_root();
+    let db = rusqlite::Connection::open(harness.root.join("s/supervisor.sqlite")).unwrap();
+    let status = || {
+        db.query_row("SELECT status FROM agents", [], |row| {
+            row.get::<_, String>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(status(), "inactive");
+    delay_replacements(&mut harness);
+    harness.restart_daemon();
+    let mut attaching = TestClient::connect(&harness.socket, "cold-attach").unwrap();
+    queue_read(&mut attaching, &agent, "agent.attach", "cold");
+    attaching.writer.flush().unwrap();
+    let deadline = Instant::now() + PROCESS_TIMEOUT;
+    while !harness.root.join("starts").exists()
+        || !writer_held(&agent)
+        || worker_info(&harness, &agent)["status"] != "running"
+    {
+        assert!(Instant::now() < deadline);
+        thread::sleep(Duration::from_millis(10));
+    }
+    let identity = worker_info(&harness, &agent);
+    let mut during = TestClient::connect(&harness.socket, "during").unwrap();
+    let mid = during.call(None, "daemon.status", json!({}), None).unwrap();
+    let pending = status();
+    assert!(writer_held(&agent));
+    harness.child.kill().unwrap();
+    harness.child.wait().unwrap();
+    fs::write(harness.root.join("release"), []).unwrap();
+    let mut lost = String::new();
+    assert_eq!(attaching.reader.read_line(&mut lost).unwrap(), 0);
+    harness.restart_daemon();
+    let mut client = TestClient::connect(&harness.socket, "after").unwrap();
+    client
+        .call(None, "daemon.update", json!({}), Some("update"))
+        .unwrap();
+    let after = client.call(None, "daemon.status", json!({}), None).unwrap();
+    let second = client.call(
+        None,
+        "agent.create",
+        json!({"workspace":harness.workspace(),"include_snapshot":false}),
+        Some("second"),
+    );
+    assert_eq!(mid["worker_count"], 1);
+    assert_eq!(mid["agents"][0]["residency"], "resident");
+    assert_eq!(pending, "recovering");
+    assert_eq!(after["worker_count"], 1);
+    assert_eq!(after["agents"][0]["residency"], "resident");
+    assert!(
+        second.unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("quota")
+    );
+    let attached = client
+        .call(agent["agent_id"].as_str(), "agent.attach", json!({}), None)
+        .unwrap();
+    assert_eq!(attached["snapshot"]["generation"], 2);
+    assert_eq!(worker_info(&harness, &agent)["pid"], identity["pid"]);
+    assert!(writer_held(&agent));
+
+    // Upgrade from the previous daemon, which did not write cold intent.
+    harness.child.kill().unwrap();
+    harness.child.wait().unwrap();
+    db.execute("UPDATE agents SET status='inactive'", [])
+        .unwrap();
+    harness.restart_daemon();
+    let mut upgraded = TestClient::connect(&harness.socket, "upgrade").unwrap();
+    let update = upgraded
+        .call(None, "daemon.update", json!({}), Some("upgrade"))
+        .unwrap();
+    assert_eq!(update["worker_count"], 1);
+    let doctor = upgraded
+        .call(None, "daemon.doctor", json!({}), None)
+        .unwrap();
+    assert_eq!(doctor["workers"][0]["pid"], identity["pid"]);
+    assert_eq!(
+        upgraded.call(None, "agent.list", json!({}), None).unwrap()[0]["residency"],
+        "resident"
+    );
+    assert_eq!(
+        fs::read_to_string(harness.root.join("starts"))
+            .unwrap()
+            .lines()
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn cold_legacy_inactive_writer_reserves_capacity_without_waking_a_sleeping_root() {
+    let (mut harness, agent) = preserved_cold_root();
+    let lock = fs::File::open(format!(
+        "{}.writer.lock",
+        agent["session_path"].as_str().unwrap()
+    ))
+    .unwrap();
+    fs2::FileExt::try_lock_exclusive(&lock).unwrap();
+    let before = worker_info(&harness, &agent);
+    harness.restart_daemon();
+    let mut client = TestClient::connect(&harness.socket, "observer").unwrap();
+    let mid = client.call(None, "daemon.status", json!({}), None).unwrap();
+    assert_eq!(mid["worker_count"], 1);
+    assert_eq!(mid["agents"][0]["residency"], "resident");
+    assert!(
+        client
+            .call(agent["agent_id"].as_str(), "agent.attach", json!({}), None)
+            .is_err()
+    );
+    let response = client.call(
+        None,
+        "agent.create",
+        json!({"workspace":harness.workspace()}),
+        Some("second"),
+    );
+    assert!(
+        response.unwrap_err()["message"]
+            .as_str()
+            .unwrap()
+            .contains("quota")
+    );
+    assert_eq!(worker_info(&harness, &agent), before);
+    drop(lock);
+    let update = client
+        .call(None, "daemon.update", json!({}), Some("update"))
+        .unwrap();
+    assert_eq!(update["worker_count"], 0);
+    assert_eq!(
+        client.call(None, "agent.list", json!({}), None).unwrap()[0]["residency"],
+        "inactive"
+    );
+    assert_eq!(worker_info(&harness, &agent), before);
+    assert!(!writer_held(&agent));
+}
+
+#[test]
+fn snapshot_begin_identifies_the_original_rpc_when_two_snapshots_are_pending() {
+    let harness = Harness::start();
+    let mut client = TestClient::connect(&harness.socket, "snapshot-owner").unwrap();
+    let agent = client
+        .call(
+            None,
+            "agent.create",
+            json!({"workspace":harness.workspace()}),
+            Some("one"),
+        )
+        .unwrap()["agent"]
+        .clone();
+    let id = agent["agent_id"].as_str();
+    client.call(id, "agent.attach", json!({}), None).unwrap();
+    client
+        .call(
+            id,
+            "state.put",
+            json!({"key":"payload","value":"x".repeat(300_000)}),
+            Some("seed"),
+        )
+        .unwrap();
+    // Queue both requests before reading any frames. Discard the first final
+    // response, as a host recovering capacity on timeout cannot use it.
+    for (method, request_id) in [
+        ("session.snapshot", "lost"),
+        ("session.snapshot", "held"),
+        ("agent.attach", "nested"),
+    ] {
+        queue_read(&mut client, &agent, method, request_id);
+    }
+    client.writer.flush().unwrap();
+    let mut transfers = std::collections::HashMap::new();
+    let mut completed = Vec::new();
+    loop {
+        let mut line = String::new();
+        assert_ne!(client.reader.read_line(&mut line).unwrap(), 0);
+        let frame: Value = serde_json::from_str(&line).unwrap();
+        match frame["type"].as_str() {
+            Some("snapshot.begin") => {
+                let transfer = frame["transfer_id"].as_str().unwrap().to_owned();
+                assert!(frame["chunks"].as_u64().unwrap() > 1);
+                assert!(
+                    transfers
+                        .insert(transfer, frame["request_id"].clone())
+                        .is_none()
+                );
+            }
+            Some("response") if frame["id"] == "lost" => {
+                assert_eq!(transfers.values().next(), Some(&json!("lost")));
+            }
+            Some("response") => {
+                assert_eq!(frame["ok"], true, "{frame}");
+                let transfer = frame["result"]["snapshot_transfer_id"].as_str().unwrap();
+                assert_eq!(transfers[transfer], frame["id"]);
+                completed.push(frame["id"].clone());
+                if frame["id"] == "nested" {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(completed, [json!("held"), json!("nested")]);
+    assert_eq!(transfers.len(), 3);
 }

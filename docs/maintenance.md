@@ -143,7 +143,7 @@ QI_MAINTENANCE_OUTPUT=/absolute/new-evidence-directory npm run test:maintenance:
 源码，并在回执中保存 `oracle_sha` 和逐文件 SHA-256。可显式指定另一个完整提交；
 缺失对象或文件立即失败，不回退到 HEAD。需要完整 Git 历史或明确保留参考提交的对象。
 当前源码还使用同一不可变镜像、独立新容器执行 production-browser 和 daemon-web-e2e，
-覆盖当前 React/Playwright 依赖槽；回执逐项绑定 source SHA 和 image，缺失、失败、超时或截断均阻止镜像导出。
+覆盖当前 React/Playwright 依赖槽。`daemon-web-e2e` 沿用 `npm run test:web-e2e`，在当前组合源码的普通生产构建上验证交互、受管 Git 审阅和双标签页，详见[组合验收](ui-tests.md#组合验收)。回执逐项绑定 source SHA 和 image，缺失、失败、超时或截断均阻止镜像导出。
 参考实现与控制器、当前应用源码分别记录，避免后续生命周期事件等无关变化被整文件带入
 历史基线，破坏原有测试。当前源码仍独立运行完整测试；离线 oracle 通过不能代替其验收。
 
@@ -169,9 +169,26 @@ node maintenance/run.mjs review-record --state /absolute/private/maintenance-sta
 
 `lesson --incident incident.json` 接收 pattern_key、incident_id、occurred_at 和 evidence。按 Asia/Singapore 的独立事故日期去重；达到三日只产生 proposal_ready，不自动修改规则。定时服务默认关闭，在取得试运行证据、选定时间后由用户启用。
 
+## 托管 macOS 容量故障
+
+只有已获授权的运维人员可以从独立、可信、已审查的脚本副本运行下面的命令。使用已有的 `GH_TOKEN`，不从待测分支加载代码。工作流不调用此命令，也不提供写权限。默认仅查询元数据，不读取日志。
+
+```sh
+# main
+node .github/scripts/retry-capacity.mjs --run RUN_ID --job JOB_ID --sha EXACT_MAIN_SHA
+# 同仓 PR，--sha 为 PR head，--base 为 main 的当前提交
+node .github/scripts/retry-capacity.mjs --pr PR_NUMBER --run RUN_ID --job JOB_ID --sha EXACT_HEAD_SHA --base EXACT_BASE_SHA
+```
+
+仅接受 `rainmote/qi-agent` 的 `ci.yml` 最新匹配运行、首次 attempt。main 模式要求当前 main 的 push，三个制品传输任务按预期跳过。PR 模式要求 `pull_request` 事件。同仓、开放、可合并的 PR 必须唯一关联本次运行，仓库 ID、名称、两端分支和提交与当前引用一致。运行和检查绑定 head，合并测试源码另以 `refs/pull/N/merge`、PR 的 `merge_commit_sha` 和按序的 base、head 两个父提交核对。只查询元数据，不加载 PR 代码、日志或制品。producer 和 v8 必须成功，v4 仅 PR 13 必须成功，其余 PR 要求跳过。
+
+两种模式都要求完整矩阵和唯一未执行的 `macos-15` 目标，runner ID 为零、名称为空、步骤为空，对应 GitHub Actions check-run 同时明确报告多次未接管与 ARM64 容量受限。其余非传输任务必须成功，仅当目标是 Test 或 WebKit 时要求 `UI Gate` 只在检查依赖结果时失败。fork、`pull_request_target`、冲突、过期、分页不完整、身份不明、断言失败、超时、普通取消和混合失败均拒绝。
+
+仅在明确获准重跑时追加 `--apply`。在同一台受信任运维机上保持单写入者，避免同时操作 GitHub 界面。脚本独占创建 `~/.local/state/qi-agent/ci-capacity/RUN_ID.jsonl`，复查后只提交一次完整运行重跑请求，以便同一 attempt 覆盖全部必需任务。跨主机操作和最终读取到请求送达间的竞态不受本地锁保护。若出现已有记录、响应丢失或中断，保留记录并核对平台 attempt，禁止盲目重放。`REQUESTED` 仅表示请求已获接收，原始取消记录保留，后续仍须按正常门禁验收。
+
 ## 发布闸门
 
-main 每次 CI 使用独立 concurrency group，避免运行中或 pending 的较早提交被新提交替换；PR 继续取消过时运行。发布解析 tag 后锁定 source SHA，只接受该 SHA 在本仓库 CI workflow 下的最新 main run 和精确 run_attempt，五项必需 job 均需成功。API 错误、缺页、截断和并发重跑按 UNKNOWN 阻断。
+main 每次 CI 使用独立 concurrency group，避免运行中或 pending 的较早提交被新提交替换；PR 继续取消过时运行。发布解析 tag 后锁定 source SHA，只接受该 SHA 在本仓库 CI workflow 下的最新 main run 和精确 run_attempt，八项必需 job 均需成功。API 错误、缺页、截断和并发重跑按 UNKNOWN 阻断。
 
 package checkout 固定 SHA；publish 再核对标签、CI、四个平台完整产物、原始 SHA256 和 source manifest，并验证来源 SHA 对应的 GitHub attestation。GitHub tag 在最终检查与发布 API 之间仍存在时间窗口，应配置远端 tag 不可变规则；本地脚本不代替仓库权限配置。
 

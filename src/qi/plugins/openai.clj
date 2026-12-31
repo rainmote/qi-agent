@@ -2,6 +2,7 @@
   "OpenAI-compatible streaming adapter, including DeepSeek tool calls."
   (:require [qi.cancellation :as cancellation]
             [qi.kernel :as kernel]
+            [qi.provider-error :as provider-error]
             [qi.streaming :as streaming]
             [qi.tool-images :as images]
             [babashka.http-client :as http]
@@ -24,12 +25,6 @@
                       (and (not (str/blank? (:host proxy)))
                            (integer? (:port proxy))
                            (<= 1 (:port proxy) 65535))))))))
-
-(defn- error-body [body]
-  (let [text (if (string? body)
-               body
-               (try (slurp body) (catch Throwable _ (pr-str body))))]
-    (subs text 0 (min 1200 (count text)))))
 
 (defn- append-tool-call [calls chunk]
   (let [index (or (:index chunk) 0)
@@ -82,6 +77,9 @@
                      (seq (:refusal message))) :provider-refusal
                  (not (contains? #{"stop" "tool_calls"} finish-reason)) :provider-incomplete
                  (not (map? message)) :provider-incomplete
+                 (and (= "stop" finish-reason)
+                      (or (not (string? (:content message)))
+                          (str/blank? (:content message)))) :provider-incomplete
                  (if (= "tool_calls" finish-reason)
                    (not (and (seq calls) (every? valid-tool-call? calls)
                              (= (count calls) (count (set (map :id calls))))))
@@ -286,11 +284,15 @@
                    :throw false
                    :timeout (or (:timeout-ms config) 120000)}
             (:proxy config) (assoc :proxy (:proxy config)))
-          response (http/post (endpoint (:base-url config)) request-options)]
-      (when-not (<= 200 (:status response) 299)
-        (throw (ex-info (str "LLM request failed with HTTP " (:status response))
-                        {:status (:status response)
-                         :body (error-body (:body response))})))
+          response (try
+                     (http/post (endpoint (:base-url config)) request-options)
+                     (catch java.io.IOException _
+                       (throw (ex-info "Connection failed. Check the API endpoint, network and proxy. Confirm delivery before retrying."
+                                       {:code :provider-connection :retryable true})))
+                     (catch IllegalArgumentException _
+                       (throw (ex-info "Invalid request. Check the API endpoint and credential format."
+                                       {:code :invalid-provider-config :retryable false}))))]
+      (provider-error/check-http! response :openai-compatible)
       (cancellation/throw-if-cancelled! (:cancel-token request))
       (if (and (string? (:body response))
                (str/starts-with? (str/trim (:body response)) "{"))
@@ -300,10 +302,10 @@
 (defn provider-entry
   "Build one OpenAI-compatible registry entry for a validated config."
   [ctx config]
-  (when-not (and (string? (:base-url config))
-                 (string? (:model config)))
+  (when-not (and (string? (:base-url config)) (not (str/blank? (:base-url config)))
+                 (string? (:model config)) (not (str/blank? (:model config))))
     (throw (ex-info "OpenAI plugin requires :base-url and :model"
-                    {:config (dissoc config :api-key)})))
+                    {:code :invalid-provider-config})))
   (when-not (valid-proxy-config? (:proxy config))
     (throw (ex-info "OpenAI plugin :proxy is invalid"
                     {:proxy (:proxy config)})))

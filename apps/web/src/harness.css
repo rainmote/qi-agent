@@ -49,6 +49,19 @@ body { font-family: var(--qi-text-font,var(--dsw-font-family)); line-height: 22p
 .workspace-heading > div { gap: 4px; }
 .workspace-heading svg { width: 16px; height: 16px; }
 .sidebar-project + .sidebar-project { margin-top: 8px; }
+.startup-skeleton, .catalog-skeleton { display: grid; gap: 12px; }
+.startup-skeleton { width: min(100%, 600px); padding: 16px; }
+.catalog-skeleton { margin: 8px 16px 16px 28px; }
+.startup-skeleton span, .catalog-skeleton span { height: 12px; border-radius: 6px; background: var(--border-2); }
+.catalog-skeleton span { height: 9px; }
+.startup-skeleton span:first-child, .catalog-skeleton span:first-child { width: 62%; }
+.startup-skeleton span:last-child { height: 100px; margin-top: 24px; border: 1px solid var(--border-2); border-radius: 22px; background: var(--layer-1); }
+.startup-error { display: flex; gap: 8px; align-items: center; justify-content: space-between; min-width: 0; margin: 4px 0; padding: 6px 10px; border-radius: 10px; background: var(--layer-2); font-size: 13px; color: var(--text-2); }
+.startup-error > span { overflow-wrap: anywhere; }
+.startup-error button { flex: none; min-height: 32px; padding: 4px 10px; border: 1px solid var(--border-2); border-radius: 8px; cursor: pointer; color: var(--accent); background: var(--layer-1); }
+.startup-error button:hover { background: var(--hover); }
+/* Keep scrollable command output out of the send and recovery controls. */
+.app-shell .toast { inset: calc(64px + env(safe-area-inset-top)) 0 auto; width: fit-content; margin-inline: auto; }
 .sidebar-project-heading { display: flex; align-items: center; gap: 6px; width: 100%; min-width: 0; min-height: 38px; padding: 0 8px; border: 0; border-radius: 8px; background: transparent; color: var(--text); text-align: left; font: inherit; font-size: 14px; cursor: pointer; }
 .sidebar-project-heading:hover { background: var(--hover); }
 .sidebar-project-heading span { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -374,10 +387,15 @@ body { text-rendering: auto; font-synthesis: weight style small-caps; }
 .composer-placeholder { position: absolute; top: 4px; left: 14px; right: 8px; overflow: hidden; color: var(--dsw-alias-label-caption); font-size: var(--qi-content-font-size,15px); line-height: calc(var(--qi-content-font-size,15px) + 10px); text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
 .draft-workbench .composer-placeholder { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; white-space: normal; }
 .composer .model-trigger-icon { display: none; }
+.composer .draft-model-settings { color: var(--accent); white-space: nowrap; }
 @container (max-width:270px) {
  .composer .model-trigger-name,.composer .model-trigger-effort { display: none; }
  .composer .model-trigger-icon { display: block; width: 16px; height: 16px; }
  .composer .model-trigger { max-width: 46px; }
+ /* Before a worker supplies permission controls, keep the selected provider visible. */
+ .draft-workbench .composer-footer:not(:has(.permission-control)) .model-trigger { max-width: min(124px, 55cqw); }
+ .draft-workbench .composer-footer:not(:has(.permission-control)) .model-trigger-name { display: block; }
+ .draft-workbench .composer-footer:not(:has(.permission-control)) .model-trigger-icon { display: none; }
 }
 @media (max-width:1023px) { .main-panel { grid-column: 2; } }
 /* The source hero's 34px mark has a 25px painted box; its flex line is 32px. */
