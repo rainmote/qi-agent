@@ -16,6 +16,30 @@
 
 默认 profile 已接入 MCP、联网工具、后台作业、审阅计划与工作流、团队任务/邮箱、调度/目标和受限插件包；Web 提供文件与附件入口，编辑器可经 ACP v1 接入。功能范围、配置入口、验证记录及尚未验证的外部兼容性见 [Harness 功能验收记录](docs/harness-parity-implementation.md)，编辑器启动方式见 [ACP 接入](docs/acp.md)。
 
+## 快速开始
+
+macOS 或 Linux 需要 [Git 2.30+](https://git-scm.com/)、[Babashka 1.13+](https://babashka.org/)
+（`bb`）、[Rust 1.89+](https://rustup.rs/)（`cargo` 和 `rustc`）及带 npm 的 [Node.js 22.12+](https://nodejs.org/)。
+启动 Web 界面无需 API Key。已有源码时，在仓库根目录只运行最后一行。
+
+```bash
+git clone https://github.com/rainmote/qi-agent.git
+cd qi-agent
+bb web
+```
+
+首次启动会构建 Rust daemon，并在没有 `node_modules` 时执行 `npm ci`。下载依赖和编译需要一些时间。
+打开终端中 `qì agent Web is ready` 后的**完整鉴权链接**（通常在 `127.0.0.1:3080`）。保留终端窗口，勿分享链接。
+在**设置 → 模型**中配置服务商，选择项目和模型后即可发消息。回到终端按 **Ctrl+C** 停止 Web 服务。
+
+**免密钥离线自检**只需要 `bb`。在仓库根目录执行下列命令，内置模拟模型会调用计算器并输出 `6 × 7 = 42。`。
+
+```bash
+bb qi-agent --config examples/mock.edn --once "6 * 7"
+```
+
+如需终端界面或从任意项目启动，请看[安装](#安装)。
+
 ## 名字：器以载道
 
 项目最初叫 `dao`，强调方法与原则；现在改名为 **器（qì agent）**，强调把这些原则变成一个
@@ -76,64 +100,61 @@ flowchart LR
   P -->|"allow / deny / transform"| A
 ```
 
-## 快速运行
+## 安装
 
-要求 Git 2.30、Babashka 1.13、Rust 1.89 或更新版本。最低 Rust 版本与 `Cargo.toml` 的
-`rust-version` 保持一致，CI 会在 Linux 和 macOS 上使用 Rust 1.89 与锁定依赖构建全部
-Rust targets。默认交互界面使用 Rust/Ratatui；首次运行先构建
-release TUI：
-
-```bash
-export OPENAI_API_KEY="..."
-bb tui-build
-```
-
-需要在其他仓库直接使用本 Agent 时，在本仓库执行一次：
+要从任意项目启动，在源码仓库根目录执行一次下列命令。终端版需要 Git、Babashka 和 Rust。
+`bb install` 会自行构建 release 二进制，无需提前执行 `bb tui-build`。
 
 ```bash
 bb install
 ```
 
-该命令会把官方仓库克隆为 `~/.qi-agent/app` 下受管理的 Git checkout，在其中构建 TUI，
-并创建 `~/.local/bin/qi-agent`；同时保留 `~/.local/bin/dao` 兼容入口。程序与数据明确分离：
-用户 Profile 位于 `~/.qi-agent/agent.edn`，supervisor/Web 状态位于
-`~/.qi-agent/state`、`~/.qi-agent/web`，历史对话仍位于各项目的
-`.qi-agent/sessions/`。只要
-`~/.local/bin` 已在 `PATH` 中，之后可从任意仓库启动：
+安装器默认将官方 `main` 分支克隆到 `~/.qi-agent/app`，创建 `~/.local/bin/qi-agent` 和兼容别名 `dao`。
+终端用户配置位于 `~/.qi-agent/agent.edn`，supervisor 和 Web 状态位于 `~/.qi-agent/state` 和
+`~/.qi-agent/web`，历史对话保存在各项目的 `.qi-agent/sessions/`。
+
+在项目目录打开终端，**任选一条**运行。两条命令均无需修改 `PATH`。
 
 ```bash
-cd /path/to/another-project
-qi-agent
+"$HOME/.local/bin/qi-agent"
+"$HOME/.local/bin/qi-agent" web
 ```
 
-启动器不会切换工作目录，因此文件工具、信任状态和 `.qi-agent/sessions` 都属于调用
-`qi-agent` 时所在的仓库。可用 `QI_AGENT_HOME`、`QI_AGENT_INSTALL_DIR`、
-`QI_AGENT_BIN_DIR`、`QI_AGENT_REPOSITORY` 和 `QI_AGENT_UPDATE_BRANCH` 覆盖默认布局与 Git 来源。
+第一条打开终端界面，用 `/model` 选择服务商，空输入时按 **Ctrl+D** 断开连接。第二条把当前目录注册为
+Web 工作区，复用安装好的二进制，需要 Node.js 和 npm。用 `--help` 查看启动器帮助。
 
-后续更新直接执行：
+要在当前终端使用短命令并检查更新，执行
 
 ```bash
+export PATH="$HOME/.local/bin:$PATH"
 qi-agent upgrade --check
+```
+
+保存工作并停止活动会话后，执行升级命令。
+
+```bash
 qi-agent upgrade
 ```
 
-更新器会 fetch 指定分支，在独立 checkout 中构建并验证后切换应用目录；若切换过程报告失败会
-恢复旧目录。普通更新不会覆盖已有用户数据或项目 `.qi-agent/`；若外置 Profile 缺失则会用
-仓库默认值创建。若安装 checkout 存在本地源码改动，更新会拒绝执行，而不是 reset 或静默
-丢弃。第一次使用新版安装器时，旧 `~/.qi-agent/app/agent.edn` 会迁移到
-`~/.qi-agent/agent.edn`；后续升级默认保留它。只有显式传入
-`qi-agent upgrade --reset-config` 才恢复仓库默认 Profile。原有 `qi-agent update` 仍表示 daemon
-修复，不是程序升级。若目标 `qi-agent` 或兼容别名 `dao` 是其他程序，安装器会拒绝覆盖。
-Hermes 的官方实现依据、两者的数据布局对照和当前未实现边界见
-[Hermes Agent 安装与更新调研](docs/hermes-install-update-research.md)。
+重跑 `bb install` 默认沿用已安装的分支。`qi-agent upgrade --check` 只检查 Git，无需 Rust 编译器。
+升级在独立 checkout 中构建并验证，切换失败时恢复旧目录。安装器拒绝覆盖未托管的 Git 仓库、有本地修改的
+checkout 或其他程序的启动器。若二进制缺失或失去执行权限，即使版本相同也可用 `qi-agent upgrade` 重建。
+已在运行的 daemon 需要重启才能使用新版本。
 
-先运行完全离线的两轮工具调用示例：
+首次安装会迁移旧版应用目录内的 `agent.edn`，缺少配置时从模板创建。重装和升级保留已有用户配置及项目数据。
+**`--reset-config` 会用仓库默认值覆盖用户配置**。`qi-agent update` 用于修复 daemon。
+
+首次安装可自定义路径和来源。
 
 ```bash
-bb qi-agent --config examples/mock.edn --once "六乘七是多少？"
+bb install --install-dir /absolute/app/path --bin-dir /absolute/bin/path \
+  --repository https://github.com/rainmote/qi-agent.git --branch main
 ```
 
-运行测试：
+对应环境变量为 `QI_AGENT_HOME`、`QI_AGENT_INSTALL_DIR`、`QI_AGENT_BIN_DIR`、`QI_AGENT_REPOSITORY` 和
+`QI_AGENT_UPDATE_BRANCH`。设计依据见 [Hermes Agent 安装与更新调研](docs/hermes-install-update-research.md)。
+
+### 运行测试
 
 ```bash
 bb tui-test
@@ -147,15 +168,17 @@ bb test
 已有预览可直接运行 `npm run test:web-browser`，使用 `QI_AGENT_WEB_TEST_URL` 指定地址。
 `QI_AGENT_BROWSER_CHANNEL`、`QI_AGENT_PLAYWRIGHT_MODULE` 仅作为本机可选覆盖项，CI 不依赖它们。
 
-启动 DeepSeek Harness 风格的本地 WebUI（尚未安装 Node 依赖时先运行 `npm install`）：
+## Web UI
 
-```bash
-npm install
-bb web
-```
+源码目录运行 `bb web`，托管安装后在项目目录运行 `qi-agent web`。两者均可传入
+`--workspace "/absolute/project path"` 和 `--port 3080`。默认仅监听回环地址，端口占用时会尝试后续端口。
+打开终端打印的鉴权链接。
 
-WebUI 默认从 `127.0.0.1:3080` 开始监听；若端口已占用，会持续尝试 `3081`、`3082` 等后续
-端口。启动后打开终端打印的鉴权 URL。它提供工作区白名单、
+已有依赖不完整时，启动脚本会保留 `node_modules`。需要重装时，在报错指出的目录（源码目录或默认的
+`~/.qi-agent/app`）执行 `npm ci --include=dev` 替换依赖，再重新启动。若提示 `bb: command not found`，
+请安装 [Babashka](https://babashka.org/)，并在当前终端用 `bb --version` 检查。
+
+Web UI 提供工作区白名单、
 会话恢复、流式时间线、通用工具卡、远程审批、模型选择、subagent 状态和插件清单；每个打开
 的会话由独立 Babashka Worker 执行，TUI 与 WebUI 共享同一份插件和 append-only session。
 架构、协议、安全边界与开发命令见 [WebUI 文档](docs/webui.md)。
@@ -166,10 +189,14 @@ WebUI 默认从 `127.0.0.1:3080` 开始监听；若端口已占用，会持续�
 例如，用 `Promise.all` 读取一批文件，去重后只用 `inspect` 返回计数。每次子调用独立校验权限，
 时间线可展开查看参数、结果和审批。每段程序使用全新环境，变量的生命周期止于本次调用。
 
-默认使用官方 OpenAI Responses API：
+## 配置模型
+
+随附的 `agent.edn` 默认使用 `chatgpt`，读取本地 Codex 登录。要从源码目录发起真实请求，请先设置
+`DEEPSEEK_API_KEY` 或 `OPENAI_API_KEY`，然后**只运行对应的一条**。真实请求可能产生费用。
 
 ```bash
-bb qi-agent --once "读取 README.md 并总结这个项目"
+bb qi-agent --provider deepseek --once "读取 README.md 并总结这个项目"
+bb qi-agent --provider openai --once "读取 README.md 并总结这个项目"
 ```
 
 默认提供 `read/write/edit/bash/grep/find/ls`；与 Pi 一致，`read` 的 `offset` 是从 1 开始的
@@ -201,22 +228,11 @@ Computer use 支持可选 [LCU provider](docs/lcu.md)，包含原生应用授权
 将截图传给支持图像的模型并在 WebUI 展示。默认关闭；启用示例、驱动要求及操作结果不确定时的
 恢复方法见 [Computer use 文档](docs/computer-use.md) 和 `examples/computer-use.edn`。
 
-切换到 DeepSeek：
+要在 Web 使用 DeepSeek，在「设置 → 模型」中配置 DeepSeek，然后在新会话选择 `deepseek-flash`。
+默认 profile 已注册该模型，通过官方 `https://api.deepseek.com/chat/completions` 接口调用。
+主 Agent 与子 Agent 都可选择 `deepseek` provider。
 
-```bash
-export DEEPSEEK_API_KEY="..."
-bb web
-# 在 Web 顶栏的模型选择器中选择 deepseek-v4-flash
-
-# 或单次从命令行使用独立 profile
-bb qi-agent --config examples/deepseek.edn --once "读取 README.md 并总结这个项目"
-```
-
-默认 profile 已注册 `deepseek-v4-flash`，通过官方 `https://api.deepseek.com/chat/completions`
-接口调用；主 Agent 与子 Agent 均可选择 `deepseek` provider。当前使用非思考模式，以保持工具
-调用后的多轮消息回放稳定。
-
-默认 `agent.edn` 使用 `qi.plugins.openai-responses`，从 `OPENAI_API_KEY` 动态取 key，
+选择 `openai` 时，`qi.plugins.openai-responses` 从 `OPENAI_API_KEY` 动态取 key，
 只向 `https://api.openai.com/v1/responses` 发送凭据。请求默认 `store=false`，支持 SSE、图片、
 并行 function call、完整 Responses output item 回放，以及对 408/409/429/5xx 的有界退避。
 
