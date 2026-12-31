@@ -182,9 +182,23 @@ then swaps it into place with rollback on activation failure. It refuses unmanag
 checkouts and unrelated launchers. If the binary is missing or has lost execute permission,
 `qi-agent upgrade` rebuilds it even at the same revision. Restart any running daemon to use the new version.
 
-**Upgrading from an older launcher**. If the upgrade succeeded but `qi-agent web` still reports
-`unknown qi-agent command: web`, run `qi-agent upgrade` once more. This lets the updated installer
-refresh the launcher without recompiling an unchanged binary. Check `qi-agent --help` for `web`.
+**Migrating from a launcher without `web`**
+
+If you already have the new source checkout, run `bb install` there once, then run `qi-agent web`
+from your project. This updates the managed installation and its launchers in one pass.
+
+If you ran `qi-agent upgrade` using the old launcher, the old process writes its own scripts back
+after updating the application. If `qi-agent web` reports `unknown qi-agent command: web`, run
+this once from your project after the upgrade has finished.
+
+```bash
+qi-agent upgrade --launcher-only && qi-agent web
+```
+
+`--launcher-only` refreshes `qi-agent` and `dao` locally. It skips fetching, rebuilding and profile
+changes. Web startup may still need to download npm dependencies. If `qi-agent upgrade --help`
+doesn't list `--launcher-only`, the installed updater predates this option. Run `qi-agent upgrade`
+once more, then `qi-agent web`.
 
 The first install migrates a legacy in-app `agent.edn` or creates a missing profile from the template.
 Reinstalls and upgrades preserve that profile and existing project data. **`--reset-config`
