@@ -250,8 +250,8 @@ function ContentFontControl({ expanded, onToggle, controls }: { expanded: boolea
 }
 
 export function SettingsDialog({ workspaces, runtime, theme, onThemeChange, onClose, view, onViewChange, collapseTiming, onCollapseTimingChange, foldedReplies = "all", onFoldedRepliesChange,
-  onAddWorkspace, onRemoveWorkspace, providerReload, policy, onPolicyChange, onOpenShortcuts, onManagePlugins, trust, onManageTrust, initialFocus, onComputerCommand, onRefreshRuntime }: {
-  workspaces: Workspace[]; runtime: RuntimeStatus | null;
+  onAddWorkspace, onRemoveWorkspace, providerReload, policy, onPolicyChange, onOpenShortcuts, onManagePlugins, trust, onManageTrust, initialFocus, initialTab = "general", onComputerCommand, onRefreshRuntime }: {
+  workspaces: Workspace[]; runtime: RuntimeStatus | null; initialTab?: SettingsTab;
   policy?: PolicyStatus | null; onPolicyChange?: (mode: PolicyStatus["mode"]) => void;
   theme: "dark" | "light" | "system"; onThemeChange: (theme: "dark" | "light" | "system") => void;
   view: TranscriptView; onViewChange: (view: TranscriptView) => void;
@@ -267,7 +267,7 @@ export function SettingsDialog({ workspaces, runtime, theme, onThemeChange, onCl
   onRefreshRuntime?: () => Promise<void>;
 }) {
   const preferences = useWebPreferences();
-  const [tab, setTab] = useState<SettingsTab>("general");
+  const [tab, setTab] = useState<SettingsTab>(initialTab);
   const [fontsOpen, setFontsOpen] = useState(false);
   const [pluginQuery, setPluginQuery] = useState(""), [toolQuery, setToolQuery] = useState("");
   const matches = (query: string, ...values: Array<string | undefined>) => values.join(" ").toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
