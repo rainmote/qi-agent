@@ -8,6 +8,9 @@
             [qi.kernel :as kernel]
             [qi.plugin :as plugin]
             [qi.presets :as presets]
+            [qi.cli-model-test]
+            [qi.install-first-use-test]
+            [qi.install-launcher-migration-test]
             [qi.presets-test]
             [qi.ptc-test]
             [qi.runtime-inspect-test]
@@ -4361,6 +4364,7 @@
 (defn -main []
   (let [{:keys [fail error]}
         (run-tests 'qi.test-runner 'qi.run-outcome-test 'qi.openai-integrity-test 'qi.tool-recovery-test 'qi.resend-test 'qi.context-integrity-test 'qi.context-branch-test 'qi.midturn-compaction-test 'qi.generation-test 'qi.provenance-test
+                   'qi.cli-model-test 'qi.install-first-use-test 'qi.install-launcher-migration-test
                    'qi.web-test 'qi.ptc-test 'qi.presets-test 'qi.responses-schema-test 'qi.credential-boundary-test
                           'qi.chatgpt-catalog-test 'qi.owner-uid-test
                    'qi.runtime-inspect-test 'qi.runtime-lab-test
