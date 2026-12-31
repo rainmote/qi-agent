@@ -355,13 +355,17 @@ fn apply_event(
             }
         }
         "step/start" => {
+            projection.current_batch_run_id = run_id.map(str::to_owned);
             projection.current_batch = string_at(data, &["batch-key", "batch_key", "batchKey"])
                 .or_else(|| {
                     u64_at(data, &["step"])
                         .map(|step| format!("{}:step:{}", run_id.unwrap_or("run"), step))
                 });
         }
-        "step/end" => projection.current_batch = None,
+        "step/end" => {
+            projection.current_batch = None;
+            projection.current_batch_run_id = None;
+        }
         "tool/call" => add_tool(&mut projection, data, fallback_id, run_id),
         "tool/result" => finish_tool(&mut projection, data, run_id),
         "tool.execution/confirming" => {
@@ -540,6 +544,25 @@ fn add_message(projection: &mut UiProjection, data: &Map<String, Value>, id: Str
     }
 }
 
+// A worker frame can carry a run ID without a batch key. Creation and
+// lookup must use the same step, even when that step reuses a call ID.
+fn tool_batch(
+    projection: &UiProjection,
+    data: &Map<String, Value>,
+    run_id: Option<&str>,
+) -> Option<String> {
+    let owner = projection.current_batch_run_id.as_deref();
+    string_at(data, &["batch-key", "batch_key", "batchKey"]).or_else(|| {
+        if run_id.is_some() && owner.is_some() && run_id != owner {
+            return run_id.map(str::to_owned);
+        }
+        projection
+            .current_batch
+            .clone()
+            .or_else(|| run_id.map(str::to_owned))
+    })
+}
+
 fn add_tool(
     projection: &mut UiProjection,
     data: &Map<String, Value>,
@@ -549,9 +572,7 @@ fn add_tool(
     let Some(call_id) = string_at(data, &["call-id", "call_id", "callId"]) else {
         return;
     };
-    let batch = string_at(data, &["batch-key", "batch_key", "batchKey"])
-        .or_else(|| projection.current_batch.clone())
-        .or_else(|| run_id.map(ToOwned::to_owned));
+    let batch = tool_batch(projection, data, run_id);
     let tool = ToolCall {
         call_id,
         name: string_at(data, &["name"]).unwrap_or_else(|| "unknown-tool".into()),
@@ -593,8 +614,7 @@ fn find_tool_mut<'a>(
     run_id: Option<&str>,
 ) -> Option<&'a mut ToolCall> {
     let call_id = string_at(data, &["call-id", "call_id", "callId"])?;
-    let batch = string_at(data, &["batch-key", "batch_key", "batchKey"])
-        .or_else(|| run_id.map(ToOwned::to_owned));
+    let batch = tool_batch(projection, data, run_id);
     for item in projection.history.iter_mut().rev() {
         if let HistoryItem::ToolGroup {
             tools, batch_key, ..
