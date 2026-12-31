@@ -33,6 +33,7 @@ interface PendingCall {
 export interface DaemonEnvironment {
   /** An external supervisor owns this daemon; never launch a replacement. */
   allowLaunch?: boolean;
+  configPath?: string;
   runtimeDirectory?: string;
   stateDirectory?: string;
   providerSettingsPath?: string;
@@ -420,7 +421,7 @@ export class AgentWorker extends EventEmitter {
     const child = spawn(executable, [
       "daemon", "serve",
       "--repository-root", this.repositoryRoot,
-      "--config", join(this.repositoryRoot, "agent.edn"),
+      "--config", this.daemonEnvironment.configPath ?? join(this.repositoryRoot, "agent.edn"),
     ], {
       cwd: this.workspaceRoot,
       detached: true,

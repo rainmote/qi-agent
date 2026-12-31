@@ -29,10 +29,13 @@ major=${version%%.*}
 minor=${version#*.}
 [ "$major" -gt 22 ] || { [ "$major" -eq 22 ] && [ "${minor%%.*}" -ge 12 ]; } || fail "$node_hint"
 
-workspace=$PWD
+set -- --workspace "$PWD" "$@"
 CDPATH='' cd -P "$(dirname "$0")/.."
 if [ "$installed" = false ]; then
   bb tui-build
+else
+  # The launcher exports only custom homes. Later explicit options still win.
+  set -- --config "${QI_AGENT_HOME:-$HOME/.qi-agent}/agent.edn" "$@"
 fi
 [ -x apps/tui-rs/target/release/qi-agent ] || fail 'Missing Rust executable. Run bb tui-build in the checkout or qi-agent upgrade for a managed install.'
 
@@ -44,4 +47,4 @@ fi
 [ -x node_modules/.bin/vite ] && [ -x node_modules/.bin/tsx ] ||
   fail "Web dependencies are incomplete in $PWD. Run npm ci --include=dev there to replace node_modules, then retry."
 npm run web:build
-exec node --import tsx apps/web-host/server.ts --workspace "$workspace" "$@"
+exec node --import tsx apps/web-host/server.ts "$@"

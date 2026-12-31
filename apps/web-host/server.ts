@@ -38,6 +38,7 @@ const mimeTypes: Record<string, string> = {
 };
 
 interface WebHostOptions {
+  configPath?: string;
   codexAuthFile?: string;
   /** Private socket directory owned and cleaned by the desktop supervisor. */
   externalDaemonRuntimeDirectory?: string;
@@ -352,11 +353,14 @@ export async function startWebHost(options: WebHostOptions = {}) {
       || join("/tmp", `qi-agent-web-${process.pid}-${randomBytes(6).toString("hex")}`),
     ...(options.externalDaemonRuntimeDirectory ? { allowLaunch: false } : {}),
     stateDirectory: join(options.stateDirectory, "daemon-state"),
-    providerSettingsPath: providers.statePath,
-    attachmentDirectory: files.attachmentDirectory,
   } : null;
-  const sessions = new SessionManager(workspaces, repositoryRoot,
-    ownedDaemonEnvironment || { providerSettingsPath: providers.statePath, attachmentDirectory: files.attachmentDirectory });
+  const configPath = options.configPath
+    ? resolve(options.workspace ?? ".", options.configPath)
+    : join(repositoryRoot, "agent.edn");
+  const sessions = new SessionManager(workspaces, repositoryRoot, {
+    configPath, providerSettingsPath: providers.statePath, attachmentDirectory: files.attachmentDirectory,
+    ...ownedDaemonEnvironment,
+  });
   const candidateConfig = options.candidateConfigFile ? JSON.parse(await readFile(options.candidateConfigFile, "utf8")) as CodingCandidateConfig : options.candidateConfig;
   const candidates = candidateConfig ? new CodingCandidates(candidateConfig, workspaces, cwd => sessions.candidateWriters(cwd)) : undefined;
   await candidates?.initialize();
@@ -382,7 +386,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
       access(join(staticRoot, "index.html")).then(() => { checks.staticAssets = true; }),
       Promise.all([
         access(join(repositoryRoot, "bb.edn")),
-        access(join(repositoryRoot, "agent.edn")),
+        access(configPath),
       ]).then(() => { checks.runtimeConfig = true; }),
       Promise.any(binaryCandidates.map((path) => access(path, constants.X_OK)))
         .then(() => { checks.daemonBinary = true; }),
@@ -796,7 +800,11 @@ function parseArguments(arguments_: string[]): WebHostOptions {
     if (argument === "--host") options.host = arguments_[++index];
     else if (argument === "--port") options.port = Number(arguments_[++index]);
     else if (argument === "--workspace") options.workspace = arguments_[++index];
-    else if (argument === "--verification-directory") options.verificationDirectory = arguments_[++index];
+    else if (argument === "--config") {
+      const path = arguments_[++index];
+      if (!path || path.startsWith("--")) throw new Error("--config requires a path");
+      options.configPath = path;
+    } else if (argument === "--verification-directory") options.verificationDirectory = arguments_[++index];
     else if (argument === "--verification-controller-sha") options.verificationControllerSha = arguments_[++index];
     else if (argument === "--github-review") options.githubReviewFile = arguments_[++index];
     else if (argument === "--candidate-config") options.candidateConfigFile = arguments_[++index];
