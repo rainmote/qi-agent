@@ -31,6 +31,7 @@
   (str "Update an installed qi-agent Git checkout.\n\n"
        "  bb update\n"
        "  bb update --check\n"
+       "  bb update --launcher-only   Refresh qi-agent and dao locally after a legacy upgrade\n"
        "  bb update --branch NAME\n\n"
        "The installed launcher exposes the same operation as `qi-agent upgrade`.\n"))
 
@@ -65,6 +66,11 @@
 
         "--reset-config"
         (recur (next remaining) (assoc options :reset-config true))
+
+        "--launcher-only"
+        (if update?
+          (recur (next remaining) (assoc options :launcher-only true))
+          (throw (ex-info "Use `qi-agent upgrade --launcher-only` after upgrading" {})))
 
         "--check"
         (if update?
@@ -485,15 +491,11 @@
      :launcher (str launcher)
      :legacy-launcher (str legacy-launcher)}))
 
-(defn update!
-  [{:keys [repository branch reset-config check build-fn validate-fn]
-    :as options}]
-  (let [{:keys [data-dir install-dir bin-dir]} (resolved-layout options)
+(defn- checked-update-layout [options]
+  (let [{:keys [data-dir install-dir bin-dir] :as layout} (resolved-layout options)
         install-path (fs/path install-dir)
         launcher (fs/path bin-dir "qi-agent")
-        legacy-launcher (fs/path bin-dir "dao")
-        build-fn (or build-fn build-stage!)
-        validate-fn (or validate-fn validate-stage!)]
+        legacy-launcher (fs/path bin-dir "dao")]
     (assert-safe-layout! install-dir install-dir data-dir)
     (require-commands!)
     (when-not (fs/directory? (fs/path install-path ".git"))
@@ -503,6 +505,8 @@
       (throw (ex-info "Install directory is not managed by qi-agent. Choose another --install-dir."
                       {:install-dir install-dir})))
     (doseq [path [launcher legacy-launcher]]
+      (when (and (:launcher-only options) (fs/sym-link? path))
+        (throw (ex-info (str "Refusing to replace a symbolic-link launcher: " path) {})))
       (assert-launcher-safe! path))
     (let [dirty (git-output install-path "status" "--porcelain"
                             "--untracked-files=all")]
@@ -510,6 +514,27 @@
         (throw (ex-info
                 "Installed Git checkout has local changes; update refused so they are not lost"
                 {:install-dir install-dir :changes (str/split-lines dirty)}))))
+    (assoc layout :install-path install-path :launcher launcher :legacy-launcher legacy-launcher)))
+
+(defn- refresh-launchers!
+  "The pre-Web launcher still routes upgrade to the installed bb.edn. Repair
+  its shell entry points without a second fetch, build or profile migration."
+  [{:keys [install-dir bin-dir data-dir launcher legacy-launcher]}]
+  (let [binary (fs/path install-dir "apps/tui-rs/target/release/qi-agent")]
+    (when-not (and (fs/regular-file? binary) (fs/executable? binary)
+                   (fs/regular-file? (fs/path install-dir "scripts/web.sh")))
+      (throw (ex-info "Incomplete installation. Run `qi-agent upgrade` to install the application first." {}))))
+  (fs/create-dirs bin-dir)
+  (doseq [path [launcher legacy-launcher]]
+    (install-launcher! path install-dir data-dir bin-dir))
+  (println "Refreshed local launchers. Start the Web UI with" (shell-quote launcher) "web")
+  {:updated false :launchers-refreshed true})
+
+(defn- update-checkout!
+  [{:keys [repository branch reset-config check build-fn validate-fn] :as options}
+   {:keys [data-dir install-dir bin-dir install-path launcher legacy-launcher]}]
+  (let [build-fn (or build-fn build-stage!)
+        validate-fn (or validate-fn validate-stage!)]
     (let [repository (or repository
                          (qenv/get "QI_AGENT_REPOSITORY")
                          (git-output install-path "remote" "get-url" "origin"))
@@ -563,6 +588,14 @@
                    :profile-action profile-action})
                 (finally
                   (when (fs/exists? stage) (fs/delete-tree stage)))))))))))
+
+(defn update! [{:keys [launcher-only check reset-config branch repository] :as options}]
+  (when (and launcher-only (or check reset-config branch repository))
+    (throw (ex-info "--launcher-only cannot be combined with --check, --reset-config, --branch or --repository" {})))
+  (let [layout (checked-update-layout options)]
+    (if launcher-only
+      (refresh-launchers! layout)
+      (update-checkout! options layout))))
 
 (defn- run-entrypoint [args update?]
   (try
