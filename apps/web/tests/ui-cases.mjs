@@ -73,6 +73,7 @@ export const composerSpecs = [
   { id: 'remember-provider-model', width: 1250, height: 760, trust: 'allow', assertions: [
     'provider distinguishes same-name models', 'rejected switch keeps selection and reload respects the existing session',
     'fresh draft uses remembered model before first submission', 'draft retry uses the latest choice',
+    'reopened draft keeps its choice through provider request completion before close',
     'removed model falls back without selecting it',
     'trust and model selection precede first send', 'submission completes while catalog is pending',
     'catalog failure is separate and never resubmits or restores the message',
