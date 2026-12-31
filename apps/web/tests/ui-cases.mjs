@@ -1,5 +1,21 @@
 // Reviewed UI case catalog. IDs and assertion names are part of acceptance.
 export const composerSpecs = [
+  ...['empty', 'deepseek', 'other', 'changed'].map(setup => ({ id: `composer-first-model-${setup}`,
+    width: setup === 'empty' ? 320 : 1280, height: 840, setup, assertions: [
+      'first screen is usable without creating a session', 'no horizontal overflow',
+      ...(setup === 'empty' ? ['setup and cancel keep text and attachment', 'save refreshes the draft without sending']
+        : ['configured model is visible without a setup dialog', 'settings are reachable from the model menu']),
+      ...(setup === 'changed' ? ['missing selection cannot send to a different provider']
+        : ['live provider identity selected before one submit', 'lost receipt is checked without replay']),
+    ] })),
+  { id: 'composer-provider-offline', width: 390, height: 844, assertions: [
+    'directory failure offers read-only retry', 'retry and settings reopen keep the draft without creating a session',
+    'configured alternatives can be selected before sending',
+  ] },
+  { id: 'composer-provider-repair', width: 390, height: 844, assertions: [
+    'latest provider failure links to models', 'saving credentials does not retry or discard a newer draft',
+    'explicit continuation uses the failed run once and keeps the draft',
+  ] },
   { id: 'composer-first-rejection', width: 1250, height: 810, assertions: [
     'first rejection recovers text and original attachment in its source only', 'reopening a pending turn releases only its own lock',
     'newer draft requires confirmation before replacement', 'no implicit upload or resubmission',
@@ -151,7 +167,8 @@ export const transcriptSpecs = [
     id: `transcript-${mode}-${width}`, width, height: 1000, mode, kind: 'density', assertions: [...density, ...common],
   }))),
   { id: 'transcript-default-live', width: 1440, height: 1000, kind: 'default',
-    assertions: ['default detailed', 'live process flat', 'all seven calls accessible once', ...common] },
+    assertions: ['default detailed', 'live process flat', 'all seven calls accessible once',
+      'durable answer replaces preview before the terminal', 'next step can stream the same text', ...common] },
   { id: 'transcript-failure-recovery-320', width: 320, height: 844, mode: 'standard', kind: 'failure',
     assertions: ['failure retained in turn', 'failure retained in group', 'failed command visible', 'failed raw output in details', 'all eight calls accessible once', 'success does not erase failure', ...common] },
   { id: 'transcript-focus-settlement', width: 390, height: 844, mode: 'detailed', kind: 'focus',

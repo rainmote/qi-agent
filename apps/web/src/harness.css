@@ -387,10 +387,15 @@ body { text-rendering: auto; font-synthesis: weight style small-caps; }
 .composer-placeholder { position: absolute; top: 4px; left: 14px; right: 8px; overflow: hidden; color: var(--dsw-alias-label-caption); font-size: var(--qi-content-font-size,15px); line-height: calc(var(--qi-content-font-size,15px) + 10px); text-overflow: ellipsis; white-space: nowrap; pointer-events: none; }
 .draft-workbench .composer-placeholder { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; white-space: normal; }
 .composer .model-trigger-icon { display: none; }
+.composer .draft-model-settings { color: var(--accent); white-space: nowrap; }
 @container (max-width:270px) {
  .composer .model-trigger-name,.composer .model-trigger-effort { display: none; }
  .composer .model-trigger-icon { display: block; width: 16px; height: 16px; }
  .composer .model-trigger { max-width: 46px; }
+ /* Before a worker supplies permission controls, keep the selected provider visible. */
+ .draft-workbench .composer-footer:not(:has(.permission-control)) .model-trigger { max-width: min(124px, 55cqw); }
+ .draft-workbench .composer-footer:not(:has(.permission-control)) .model-trigger-name { display: block; }
+ .draft-workbench .composer-footer:not(:has(.permission-control)) .model-trigger-icon { display: none; }
 }
 @media (max-width:1023px) { .main-panel { grid-column: 2; } }
 /* The source hero's 34px mark has a 25px painted box; its flex line is 32px. */

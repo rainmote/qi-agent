@@ -95,7 +95,10 @@ export async function checkRecovery({ page, controls, kind, check, dispatch, mod
       check('receipts survive two reloads', await card.locator('b').count() === 2
         && /saved · 结果已落盘/.test(await card.innerText()) && /pending · 结果未知，待核对/.test(await card.innerText()));
     }
-    check('only model failure continues', await page.locator('.run-outcome.failed button').count() === 1
+    const failure = page.locator('.run-outcome.failed');
+    check('only model failure continues', await failure.getByRole('button', { name: '继续生成', exact: true }).count() === 1
+      && await failure.getByRole('button', { name: '检查模型设置', exact: true }).count() === 1
+      && await failure.locator('button:not([aria-haspopup="dialog"])').count() === 1
       && await page.locator('.run-outcome.uncertain button').count() === 0);
     await card.locator('summary').first().click();
     await card.locator('pre').filter({ hasText: 'ORIGINAL_RECEIPT' }).waitFor();

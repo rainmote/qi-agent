@@ -247,8 +247,9 @@ export function matchingModels(models: ModelEntry[], query: string): ModelEntry[
   })), query.trim())].map(match => match.entry);
 }
 
-export function ModelControl({ models, selectedId, thinkingLevel, disabled, onSelectModel, onSelectThinking }: {
+export function ModelControl({ models, selectedId, thinkingLevel, disabled, onSelectModel, onSelectThinking, onManage }: {
   models: ModelEntry[];
+  onManage?: () => void;
   selectedId: string | null;
   thinkingLevel?: string | null;
   disabled?: boolean;
@@ -321,6 +322,8 @@ export function ModelControl({ models, selectedId, thinkingLevel, disabled, onSe
           onClick={() => drill("model")}><span>{t("模型")}</span><span>{name}</span><Icon name="chevron" /></button>
         {!!levels.length && <button type="button" role="menuitem" data-pane="effort" className="model-root-cell" aria-haspopup="menu"
           onClick={() => drill("effort")}><span>{t("推理等级")}</span><span>{effortLabel(level)}</span><Icon name="chevron" /></button>}
+        {onManage && <div className="menu-footer"><button type="button" role="menuitem" className="model-root-cell" aria-haspopup="dialog"
+          onClick={() => { popover.dismiss(); onManage(); }}><Icon name="settings" />{t("管理模型")}</button></div>}
       </> : pane === "model" ? <>
       {models.length > 4 && <div className="model-search"><Icon name="search" /><input type="search" value={query}
         aria-label={t("搜索模型")} aria-controls={`${menuId}-models`} aria-activedescendant={filtered.length ? `${menuId}-model-${filtered[Math.min(highlightedIndex,filtered.length - 1)].id}` : undefined}

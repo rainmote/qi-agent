@@ -273,7 +273,8 @@ export function ProviderSettingsPanel({ reload }: { reload: ProviderReloadState 
     <h2>{t("模型")}</h2>
     <p className="provider-settings-copy">{t("API 提供方使用 API Key；ChatGPT 订阅会自动读取本机 Codex 登录状态。")}</p>
     {loading && !providers.length && <div className="settings-empty">{t("正在读取提供方…")}</div>}
-    {error && <p className="form-error">{error}</p>}
+    {error && <p className="form-error" role="alert">{error} <button type="button" className="button ghost compact-button"
+      onClick={() => void load()}>{t("重新读取")}</button></p>}
     {reload.error && <p className="form-error">{reload.error}</p>}
     {reload.report && <ProviderReloadNotice report={reload.report} retrying={reload.retrying} canRetry={reload.canRetry}
       workspaces={reload.workspaces} onRetry={() => void reload.retry()} />}

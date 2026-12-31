@@ -417,7 +417,21 @@ try {
         await notify(page, ['interaction/resolved', { id: 'gate', revision: 2 }], partial(6, '错误前'),
           ['remote/run-result', { ok: false, error: { message: '模拟请求失败' } }]);
         await page.locator('.timeline .inline-error').filter({ hasText: '模拟请求失败' }).waitFor();
-        await dispatch(page, [{ id: 'clear-stream', seq: events.length + 1, type: 'session/clear', data: {} }]);
+        // A worker can persist the answer before the final idle state or run outcome arrives.
+        await notify(page, partial(7, '首条结果'));
+        await page.locator('.is-streaming').filter({ hasText: '首条结果' }).waitFor();
+        await dispatch(page, [
+          { id: 'start8', seq: events.length + 1, type: 'step/start', data: { step: 8 } },
+          { id: 'reply8', seq: events.length + 2, type: 'message', data: {
+            'run-id': 'ui-run', step: 8, message: { role: 'assistant', content: '首条结果' } } },
+        ]);
+        await page.locator('.message-assistant:not(.is-streaming)').filter({ hasText: '首条结果' }).waitFor();
+        await settle(page);
+        check('durable answer replaces preview before the terminal', await page.getByText('首条结果', { exact: true }).count() === 1);
+        await dispatch(page, [{ id: 'start9', seq: events.length + 3, type: 'step/start', data: { step: 9 } }]);
+        await notify(page, partial(8, '首条结果')); await settle(page);
+        check('next step can stream the same text', await page.locator('.is-streaming').filter({ hasText: '首条结果' }).count() === 1);
+        await dispatch(page, [{ id: 'clear-stream', seq: events.length + 4, type: 'session/clear', data: {} }]);
         await settle(page);
         assert.equal(await page.locator('[data-row-id="__live-stream__"]').count(), 0, 'clear cancels pending text');
         assert.equal(await input.inputValue(), '保留草稿');

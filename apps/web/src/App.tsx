@@ -30,6 +30,7 @@ import type { DurableEvent } from "./types";
 import { useSessionEvents, useSessionProjection } from "./use-session-events";
 import { useSessionRuntime } from "./use-session-runtime";
 import { useProviderReload } from "./use-provider-reload";
+import { useDraftModels } from "./use-draft-models";
 import { wasReloaded } from "./provider-reload";
 import { fromSnapshot, prependHistory, staleSnapshot } from "./projection";
 import { Timeline } from "./Timeline";
@@ -190,7 +191,8 @@ export function App() {
   const noticeTimer = useRef<number | null>(null);
   const { bootstrap, metadataFailed, loadMetadata, presets, pendingPreset, setPendingPreset,
     presetsFailed, loadPresets, refreshCatalog, confirmSession } = useWebStartup();
-  const canCreate = presets.some(preset => preset.id === pendingPreset);
+  const selectedPreset = presets.find(preset => preset.id === pendingPreset);
+  const canCreate = !!selectedPreset;
   const [workspaceId, setWorkspaceId] = useState<string | null>(null);
   const [activeSession, setActiveSession] = useState<SessionSummary | null>(null);
   const activeIdentity = useRef<SessionIdentity | null>(null);
@@ -211,6 +213,8 @@ export function App() {
     return () => view() && navigation();
   };
   const [busy, setBusy] = useState(false);
+  // Block a second click before React commits busy, without locking a new view.
+  const sendInFlight = useRef<(() => boolean) | null>(null);
   const continuationInFlight = useRef(false);
   const continuedRuns = useRef(new Set<string>());
   const { composer, setComposer, attachments, setAttachments, selectEditor, submitTurn, pendingOperation,
@@ -285,9 +289,21 @@ export function App() {
     };
   }, [workbench, workspaceId]);
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsTab, setSettingsTab] = useState<"general" | "models" | null>(null);
+  const settingsOpen = settingsTab !== null;
+  const setSettingsOpen = (open: boolean) => setSettingsTab(open ? "general" : null);
+  const openModelSettings = () => setSettingsTab("models");
+  const standardDraft = !activeSession && !!workspaceId && selectedPreset?.id === "standard" && selectedPreset.trust === "system";
+  const draftModels = useDraftModels(standardDraft, models, pendingModel);
+  const menu = draftModels.catalog || models;
+  const selectedModel = menu?.providers.find(entry => entry.id === pendingModel) || menu?.current || null;
+  const priorChoice = models?.providers.find(entry => entry.id === pendingModel);
+  const sameModel = selectedModel && (selectedModel.id === pendingModel || (priorChoice && availableChoice([selectedModel], priorChoice)));
+  const selectedThinking = sameModel && selectedModel?.["thinking-levels"]?.includes(pendingThinking || "")
+    ? pendingThinking : selectedModel?.["thinking-level"];
   const providerViewCurrent = captureOperation();
   const providerReload = useProviderReload(bootstrap, async (current, receipt) => {
+    if (!activeSession) draftModels.refresh();
     const source = activeSession || draftSession;
     // model.list can reconnect a detached worker. Only refresh the view that
     // received this update, never a failed target or a same-ID neighbour.
@@ -296,7 +312,8 @@ export function App() {
     const next = await api.rpc<{ current: ModelEntry | null; providers: ModelEntry[] }>(source.id, "model.list", {}, source.workspaceId);
     if (!current() || !providerViewCurrent() || !modelCurrent()) return;
     setModels(next);
-    const selected = next.providers.find(entry => entry.id === pendingModel) || next.current;
+    const selected = (activeSession ? next.providers.find(entry => entry.id === pendingModel)
+      : availableChoice(next.providers, selectedModel)) || next.current;
     setPendingModel(selected?.id || null);
     if (selected?.id !== pendingModel || !selected?.["thinking-levels"]?.includes(pendingThinking || "")) {
       setPendingThinking(selected?.["thinking-level"] || null);
@@ -503,7 +520,7 @@ export function App() {
     const sameWorkspace = targetWorkspace === workspaceId;
     const savedModel = readModelChoice();
     const savedCatalog = savedModel && { current: savedModel, providers: [savedModel] };
-    showDraftModels(sameWorkspace ? models : savedCatalog, savedModel);
+    showDraftModels(sameWorkspace && models ? models : savedCatalog, savedModel);
     setPendingPolicy(sameWorkspace ? policy?.mode || null : null);
     if (!sameWorkspace) { setRuntime(null); setPolicy(null); }
     setSessionMenu(null);
@@ -648,7 +665,7 @@ export function App() {
   };
 
   const send = async (mode: "auto" | "queue" | "steer" = "auto") => {
-    if ((!composer.trim() && !attachments.length) || busy || uploading || stopping || !workspaceId || pendingOperation
+    if ((!composer.trim() && !attachments.length) || busy || sendInFlight.current?.() || uploading || stopping || !workspaceId || pendingOperation
       || projection?.interactions.length || restoringRoute || (!activeSession && !canCreate)) return;
     let current = captureOperation();
     const message = composer.trim();
@@ -656,6 +673,12 @@ export function App() {
     const delivery = mode === "auto" ? busySubmission(preferences.busyEnter, running) : running ? mode : "auto";
     const selectedAttachments = attachments;
     if (message.startsWith("/") && selectedAttachments.length) { flashNotice(t("命令不能携带附件，请先发送附件或移除附件。")); return; }
+    if (!message.startsWith("/")) {
+      if (draftModels.needsSetup) { openModelSettings(); return; }
+      if (!selectedModel && draftModels.loading) { flashNotice(t("正在读取提供方…")); return; }
+      if (!selectedModel && draftModels.failed) { draftModels.refresh(); return; }
+    }
+    sendInFlight.current = current;
     setBusy(true);
     let session = activeSession || draftSession;
     let commandSubmitted = false;
@@ -668,14 +691,14 @@ export function App() {
         if (!await trust.check(activeSession, current) || !current()) return;
         session = activeSession;
       } else {
-        const model = models?.providers.find(entry => entry.id === pendingModel) || readModelChoice();
+        const model = selectedModel || readModelChoice();
         const prepared = await prepareDraft({ workspaceId, worker: draftSession, preset: pendingPreset,
-          model, thinking: pendingThinking, policy: pendingPolicy, current, checkTrust: trust.check,
+          model, thinking: selectedThinking ?? null, policy: pendingPolicy, current, checkTrust: trust.check,
           onWorker: (worker, snapshot) => {
             session = worker;
             setDraftSession(worker);
             if (snapshot) {
-              showDraftModels(snapshot.models, model, pendingThinking);
+              showDraftModels(snapshot.models, model, selectedThinking);
               setPolicy(snapshot.policy || null);
             }
           },
@@ -684,9 +707,17 @@ export function App() {
         session = prepared.session;
         acceptOpen(session, prepared.snapshot, undefined, "push", true);
         current = captureOperation();
+        sendInFlight.current = current;
         setBusy(true);
         // acceptOpen already registered the session. Listing is independent of dispatch.
         void refreshCatalog(workspaceId);
+        // The settings directory can change while the trust prompt is open. Show
+        // the worker's actual choice and keep the draft instead of sending elsewhere.
+        const confirmed = prepared.snapshot.models?.current;
+        if (!message.startsWith("/") && standardDraft && model?.["settings-provider-id"] && (!confirmed || !availableChoice([confirmed], model))) {
+          flashNotice(t("所选模型已不可用，请确认当前模型后再发送。"), 8_000);
+          return;
+        }
       }
       const latest = latestDraft.current;
       if (!current() || stopInFlight.current || latest.composer !== composer || latest.attachments !== selectedAttachments
@@ -724,7 +755,10 @@ export function App() {
       if (commandSubmitted && !uncertainOperation(error)) setComposer(composer);
       showError(error);
     } }
-    finally { if (current()) { setBusy(false); if (session) setPendingOperation(api.pendingOperation(session.id, session.workspaceId)); } }
+    finally {
+      if (sendInFlight.current === current) sendInFlight.current = null;
+      if (current()) { setBusy(false); if (session) setPendingOperation(api.pendingOperation(session.id, session.workspaceId)); }
+    }
   };
 
   const resendQueued = async (event: DurableEvent) => {
@@ -890,7 +924,7 @@ export function App() {
   };
 
   const selectModel = async (id: string) => {
-    const entry = models?.providers.find(model => model.id === id);
+    const entry = menu?.providers.find(model => model.id === id);
     if (!entry || busy || pendingOperation) return;
     const viewCurrent = captureOperation();
     const selectionCurrent = modelScope.current.advance();
@@ -918,7 +952,7 @@ export function App() {
     const selectionCurrent = modelScope.current.advance();
     const current = () => viewCurrent() && selectionCurrent();
     setPendingThinking(level);
-    if (!activeSession) return;
+    if (!activeSession) { setPendingModel(selectedModel?.id || null); return; }
     const applyLocal = (entry: ModelEntry) => ({ ...entry, "thinking-level": level });
     setModels((current) => current ? {
       current: current.current ? applyLocal(current.current) : null,
@@ -1021,8 +1055,6 @@ export function App() {
     }
   }, [phase, projection?.interactions.length, stopRequestPending]);
   const commandSuggestions = matchingCommands(runtime?.commands, composer);
-  const selectedModel = models?.providers.find((entry) => entry.id === pendingModel)
-    || models?.current || null;
 
   useEffect(() => setCommandIndex(0), [composer.split(/\s/, 1)[0], commandSuggestions.length]);
 
@@ -1162,6 +1194,9 @@ export function App() {
     {metadataFailed && <LoadFailure step="metadata" retry={loadMetadata} />}
     {openFailure && <LoadFailure step="open" {...openFailure} />}
     {presetsFailed && <LoadFailure step="presets" retry={loadPresets} />}
+    {draftModels.failed && !selectedModel && <div className="provider-reload-notice" role="status">
+      {t("无法读取提供方")} <button type="button" onClick={draftModels.refresh}>{t("重新读取")}</button>
+    </div>}
     {currentCatalog?.state === "error" && <div className="provider-reload-notice" role="status">{t("会话列表刷新失败")}
       <button type="button" onClick={() => void refreshCatalog(currentCatalog.workspaceId)}>{t("刷新列表")}</button></div>}
     {restoreFailure && <div className="provider-reload-notice" role="status">
@@ -1237,10 +1272,14 @@ export function App() {
           {policy && <PermissionControl policy={policy} onChange={requestPolicy} trust={trust.status?.configured ? { allowed: trust.status.decision === "allow", disabled: busy, onManage: () => void manageTrust() } : undefined} />}
         </div>
         <div className="composer-right">
-          {!!models?.providers.length && <ModelControl models={models.providers}
-            selectedId={pendingModel || models.current?.id || null} thinkingLevel={pendingThinking} disabled={busy || !!pendingOperation}
-            onSelectModel={(provider) => void selectModel(provider)}
-            onSelectThinking={(level) => void selectThinking(level)} />}
+          {menu?.providers.length ? <ModelControl models={menu.providers}
+            selectedId={selectedModel?.id || null} thinkingLevel={selectedThinking} disabled={busy || !!pendingOperation}
+            onManage={openModelSettings} onSelectModel={(provider) => void selectModel(provider)}
+            onSelectThinking={(level) => void selectThinking(level)} />
+            : !activeSession && <button type="button" className="composer-control-trigger draft-model-settings"
+              disabled={busy || !!pendingOperation} aria-haspopup="dialog" onClick={openModelSettings}>
+              <Icon name="model" /><span>{draftModels.needsSetup ? t("配置模型") : t("管理模型")}</span>
+            </button>}
           {phase !== "idle" && activeSession && (composer.trim() || attachments.length > 0) && !projection?.interactions.length && <button type="button" className="busy-submit-button"
             disabled={busy || uploading || stopping || !!pendingOperation} aria-label={preferences.busyEnter === "steer" ? t("插话发送") : t("排队发送")}
             onClick={() => void send()}><Icon name="send" /></button>}
@@ -1413,7 +1452,7 @@ export function App() {
             onReview={() => void refreshSnapshot(activeSession).catch(showError)}
             onRestore={restoreQueued} restoreDisabled={restoreBlocked}
             onContinue={continuedRuns.current.has(`${activeSession.workspaceId}:${activeSession.id}:${continuableRun(projection)}`) ? undefined : id => void continueGeneration(id)}
-            continueDisabled={busy || uploading || stopping || !!pendingOperation} />}
+            onModelSettings={openModelSettings} continueDisabled={busy || uploading || stopping || !!pendingOperation} />}
           {conversationView === "trajectory" && <Trajectory onHistory={projection?.history?.more ? loadHistory : undefined} key={sessionKey} events={projection?.events || []} />}
         </div>
         <div className="composer-wrap">{composerNode}<ComposerStats partial={projection?.history?.more} summary={projection?.summary || { turns: 0, steps: 0, calls: 0, durationMs: 0 }}
@@ -1515,13 +1554,17 @@ export function App() {
         } catch (error) { if (current()) showError(error); throw error; }
         finally { if (current()) { setBusy(false); setPendingOperation(api.pendingOperation(source.id, source.workspaceId)); } }
       } : undefined}
-      initialFocus={settingsInitialFocus}
+      initialTab={settingsTab}
+      initialFocus={settingsTab === "models" ? 'nav [aria-current="page"]' : settingsInitialFocus}
       trust={trust.status} onManageTrust={(activeSession || draftSession) && !busy ? () => void manageTrust(true) : undefined}
       onOpenShortcuts={() => openShortcuts(true)} onManagePlugins={activeSession ? () => { setSettingsOpen(false); setWorkbench("plugins"); } : undefined}
       view={stepsView} onViewChange={value => { setStepsView(value); localStorage.setItem("qi-agent.transcript-view", value); }}
       foldedReplies={repliesAfterCollapse} onFoldedRepliesChange={value => { setRepliesAfterCollapse(value); localStorage.setItem("qi-agent.folded-replies", value); }}
       collapseTiming={stepsCollapseTiming} onCollapseTimingChange={value => { setStepsCollapseTiming(value); localStorage.setItem("qi-agent.collapse-timing", value); }}
-      theme={theme} onThemeChange={setTheme} onClose={() => setSettingsOpen(false)}
+      theme={theme} onThemeChange={setTheme} onClose={() => {
+        setSettingsOpen(false);
+        if (settingsTab === "models" && !activeSession) requestAnimationFrame(() => composerInput.current?.focus());
+      }}
       policy={policy} onPolicyChange={mode => {
         if (needsFullAccessConfirmation(mode)) { setReturnToSettings(true); setSettingsOpen(false); }
         requestPolicy(mode);

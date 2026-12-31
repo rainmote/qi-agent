@@ -236,7 +236,7 @@ export const api = {
   refreshChatGptModels: () => request<ProviderSettings & { reload: ProviderReloadResult }>("/api/providers/chatgpt/refresh", {
     method: "POST", body: JSON.stringify({}),
   }),
-  listProviders: () => request<{ providers: ProviderSettings[]; presets: ProviderPreset[] }>("/api/providers"),
+  listProviders: (signal?: AbortSignal) => request<{ providers: ProviderSettings[]; presets: ProviderPreset[] }>("/api/providers", { signal }),
   saveProvider: (provider: ProviderInput) =>
     request<ProviderSettings & { reload: ProviderReloadResult }>("/api/providers", {
       method: "POST",
