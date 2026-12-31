@@ -141,6 +141,9 @@ qi-agent upgrade
 checkout 或其他程序的启动器。若二进制缺失或失去执行权限，即使版本相同也可用 `qi-agent upgrade` 重建。
 已在运行的 daemon 需要重启才能使用新版本。
 
+**从旧版升级时**，如果升级成功后 `qi-agent web` 仍报 `unknown qi-agent command: web`，再执行一次
+`qi-agent upgrade`，让新版安装器刷新启动器。同一版本的可用二进制无需重新编译。用 `qi-agent --help` 确认已列出 `web`。
+
 首次安装会迁移旧版应用目录内的 `agent.edn`，缺少配置时从模板创建。重装和升级保留已有用户配置及项目数据。
 **`--reset-config` 会用仓库默认值覆盖用户配置**。`qi-agent update` 用于修复 daemon。
 

@@ -182,6 +182,10 @@ then swaps it into place with rollback on activation failure. It refuses unmanag
 checkouts and unrelated launchers. If the binary is missing or has lost execute permission,
 `qi-agent upgrade` rebuilds it even at the same revision. Restart any running daemon to use the new version.
 
+**Upgrading from an older launcher**. If the upgrade succeeded but `qi-agent web` still reports
+`unknown qi-agent command: web`, run `qi-agent upgrade` once more. This lets the updated installer
+refresh the launcher without recompiling an unchanged binary. Check `qi-agent --help` for `web`.
+
 The first install migrates a legacy in-app `agent.edn` or creates a missing profile from the template.
 Reinstalls and upgrades preserve that profile and existing project data. **`--reset-config`
 replaces the user profile** with the repository default. `qi-agent update` repairs the daemon.

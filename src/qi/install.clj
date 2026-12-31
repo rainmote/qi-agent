@@ -141,7 +141,9 @@
            "export QI_AGENT_HOME\n")
          "case ${1:-} in\n"
          "  help|-h|--help)\n"
-         "    echo '  qi-agent web                  start the local Web UI in this workspace'\n"
+         "    if [ -f \"$INSTALL_DIR/scripts/web.sh\" ]; then\n"
+         "      echo '  qi-agent web                  start the local Web UI in this workspace'\n"
+         "    fi\n"
          "    echo '  qi-agent upgrade [--check]    update the managed install or check for updates'\n"
          "    echo ;;\n"
          "  status|doctor|shutdown|daemon|stop|backup|service|agents) ;;\n"
@@ -161,6 +163,10 @@
          "  exit 126\n"
          "fi\n"
          "if [ \"${1:-}\" = web ]; then\n"
+         "  if [ ! -f \"$INSTALL_DIR/scripts/web.sh\" ]; then\n"
+         "    echo 'This installed revision lacks the Web launcher. Run bb web from a source checkout.' >&2\n"
+         "    exit 1\n"
+         "  fi\n"
          "  shift\n"
          "  exec /bin/sh \"$INSTALL_DIR/scripts/web.sh\" --installed \"$@\"\n"
          "fi\n"
@@ -468,8 +474,9 @@
               (when (fs/exists? stage) (fs/delete-tree stage)))))))
     (println "Open the terminal UI from your project directory:")
     (println "  " (shell-quote launcher))
-    (println "Or start the Web UI with Node.js 22.12+ and npm:")
-    (println "  " (shell-quote launcher) "web")
+    (when (fs/regular-file? (fs/path install-dir "scripts/web.sh"))
+      (println "Or start the Web UI with Node.js 22.12+ and npm:")
+      (println "  " (shell-quote launcher) "web"))
     (when-not (path-entry? (System/getenv "PATH") bin-dir)
       (println "To use the short command in this shell:")
       (println (str "    export PATH=" (shell-quote bin-dir) ":\"$PATH\"")))

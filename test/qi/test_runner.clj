@@ -369,6 +369,12 @@
         (is (pos? (:exit result)))
         (is (str/includes? (:err result) "npm ci"))
         (is (not (fs/exists? (fs/path app "node_modules/.bin/tsx")))))
+      (testing "an older tracked branch can lack the managed Web launcher"
+        (fs/delete (fs/path app "scripts/web.sh"))
+        (is (not (str/includes? (:out (run path "--help")) "qi-agent web")))
+        (let [result (run path "web")]
+          (is (pos? (:exit result)))
+          (is (str/includes? (:err result) "bb web"))))
       (finally (fs/delete-tree root)))))
 
 (deftest git-install-and-update-preserve-all-user-and-project-data
