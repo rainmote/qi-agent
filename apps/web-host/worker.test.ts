@@ -44,6 +44,25 @@ async function mockDaemon(handle?: (command: MockCommand, socket: Socket) => boo
   };
 }
 
+test("legacy hello without a config is usable only when no profile was requested", async () => {
+  const calls: string[] = [];
+  const daemon = await mockDaemon(command => { calls.push(command.method); return false; });
+  const { workspaceRoot, sessionPath, repositoryRoot, daemonEnvironment } = daemon.worker;
+  const checked = new AgentWorker(workspaceRoot, sessionPath, repositoryRoot, {
+    ...daemonEnvironment, allowLaunch: false, configPath: join(import.meta.dirname, "../../agent.edn"),
+  });
+  try {
+    assert.equal((await daemon.worker.start()).session_id, "test-session");
+    calls.length = 0;
+    await assert.rejects(checked.start(), /--config/);
+    assert.deepEqual(calls, ["daemon.hello"]);
+    assert.equal(checked.metrics.pendingRequests, 0);
+  } finally {
+    await checked.close();
+    await daemon.close();
+  }
+});
+
 test("worker replay detects initial, malformed, stale, future, and foreign cursors", async () => {
   const daemon = await mockDaemon();
   try {
