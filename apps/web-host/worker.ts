@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { addAbortListener, EventEmitter } from "node:events";
 import { existsSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { createConnection, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -300,6 +301,8 @@ export class AgentWorker extends EventEmitter {
   }
 
   private async initializeConnection(): Promise<void> {
+    const { configPath } = this.daemonEnvironment;
+    const requested = configPath === undefined ? undefined : await realpath(configPath);
     const socket = await this.connectOrLaunch();
     this.#socket = socket;
     this.resetEventStream();
@@ -316,7 +319,14 @@ export class AgentWorker extends EventEmitter {
       if (!this.#closed) this.emit("exit", { code: null, signal: null });
     });
 
-    await this.request("daemon.hello", {}, 10_000, null);
+    const hello = await this.request("daemon.hello", {}, 10_000, null) as { default_config_path?: string } | null;
+    // Like the terminal, require a matching canonical path only for a requested profile.
+    if (requested !== undefined && hello?.default_config_path !== requested) {
+      socket.destroy();
+      throw new Error(hello?.default_config_path
+        ? "The running qi-agent daemon uses a different --config. Use the same profile or restart it when safe."
+        : "The running qi-agent daemon did not report its default --config. Cannot verify the requested profile.");
+    }
   }
 
   private request(method: string, params: Record<string, unknown>, timeoutMs: number,

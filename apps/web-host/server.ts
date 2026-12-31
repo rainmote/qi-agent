@@ -354,9 +354,8 @@ export async function startWebHost(options: WebHostOptions = {}) {
     ...(options.externalDaemonRuntimeDirectory ? { allowLaunch: false } : {}),
     stateDirectory: join(options.stateDirectory, "daemon-state"),
   } : null;
-  const configPath = options.configPath
-    ? resolve(options.workspace ?? ".", options.configPath)
-    : join(repositoryRoot, "agent.edn");
+  // Keep the checkout fallback for cold starts. Only a requested profile constrains reuse.
+  const configPath = options.configPath ? resolve(options.workspace ?? ".", options.configPath) : undefined;
   const sessions = new SessionManager(workspaces, repositoryRoot, {
     configPath, providerSettingsPath: providers.statePath, attachmentDirectory: files.attachmentDirectory,
     ...ownedDaemonEnvironment,
@@ -386,7 +385,7 @@ export async function startWebHost(options: WebHostOptions = {}) {
       access(join(staticRoot, "index.html")).then(() => { checks.staticAssets = true; }),
       Promise.all([
         access(join(repositoryRoot, "bb.edn")),
-        access(configPath),
+        access(configPath ?? join(repositoryRoot, "agent.edn")),
       ]).then(() => { checks.runtimeConfig = true; }),
       Promise.any(binaryCandidates.map((path) => access(path, constants.X_OK)))
         .then(() => { checks.daemonBinary = true; }),
