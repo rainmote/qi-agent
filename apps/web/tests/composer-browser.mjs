@@ -1170,11 +1170,36 @@ async function checkRememberedModel(page, controls, { base, sessions, snapshot, 
   controls.modelCatalog.current = south;
   // A fresh browser context inherits local storage but has no session storage or running app.
   const reopened = await fixture(0, { storageState: await page.context().storageState() });
+  const releaseProviders = deferred();
   try {
     reopened.controls.modelCatalog = controls.modelCatalog;
-    await reopened.page.goto(page.url());
-    await reopened.page.locator('.new-session-center .model-trigger').filter({ hasText: 'North / Shared' }).waitFor({ timeout: 7000 });
-  } finally { await reopened.page.close(); }
+    // The remembered label can render before the draft directory arrives. Closing
+    // WebKit with a paused request can send it to the static server.
+    const url = base + '/api/providers';
+    await reopened.page.route(url, async route => {
+      await releaseProviders.promise;
+      await route.fallback();
+    });
+    const remembered = reopened.page.locator('.new-session-center .model-trigger').filter({ hasText: 'North / Shared' });
+    const [request] = await Promise.all([
+      reopened.page.waitForRequest(url, { timeout: 7000 }),
+      reopened.page.goto(page.url()).then(() => remembered.waitFor({ timeout: 7000 })),
+    ]);
+    assert.equal(request.method(), 'GET');
+    const finished = reopened.page.waitForEvent('requestfinished', { predicate: r => r === request, timeout: 7000 });
+    releaseProviders.resolve();
+    await finished;
+    const response = await request.response();
+    assert.equal(response.status(), 200);
+    const directory = await response.json();
+    assert.equal(directory.ok, true);
+    assert.deepEqual(directory.result.providers.map(p => p.id), ['mock-provider']);
+    await settle(reopened.page);
+    assert.ok(await remembered.isVisible());
+  } finally {
+    releaseProviders.resolve();
+    await reopened.page.close();
+  }
   await page.reload();
   await trigger.filter({ hasText: 'North / Shared' }).waitFor();
   await page.locator('.composer textarea').fill('first message');
