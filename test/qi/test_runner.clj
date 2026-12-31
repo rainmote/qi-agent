@@ -2,6 +2,7 @@
   (:require [qi.cancellation :as cancellation]
             [qi.command :as command]
             [qi.cli :as cli]
+            [qi.cli-model-test]
             [qi.install :as install]
             [qi.api :as api]
             [qi.env :as env]
@@ -4361,7 +4362,7 @@
 (defn -main []
   (let [{:keys [fail error]}
         (run-tests 'qi.test-runner 'qi.run-outcome-test 'qi.openai-integrity-test 'qi.tool-recovery-test 'qi.resend-test 'qi.context-integrity-test 'qi.context-branch-test 'qi.midturn-compaction-test 'qi.generation-test 'qi.provenance-test
-                   'qi.web-test 'qi.ptc-test 'qi.presets-test 'qi.responses-schema-test 'qi.credential-boundary-test
+                   'qi.cli-model-test 'qi.web-test 'qi.ptc-test 'qi.presets-test 'qi.responses-schema-test 'qi.credential-boundary-test
                           'qi.chatgpt-catalog-test 'qi.owner-uid-test
                    'qi.runtime-inspect-test 'qi.runtime-lab-test
                    'qi.session-catalog-test 'qi.session-title-test 'qi.runtime-recovery-test

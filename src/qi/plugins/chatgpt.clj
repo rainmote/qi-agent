@@ -2,6 +2,7 @@
   "Experimental ChatGPT-subscription adapter using the Codex auth cache."
   (:require [qi.cancellation :as cancellation]
             [qi.kernel :as kernel]
+            [qi.provider-error :as provider-error]
             [qi.secure-files :as secure]
             [qi.streaming :as streaming]
             [qi.tool-images :as images]
@@ -41,6 +42,11 @@
           (str (io/file (System/getenv "CODEX_HOME") "auth.json")))
         (str (io/file (System/getProperty "user.home")
                       ".codex" "auth.json"))))))
+
+(defn auth-cache-absent? [config]
+  ;; An unreadable cache or a dangling link is not evidence of a fresh install.
+  (Files/notExists (.toPath (auth-file config))
+                   (into-array LinkOption [LinkOption/NOFOLLOW_LINKS])))
 
 (defn- insecure-permissions [file]
   (try
@@ -181,7 +187,7 @@
   (let [event-type (:type event)
         normalized
         (if (contains? #{"response.failed" "error"} event-type)
-          {:type :response/error :error event}
+          {:type :response/error :error {:code :provider-stream-error}}
           (case event-type
           "response.created"
           {:type :response/start
@@ -221,17 +227,10 @@
                               %)
                            (reverse events))]
     (cond
+      failed-event (provider-error/response-failure! :chatgpt-subscription failed-event)
       completed (if (seq (:output completed))
                   completed
                   (assoc completed :output done-items))
-      failed-event
-      (throw (ex-info
-              (or (get-in failed-event [:response :error :message])
-                  (get-in failed-event [:error :message])
-                  (:message failed-event)
-                  "ChatGPT response stream failed")
-              {:provider :chatgpt-subscription
-               :event-type (:type failed-event)}))
       :else
       (throw (ex-info "ChatGPT stream ended without response.completed"
                       {:provider :chatgpt-subscription
@@ -285,12 +284,6 @@
     (= "max_output_tokens" (get-in response [:incomplete_details :reason]))
     "length"
     :else (or (:status response) "incomplete")))
-
-(defn- error-body [body]
-  (let [text (if (string? body)
-               body
-               (try (slurp body) (catch Throwable _ (pr-str body))))]
-    (subs text 0 (min 1200 (count text)))))
 
 (defn- retry-wait! [cancel-token milliseconds]
   (loop [remaining milliseconds]
@@ -442,21 +435,14 @@
                    :throw false
                    :timeout (or (:timeout-ms config) 180000)}
                   (:cancel-token request))]
-    (when (= 401 (:status response))
-      (throw (ex-info
-              "ChatGPT login expired; run `codex login` and retry"
-              {:provider :chatgpt-subscription :status 401})))
-    (when-not (<= 200 (:status response) 299)
-      (throw (ex-info (str "ChatGPT request failed with HTTP "
-                           (:status response))
-                      {:provider :chatgpt-subscription
-                       :status (:status response)
-                       :body (error-body (:body response))})))
+    (provider-error/check-http! response :chatgpt-subscription)
     (let [parsed (terminal-response ctx (:body response)
                                     (:cancel-token request))
           output (vec (:output parsed))
           calls (tool-calls output)
           content (output-text output)]
+      (when (:error parsed)
+        (provider-error/response-failure! :chatgpt-subscription parsed))
       (when-not (seq output)
         (throw (ex-info "ChatGPT response has no output items"
                         {:provider :chatgpt-subscription

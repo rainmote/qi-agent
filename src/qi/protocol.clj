@@ -72,10 +72,10 @@
       (dispose-session)
       (kernel/dispose-plugin! ctx :protocol/json {:generation (:plugin/generation plugin-ctx)}))))
 
-(defn json-once! [ctx prompt]
+(defn json-run! [ctx run]
   (let [dispose (subscribe-json! ctx)]
     (try
-      (let [result ((kernel/require-service ctx :agent/run) prompt)]
+      (let [result (run)]
         (write-json! {:type "result" :ok true :result result})
         result)
       (catch Throwable error
@@ -84,6 +84,9 @@
                               :data (ex-data error)}})
         (throw error))
       (finally (dispose)))))
+
+(defn json-once! [ctx prompt]
+  (json-run! ctx #((kernel/require-service ctx :agent/run) prompt)))
 
 (defn- rpc-response! [id result]
   (write-json! {:type "response" :id id :ok true :result result}))
