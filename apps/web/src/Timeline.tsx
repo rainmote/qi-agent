@@ -678,15 +678,16 @@ const TimelineList = memo(function TimelineList({
                 onClick={() => onBranch(row.event)}><Icon name="branch" />{t("从这里分支")}</button>
             </details>}
           {row.event.data.status === "uncertain" && <InterruptionCard projection={projection} terminal={row.event} />}
-          {continueRunId && continueRunId === runOutcome(row.event.data)?.["run-id"] && <div className="run-recovery">
-            {row.event.data.reason === "provider-error" && onModelSettings && <>
-              <p>{t("检查模型配置和网络连接后，可继续生成，无需重发消息。")}</p>
-              <button type="button" className="button ghost" aria-haspopup="dialog" onClick={onModelSettings}>{t("检查模型设置")}</button>
-            </>}
+          {continueRunId && continueRunId === runOutcome(row.event.data)?.["run-id"] &&
             <button type="button" className="button ghost" aria-label={t("继续生成")} disabled={continueDisabled} title={t("继续原请求，保留当前草稿。")}
-              onClick={() => onContinue?.(continueRunId)}>{t("继续生成")}</button>
-          </div>}
+              onClick={() => onContinue?.(continueRunId)}>{t("继续生成")}</button>}
         </div>}
+        {row.kind === "outcome" && row.event.data.reason === "provider-error" && onModelSettings &&
+          continueRunId && continueRunId === runOutcome(row.event.data)?.["run-id"] &&
+          <div className="run-recovery">
+            <p>{t("检查模型配置和网络连接后，可继续生成，无需重发消息。")}</p>
+            <button type="button" className="button ghost" aria-haspopup="dialog" onClick={onModelSettings}>{t("检查模型设置")}</button>
+          </div>}
         {row.kind === "run-error" && <div className="inline-error">{projection.lastRunError}</div>}
         {row.kind === "stream" && <LiveAnswer frame={frame} />}
   </>;
