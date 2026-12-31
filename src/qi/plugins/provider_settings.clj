@@ -143,8 +143,9 @@
                      (swap! effects conj
                           ((:upsert! auth) provider-id
                            (fn [] {:api-key (or key (when key-env (System/getenv key-env)))})
-                           {:provider (keyword (:protocol provider))
-                            :source (if key :settings :environment)})))))
+                           (cond-> {:provider (keyword (:protocol provider))
+                                    :source (if (and key-env (not key)) :environment :settings)}
+                             key-env (assoc :api-key-env key-env)))))))
                (doseq [entry entries]
                  (swap! effects conj ((:upsert! registry) entry)))
                (doseq [provider managed

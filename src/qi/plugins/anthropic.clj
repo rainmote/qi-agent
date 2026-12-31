@@ -2,6 +2,7 @@
   "Anthropic Messages adapter used by configurable Web providers."
   (:require [qi.cancellation :as cancellation]
             [qi.kernel :as kernel]
+            [qi.provider-error :as provider-error]
             [qi.tool-images :as images]
             [babashka.http-client :as http]
             [cheshire.core :as json]
@@ -75,11 +76,6 @@
    :description (:description function)
    :input_schema (:parameters function)})
 
-(defn- error-body [body]
-  (let [text (if (string? body) body
-                 (try (slurp body) (catch Throwable _ (pr-str body))))]
-    (subs text 0 (min 1200 (count text)))))
-
 (defn generate [ctx config request]
   (images/require-tool-images! config #{:text :image} :anthropic request)
   (let [auth-id (or (:auth-id config) (:settings-provider-id config)
@@ -110,13 +106,10 @@
                      :as :string
                      :throw false
                      :timeout (or (:timeout-ms config) 180000)})]
-      (when-not (<= 200 (:status response) 299)
-        (throw (ex-info (str "Anthropic request failed with HTTP " (:status response))
-                        {:provider :anthropic
-                         :status (:status response)
-                         :body (error-body (:body response))})))
+      (provider-error/check-http! response :anthropic)
       (cancellation/throw-if-cancelled! (:cancel-token request))
       (let [parsed (json/parse-string (:body response) true)
+            _ (when (:error parsed) (provider-error/response-failure! :anthropic parsed))
             blocks (:content parsed)
             text (->> blocks (filter #(= "text" (:type %))) (map :text)
                       (remove str/blank?) (str/join "\n"))

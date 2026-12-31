@@ -2,6 +2,7 @@
   "Official OpenAI Responses API adapter with streaming function calls."
   (:require [qi.cancellation :as cancellation]
             [qi.kernel :as kernel]
+            [qi.provider-error :as provider-error]
             [qi.streaming :as streaming]
             [qi.tool-images :as images]
             [babashka.http-client :as http]
@@ -121,7 +122,7 @@
   (let [event-type (:type event)
         normalized
         (if (contains? #{"response.failed" "error"} event-type)
-          {:type :response/error :error event}
+          {:type :response/error :error {:code :provider-stream-error}}
           (case event-type
             "response.created"
             {:type :response/start
@@ -161,16 +162,10 @@
                         %)
                      (reverse events))]
     (cond
+      failed (provider-error/response-failure! :openai failed)
       completed (if (seq (:output completed))
                   completed
                   (assoc completed :output done-items))
-      failed
-      (throw (ex-info
-              (or (get-in failed [:response :error :message])
-                  (get-in failed [:error :message])
-                  (:message failed)
-                  "OpenAI response stream failed")
-              {:provider :openai :event-type (:type failed)}))
       :else
       (throw (ex-info "OpenAI stream ended without response.completed"
                       {:provider :openai
@@ -225,12 +220,6 @@
     "length"
     :else (or (:status response) "incomplete")))
 
-(defn- error-body [body]
-  (let [text (if (string? body)
-               body
-               (try (slurp body) (catch Throwable _ (pr-str body))))]
-    (subs text 0 (min 1200 (count text)))))
-
 (defn- retry-wait! [cancel-token delay attempt]
   (let [milliseconds (min max-retry-delay-ms
                           (* delay (bit-shift-left 1 attempt)))]
@@ -241,10 +230,6 @@
           (Thread/sleep slice)
           (recur (- remaining slice)))))))
 
-(defn- close-body! [body]
-  (when (instance? java.io.Closeable body)
-    (try (.close ^java.io.Closeable body) (catch Throwable _))))
-
 (defn- post-with-retry [config url options cancel-token]
   (let [max-retries (or (:max-retries config) default-max-retries)
         retry-delay (or (:retry-delay-ms config) default-retry-delay-ms)]
@@ -254,7 +239,7 @@
         (if (and (contains? transient-statuses (:status response))
                  (< attempt max-retries))
           (do
-            (close-body! (:body response))
+            (provider-error/close-body! (:body response))
             (retry-wait! cancel-token retry-delay attempt)
             (recur (inc attempt)))
           response)))))
@@ -308,23 +293,14 @@
                      :throw false
                      :timeout (or (:timeout-ms config) default-timeout-ms)}
                     (:cancel-token request))]
-      (when-not (<= 200 (:status response) 299)
-        (throw (ex-info (str "OpenAI request failed with HTTP "
-                             (:status response))
-                        {:provider :openai
-                         :status (:status response)
-                         :body (error-body (:body response))
-                         :retryable false})))
+      (provider-error/check-http! response :openai)
       (let [parsed (terminal-response ctx (:body response)
                                       (:cancel-token request))
             output (vec (:output parsed))
             calls (tool-calls output)
             content (output-text output)]
-        (when-let [error (:error parsed)]
-          (throw (ex-info (or (:message error) "OpenAI response failed")
-                          {:provider :openai
-                           :response-id (:id parsed)
-                           :error error})))
+        (when (:error parsed)
+          (provider-error/response-failure! :openai parsed))
         (when-not (seq output)
           (throw (ex-info "OpenAI response has no output items"
                           {:provider :openai
