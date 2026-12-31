@@ -33,6 +33,33 @@ remains deliberately uncommitted, while plugins turn it into something useful.
 
 The default profiles include MCP, web tools, background jobs, reviewed plans and workflows, team tasks/mailboxes, automation and bounded plugin packages. The Web workspace adds files and attachments; editors can connect through ACP v1. See the [capability and verification record](docs/harness-parity-implementation.md) for configuration and limits, and [ACP setup](docs/acp.md) for the editor command.
 
+## Quick start
+
+On macOS or Linux, install [Git 2.30+](https://git-scm.com/), [Babashka 1.13+](https://babashka.org/)
+(`bb`), [Rust 1.89+](https://rustup.rs/) (`cargo` and `rustc`), and [Node.js 22.12+](https://nodejs.org/) with npm.
+You can start the Web UI without an API key. From an existing checkout, run just the last line.
+
+```bash
+git clone https://github.com/rainmote/qi-agent.git
+cd qi-agent
+bb web
+```
+
+The first launch builds the Rust daemon and runs `npm ci` if `node_modules` is absent.
+Allow time for dependency downloads and compilation. Open the **private URL** printed after
+`qì agent Web is ready` (normally `127.0.0.1:3080`). Keep the terminal open and keep the URL private.
+In **Settings → Models**, configure a provider, select your project and model, then send a message.
+Press **Ctrl+C** in the terminal to stop the Web host.
+
+For a **key-free offline check** with just `bb`, run this from the checkout. The bundled mock calls
+the calculator and prints `6 × 7 = 42。`.
+
+```bash
+bb qi-agent --config examples/mock.edn --once "6 * 7"
+```
+
+For the terminal UI or a command you can run in any project, see [Installation](#installation).
+
 ## Design philosophy
 
 qì agent treats an agent as a composition of capabilities, not as a monolithic
@@ -111,57 +138,59 @@ Linux and macOS are exercised in CI. Process sandboxing is currently strongest
 on macOS; read the [security model](#security-model) before enabling shell tools
 on another platform.
 
-### Install from source
+### Install for all your projects
+
+From the source checkout, run the following once. The terminal UI needs Git, Babashka
+and Rust. `bb install` builds its own release binary. You can skip `bb tui-build`.
 
 ```bash
-git clone https://github.com/rainmote/qi-agent.git
-cd qi-agent
 bb install
 ```
 
-The installer creates a managed Git checkout under `~/.qi-agent/app`, builds the
-release TUI in that checkout, and creates `~/.local/bin/qi-agent`. User-owned
-data is deliberately kept outside the checkout: the active profile is
-`~/.qi-agent/agent.edn`, supervisor state and Web settings stay under
-`~/.qi-agent/state` and `~/.qi-agent/web`, and project conversations stay under
-each workspace's `.qi-agent/sessions/`. If the launcher directory is not already
-on your `PATH`:
+The installer clones the official `main` branch into `~/.qi-agent/app` by default. It creates
+`~/.local/bin/qi-agent` and the compatibility alias `dao`. The terminal profile lives in
+`~/.qi-agent/agent.edn`, supervisor state and Web settings in `~/.qi-agent/state` and
+`~/.qi-agent/web`, and conversations in each project's `.qi-agent/sessions/`.
+
+Open a terminal in your project and run **one** of these commands. Both work without editing `PATH`.
+
+```bash
+"$HOME/.local/bin/qi-agent"
+"$HOME/.local/bin/qi-agent" web
+```
+
+The first opens the terminal UI. Use `/model` to select a provider and **Ctrl+D** on an empty
+input to detach. The second registers the current directory as a Web workspace and uses the
+installed binary. It needs Node.js and npm. The launcher prints help with `--help`.
+
+To enable the short command in this shell and check for updates, run
 
 ```bash
 export PATH="$HOME/.local/bin:$PATH"
-```
-
-You can now start qì agent from any repository:
-
-```bash
-cd /path/to/your/project
-qi-agent
-```
-
-The launcher preserves the current working directory, so file operations and
-`.qi-agent/` project state are scoped to the repository from which it was
-started. Trust decisions are stored in the user-owned trust store against that
-repository's canonical path.
-
-Future application updates no longer copy source files over the installation:
-
-```bash
 qi-agent upgrade --check
+```
+
+After saving your work and stopping active sessions, apply the update with
+
+```bash
 qi-agent upgrade
 ```
 
-The updater fetches the tracked Git branch, builds and validates a separate
-checkout, then swaps it into place with rollback on a reported activation
-failure. Normal updates do not overwrite existing user or project data; a
-missing external profile is created from the repository default. A dirty
-installed checkout is rejected instead of being reset or
-silently stashed. The first run of this installer migrates the legacy in-app
-`agent.edn` to `~/.qi-agent/agent.edn`; later updates preserve it. Use
-`qi-agent upgrade --reset-config` only when you intentionally want to replace
-that user profile with the repository default. (`qi-agent update` remains the
-daemon repair command.)
+Rerunning `bb install` follows the installed branch by default. `qi-agent upgrade --check`
+only checks Git and needs no Rust compiler. An upgrade builds and validates a separate checkout,
+then swaps it into place with rollback on activation failure. It refuses unmanaged or dirty
+checkouts and unrelated launchers. If the binary is missing or has lost execute permission,
+`qi-agent upgrade` rebuilds it even at the same revision. Restart any running daemon to use the new version.
 
-Custom locations are supported:
+**Upgrading from an older launcher**. If the upgrade succeeded but `qi-agent web` still reports
+`unknown qi-agent command: web`, run `qi-agent upgrade` once more. This lets the updated installer
+refresh the launcher without recompiling an unchanged binary. Check `qi-agent --help` for `web`.
+
+The first install migrates a legacy in-app `agent.edn` or creates a missing profile from the template.
+Reinstalls and upgrades preserve that profile and existing project data. **`--reset-config`
+replaces the user profile** with the repository default. `qi-agent update` repairs the daemon.
+
+For a different source or location, supply the paths on first install.
 
 ```bash
 bb install --install-dir /absolute/app/path --bin-dir /absolute/bin/path \
@@ -172,30 +201,15 @@ The corresponding environment variables are `QI_AGENT_HOME`,
 `QI_AGENT_INSTALL_DIR`, `QI_AGENT_BIN_DIR`, `QI_AGENT_REPOSITORY`, and
 `QI_AGENT_UPDATE_BRANCH`.
 
-## Quick start
+## Configure a model
 
-### 1. Verify the runtime without an API key
-
-From the source checkout, run the deterministic two-turn example:
-
-```bash
-bb qi-agent --config examples/mock.edn --once "What is six times seven?"
-```
-
-### 2. Configure a model
-
-For the public OpenAI Responses API:
+The bundled `agent.edn` defaults to `chatgpt` using a local Codex login. For a real request
+from the source checkout, set the corresponding key in your environment and choose **one**
+provider explicitly. These requests may incur charges.
 
 ```bash
-export OPENAI_API_KEY="..."
-bb qi-agent --provider openai --once "Read README.md and summarize the project."
-```
-
-For DeepSeek:
-
-```bash
-export DEEPSEEK_API_KEY="..."
 bb qi-agent --provider deepseek --once "Read README.md and summarize the project."
+bb qi-agent --provider openai --once "Read README.md and summarize the project."
 ```
 
 The TUI exposes the same providers through `/model`. Provider definitions,
@@ -215,7 +229,7 @@ The ChatGPT adapter reads only the access token and account ID from the local
 Codex authentication cache. It uses an internal subscription protocol and is
 not the recommended unattended production provider.
 
-### 3. Trust a project deliberately
+### Trust a project deliberately
 
 New projects are untrusted by default. Read-only tools remain available, while
 write, shell, and REPL capabilities stay disabled until the project is trusted.
@@ -245,14 +259,14 @@ The local Web UI provides workspace selection, resumable sessions, streaming
 timelines, model settings, remote approval, subagent status, and plugin
 inspection.
 
-```bash
-npm ci
-bb web
-```
+Run `bb web` from source or `qi-agent web` from your project after installation.
+Both accept `--workspace "/absolute/project path"` and `--port 3080`. The host tries the next
+available port and defaults to loopback. Open the authenticated URL printed in the terminal.
 
-The server starts at `127.0.0.1:3080` and tries the next port if it is occupied.
-Open the authenticated URL printed in the terminal. The host rejects non-loopback
-binding by default.
+If dependencies are incomplete, the launcher leaves `node_modules` intact. To replace it,
+run `npm ci --include=dev` in the directory named in the error (the source checkout or
+`~/.qi-agent/app` by default), then retry. If you see `bb: command not found`, install
+[Babashka](https://babashka.org/) and check `bb --version` in this shell.
 
 See [Web UI architecture and security](docs/webui.md) for the protocol,
 workspace allowlist, and development commands.

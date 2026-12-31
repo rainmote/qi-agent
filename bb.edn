@@ -12,8 +12,9 @@
   update {:doc "Update the installed qì agent Git checkout"
           :requires ([qi.install :as install])
           :task (apply install/update-entrypoint *command-line-args*)}
-  tui-build {:doc "Build the Qwen-style Ratatui frontend"
-             :task (shell "cargo build --release --manifest-path apps/tui-rs/Cargo.toml")}
+  tui-build {:doc "Build the Rust daemon and Ratatui frontend"
+             :requires ([qi.install :as install])
+             :task (install/tui-build)}
   tui-test {:doc "Run Ratatui unit/UI tests and the real-PTY smoke test"
             :task (do
                     (shell "cargo test --manifest-path apps/tui-rs/Cargo.toml")
@@ -27,5 +28,7 @@
                 :extra-paths ["test"]
                 :requires ([qi.lcu-e2e :as lcu-e2e])
                 :task (lcu-e2e/-main)}
-  web {:doc "Build and start the local WebUI"
-       :task (shell "npm run web")}}}
+  web {:doc "Build and start the local Web UI (installs missing dependencies on first launch)"
+       :requires ([babashka.process :as process])
+       :task (let [root (.getParent (java.io.File. (System/getProperty "babashka.config")))]
+               (apply process/exec "/bin/sh" (str root "/scripts/web.sh") *command-line-args*))}}}
